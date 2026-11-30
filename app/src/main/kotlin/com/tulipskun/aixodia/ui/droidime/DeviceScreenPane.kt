@@ -3,6 +3,7 @@ package com.tulipskun.aixodia.ui.droidime
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -39,17 +41,30 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.tulipskun.aixodia.DeviceEntry
 import com.tulipskun.aixodia.data.remote.DeviceDirectory
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * How often the picture is taken again while the pane is open. A phone's screen
- * is a picture, not a stream: DroidIME's MCP server answers `screenshot` with a
- * PNG, so watching means asking again. One second is the same rhythm the engine
- * cards are sampled at, and it keeps a phone on a mobile link from spending its
- * battery on a screen nobody is touching.
+ * The least gap between one picture and the next.
+ *
+ * A phone's screen is a picture, not a stream: DroidIME's MCP server answers
+ * `screenshot` with a PNG, and the round trip — screenshot, encode, tunnel,
+ * gateway, decode — is what decides how often the pane can update. Waiting a
+ * further second on top of that made every move arrive two to three seconds late
+ * on a link that was already spending most of its time on the picture itself, so
+ * the wait was removed and only this floor is kept, to stop a phone on a local
+ * link from being asked in a tight loop.
  */
-private const val FRAME_MS = 1_000L
+private const val FRAME_FLOOR_MS = 150L
+
+/**
+ * How long a swipe is allowed to take on the phone. A flick is short; a slow
+ * deliberate drag is longer, and both are bounded here so a finger that rests at
+ * the end of its drag does not hold the phone's touch down for a second.
+ */
+private const val SWIPE_MIN_MS = 100
+private const val SWIPE_MAX_MS = 1_000
 
 /**
  * A DroidIME device's screen, drawn from the pictures its own server returns.
@@ -60,6 +75,85 @@ private const val FRAME_MS = 1_000L
  * with bars — so the mapping lives in [DevicePoint] where a test can pin it. A
  * tap on the bars is not sent anywhere, because that is not a place on the phone.
  */
+/**
+ * The pane's two gestures, on the picture.
+ *
+ * A tap is one place on the phone; a drag is a path, and a phone scrolls by being
+ * swiped rather than by any key this app can press — a pane that only taps can
+ * open a list and never move it. They live in two pointer handlers so Compose can
+ * let the travel of a finger decide between them: a quick touch that does not move
+ * is a tap, and travel past the touch slop is taken by the drag handler, which
+ * consumes it, so one gesture never becomes both.
+ */
+private fun Modifier.touching(
+    device: DeviceEntry,
+    devices: DeviceDirectory,
+    drawn: android.graphics.Bitmap,
+    box: IntSize,
+    deviceSize: Pair<Int, Int>?,
+    scope: CoroutineScope,
+): Modifier = this
+    .pointerInput(drawn, box, deviceSize) {
+        detectTapGestures { at ->
+            val size = deviceSize ?: return@detectTapGestures
+            val spot = DevicePoint.tap(
+                x = at.x,
+                y = at.y,
+                boxWidth = box.width.toFloat(),
+                boxHeight = box.height.toFloat(),
+                pictureWidth = drawn.width,
+                pictureHeight = drawn.height,
+                deviceWidth = size.first,
+                deviceHeight = size.second,
+            ) ?: return@detectTapGestures
+            scope.launch { devices.tap(device.id, spot.x, spot.y) }
+        }
+    }
+    .pointerInput(drawn, box, deviceSize) {
+        var from: Offset? = null
+        var to: Offset? = null
+        var startedAt = 0L
+        detectDragGestures(
+            onDragStart = { at ->
+                from = at
+                to = at
+                startedAt = System.currentTimeMillis()
+            },
+            onDrag = { change, _ ->
+                change.consume()
+                to = change.position
+            },
+            onDragEnd = {
+                val start = from
+                val end = to
+                from = null
+                to = null
+                val size = deviceSize
+                if (start == null || end == null || size == null) return@detectDragGestures
+                val first = DevicePoint.tap(
+                    x = start.x, y = start.y,
+                    boxWidth = box.width.toFloat(), boxHeight = box.height.toFloat(),
+                    pictureWidth = drawn.width, pictureHeight = drawn.height,
+                    deviceWidth = size.first, deviceHeight = size.second,
+                ) ?: return@detectDragGestures
+                val last = DevicePoint.drag(
+                    x = end.x, y = end.y,
+                    boxWidth = box.width.toFloat(), boxHeight = box.height.toFloat(),
+                    pictureWidth = drawn.width, pictureHeight = drawn.height,
+                    deviceWidth = size.first, deviceHeight = size.second,
+                ) ?: return@detectDragGestures
+                if (first == last) return@detectDragGestures
+                val took = (System.currentTimeMillis() - startedAt).toInt()
+                    .coerceIn(SWIPE_MIN_MS, SWIPE_MAX_MS)
+                scope.launch { devices.swipe(device.id, first.x, first.y, last.x, last.y, took) }
+            },
+            onDragCancel = {
+                from = null
+                to = null
+            },
+        )
+    }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DeviceScreenPane(
@@ -96,7 +190,7 @@ fun DeviceScreenPane(
                     failure = ""
                 }
             }
-            delay(FRAME_MS)
+            delay(FRAME_FLOOR_MS)
         }
     }
 
@@ -134,24 +228,7 @@ fun DeviceScreenPane(
                         contentDescription = "The screen of ${device.displayName}",
                         modifier = Modifier
                             .fillMaxSize()
-                            .then(
-                                if (!control) Modifier else Modifier.pointerInput(drawn, box, deviceSize) {
-                                    detectTapGestures { at ->
-                                        val size = deviceSize ?: return@detectTapGestures
-                                        val spot = DevicePoint.tap(
-                                            x = at.x,
-                                            y = at.y,
-                                            boxWidth = box.width.toFloat(),
-                                            boxHeight = box.height.toFloat(),
-                                            pictureWidth = drawn.width,
-                                            pictureHeight = drawn.height,
-                                            deviceWidth = size.first,
-                                            deviceHeight = size.second,
-                                        ) ?: return@detectTapGestures
-                                        scope.launch { devices.tap(device.id, spot.x, spot.y) }
-                                    }
-                                }
-                            ),
+                            .then(if (control) Modifier.touching(device, devices, drawn, box, deviceSize, scope) else Modifier),
                         contentScale = ContentScale.Fit,
                     )
                 }
@@ -164,7 +241,7 @@ fun DeviceScreenPane(
                 Text(
                     when {
                         failure.isNotBlank() -> failure
-                        control -> "Tap the picture to touch the phone."
+                        control -> "Tap to touch, drag to scroll."
                         else -> "Watching. Open \"Control screen\" to touch it."
                     },
                     style = MaterialTheme.typography.labelMedium,

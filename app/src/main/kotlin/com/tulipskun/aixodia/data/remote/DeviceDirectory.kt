@@ -92,47 +92,64 @@ class DeviceDirectory(
     }
 
     /** The device's own idea of its screen size, in the pixels a tap speaks. */
-    suspend fun screenSize(id: String): Pair<Int, Int>? = withContext(Dispatchers.IO) {
-        val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return@withContext null
-        val body = JSONObject().put("name", "screen_size").put("arguments", JSONObject()).toString()
-        val request = Request.Builder().url("$base/api/devices/$id/tool")
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .post(body.toRequestBody("application/json".toMediaType()))
-            .build()
-        try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                DeviceTools.size(response.body?.string().orEmpty())
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("Devices", "screen size $id: $e")
-            null
-        }
-    }
+    suspend fun screenSize(id: String): Pair<Int, Int>? =
+        tool(id, "screen_size", JSONObject())?.let { DeviceTools.size(it) }
 
     /** One touch on a device, in its own pixels. True when the phone took it. */
-    suspend fun tap(id: String, x: Int, y: Int): Boolean = withContext(Dispatchers.IO) {
-        val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return@withContext false
-        val body = JSONObject().put("name", "tap")
-            .put("arguments", JSONObject().put("x", x).put("y", y))
-            .toString()
-        val request = Request.Builder().url("$base/api/devices/$id/tool")
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .post(body.toRequestBody("application/json".toMediaType()))
-            .build()
-        try {
-            client.newCall(request).execute().use { it.isSuccessful }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            android.util.Log.w("Devices", "tap $id: $e")
-            false
+    suspend fun tap(id: String, x: Int, y: Int): Boolean =
+        tool(id, "tap", JSONObject().put("x", x).put("y", y)) != null
+
+    /**
+     * A drag on the device: from ([x1], [y1]) to ([x2], [y2]), over
+     * [durationMs]. A phone scrolls by being swiped, so this is the verb that
+     * makes a screen usable — a pane that can only tap can open a list and never
+     * move it.
+     */
+    suspend fun swipe(
+        id: String,
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        durationMs: Int,
+    ): Boolean = tool(
+        id,
+        "swipe",
+        JSONObject()
+            .put("x1", x1).put("y1", y1)
+            .put("x2", x2).put("y2", y2)
+            .put("duration_ms", durationMs),
+    ) != null
+
+    /**
+     * One tool call on a device, answered as its raw body or null.
+     *
+     * Every verb here is the same request with a different name and arguments,
+     * so the gateway's address, the headers and the failure are said once. The
+     * answer is returned whole: what different callers need from it — a size, a
+     * confirmation — is [DeviceTools]' business, not this one's.
+     */
+    private suspend fun tool(id: String, name: String, arguments: JSONObject): String? =
+        withContext(Dispatchers.IO) {
+            val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return@withContext null
+            val body = JSONObject().put("name", name).put("arguments", arguments).toString()
+            val request = Request.Builder().url("$base/api/devices/$id/tool")
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    response.body?.string()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Devices", "$name $id: $e")
+                null
+            }
         }
-    }
 
     /** Two answers, because an empty list is only one of them. */
     sealed interface DeviceRead {

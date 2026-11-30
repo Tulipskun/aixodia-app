@@ -52,13 +52,53 @@ object DevicePoint {
         pictureHeight: Int,
         deviceWidth: Int,
         deviceHeight: Int,
+    ): Pixel? = spot(
+        x, y, boxWidth, boxHeight, pictureWidth, pictureHeight, deviceWidth, deviceHeight,
+        clamp = false,
+    )
+
+    /**
+     * One end of a swipe, which is read differently from a tap.
+     *
+     * A finger that swipes off the picture is still swiping on the phone — the
+     * gesture carries on past the edge of what this pane draws — so an end point
+     * on the bars or past them is pulled back to the nearest edge instead of being
+     * thrown away, and a scroll keeps scrolling instead of stopping dead. A swipe
+     * whose *start* is on a bar never touched the picture, and [tap] still refuses
+     * that one.
+     */
+    fun drag(
+        x: Float,
+        y: Float,
+        boxWidth: Float,
+        boxHeight: Float,
+        pictureWidth: Int,
+        pictureHeight: Int,
+        deviceWidth: Int,
+        deviceHeight: Int,
+    ): Pixel? = spot(
+        x, y, boxWidth, boxHeight, pictureWidth, pictureHeight, deviceWidth, deviceHeight,
+        clamp = true,
+    )
+
+    private fun spot(
+        x: Float,
+        y: Float,
+        boxWidth: Float,
+        boxHeight: Float,
+        pictureWidth: Int,
+        pictureHeight: Int,
+        deviceWidth: Int,
+        deviceHeight: Int,
+        clamp: Boolean,
     ): Pixel? {
         val face = fitted(boxWidth, boxHeight, pictureWidth, pictureHeight)
         if (face.width <= 0f || face.height <= 0f) return null
-        if (x < face.left || x > face.right || y < face.top || y > face.bottom) return null
-        val across = (x - face.left) / face.width
-        val down = (y - face.top) / face.height
         if (deviceWidth <= 0 || deviceHeight <= 0) return null
+        val onBars = x < face.left || x > face.right || y < face.top || y > face.bottom
+        if (onBars && !clamp) return null
+        val across = ((x - face.left) / face.width).coerceIn(0f, 1f)
+        val down = ((y - face.top) / face.height).coerceIn(0f, 1f)
         val px = (across * deviceWidth).roundToInt().coerceIn(0, deviceWidth - 1)
         val py = (down * deviceHeight).roundToInt().coerceIn(0, deviceHeight - 1)
         return Pixel(px, py)

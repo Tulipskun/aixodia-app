@@ -78,4 +78,63 @@ class DevicePointTest {
             ),
         )
     }
+
+    /**
+     * A swipe that runs off the picture is still a swipe on the phone: the finger
+     * kept going, and the phone must keep scrolling to its edge instead of
+     * stopping where this pane happens to end.
+     */
+    @Test
+    fun a_swipe_that_leaves_the_picture_is_pulled_to_the_edge() {
+        val end = DevicePoint.drag(
+            x = 500f, y = -400f,
+            boxWidth = 1000f, boxHeight = 1000f,
+            pictureWidth = 500, pictureHeight = 1000,
+            deviceWidth = 900, deviceHeight = 1800,
+        )
+        assertEquals("past the top edge is the top of the phone", DevicePoint.Pixel(450, 0), end)
+
+        val side = DevicePoint.drag(
+            x = 0f, y = 500f,
+            boxWidth = 1000f, boxHeight = 1000f,
+            pictureWidth = 500, pictureHeight = 1000,
+            deviceWidth = 900, deviceHeight = 1800,
+        )
+        assertEquals("a bar beside the picture is the nearest edge of it", DevicePoint.Pixel(0, 900), side)
+    }
+
+    /** A tap is a place, so it is still refused on the bars while a drag is not. */
+    @Test
+    fun the_bars_refuse_a_tap_and_accept_the_end_of_a_swipe() {
+        assertNull(
+            DevicePoint.tap(
+                x = 100f, y = 500f,
+                boxWidth = 1000f, boxHeight = 1000f,
+                pictureWidth = 500, pictureHeight = 1000,
+                deviceWidth = 900, deviceHeight = 1800,
+            ),
+        )
+        assertEquals(
+            DevicePoint.Pixel(0, 900),
+            DevicePoint.drag(
+                x = 100f, y = 500f,
+                boxWidth = 1000f, boxHeight = 1000f,
+                pictureWidth = 500, pictureHeight = 1000,
+                deviceWidth = 900, deviceHeight = 1800,
+            ),
+        )
+    }
+
+    /** A drag before the size is known still goes nowhere. */
+    @Test
+    fun a_drag_before_the_phone_has_said_its_size_is_dropped() {
+        assertNull(
+            DevicePoint.drag(
+                x = 500f, y = 500f,
+                boxWidth = 1000f, boxHeight = 1000f,
+                pictureWidth = 500, pictureHeight = 1000,
+                deviceWidth = 0, deviceHeight = 0,
+            ),
+        )
+    }
 }
