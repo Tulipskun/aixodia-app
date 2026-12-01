@@ -111,6 +111,11 @@
     <string name="goals_dropped">Dropped</string>
     <string name="goals_none">none</string>
     <string name="compact_marker">Context trimmed — kept %1$d turns, dropped %2$d</string>
+    <!-- The system reminder the engine puts at the head of a request. -->
+    <string name="reminder_role">system</string>
+    <string name="reminder_title">reminder</string>
+    <string name="reminder_goals">Goals</string>
+    <string name="reminder_plans">Plans</string>
 
     <!-- Chat screen. -->
     <string name="restart_session">Restart session</string>

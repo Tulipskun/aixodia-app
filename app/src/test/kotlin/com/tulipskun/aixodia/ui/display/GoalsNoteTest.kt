@@ -1,12 +1,13 @@
 package com.tulipskun.aixodia.ui.display
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * The goals and plans note is a plain message in the thread, and it is the
- * reminder exactly as the engine sent it: nothing is filtered, shortened or
- * summarised on the way to the reader.
+ * The reminder is the engine talking, not the assistant: the reader is shown
+ * the same list the model was given, split into its two sections, with each
+ * item's status kept and the markers taken off.
  */
 class GoalsNoteTest {
 
@@ -25,21 +26,37 @@ class GoalsNoteTest {
     """.trimIndent()
 
     @Test
-    fun the_message_is_the_reminder_whole() {
-        assertEquals(reminder, noteText(reminder))
+    fun the_markers_are_taken_off() {
+        val text = noteText(reminder)
+        assertEquals(false, text.contains(REMINDER_OPEN))
+        assertEquals(false, text.contains(REMINDER_CLOSE))
+        assertEquals(true, text.startsWith("This chat's goals and plans"))
     }
 
     @Test
     fun every_item_is_kept_with_its_status() {
-        val note = noteText(reminder)
-        assertEquals(true, note.contains("- [g1] open · ship the release"))
-        assertEquals(true, note.contains("- [g2] done · fix the installer"))
-        assertEquals(true, note.contains("- [g3] dropped · rewrite the web console"))
-        assertEquals(true, note.contains("- [p1] open · write tests"))
+        val note = parseReminder(reminder) ?: error("the reminder should parse")
+        assertEquals(
+            listOf(
+                ReminderItem("g1", "open", "ship the release"),
+                ReminderItem("g2", "done", "fix the installer"),
+                ReminderItem("g3", "dropped", "rewrite the web console"),
+            ),
+            note.goals,
+        )
+        assertEquals(listOf(ReminderItem("p1", "open", "write tests")), note.plans)
     }
 
     @Test
-    fun an_empty_reminder_draws_nothing() {
-        assertEquals("", noteText("   \n "))
+    fun the_sentence_written_for_the_model_is_kept_as_the_intro() {
+        val note = parseReminder(reminder) ?: error("the reminder should parse")
+        assertEquals(true, note.intro.startsWith("This chat's goals and plans"))
+        assertEquals(true, note.intro.endsWith("keep their place."))
+    }
+
+    @Test
+    fun a_reminder_with_no_list_is_drawn_as_plain_text() {
+        assertNull(parseReminder("<system-remind>\nNo goals yet.\n</system-remind>"))
+        assertNull(parseReminder("   \n "))
     }
 }

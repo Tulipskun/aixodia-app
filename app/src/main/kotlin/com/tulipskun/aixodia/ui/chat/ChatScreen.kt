@@ -140,7 +140,7 @@ import com.tulipskun.aixodia.ui.display.LiveThink
 import com.tulipskun.aixodia.ui.display.ScreenHead
 import com.tulipskun.aixodia.ui.display.CompactMarker
 import com.tulipskun.aixodia.ui.display.MessageBlock
-import com.tulipskun.aixodia.ui.display.noteText
+import com.tulipskun.aixodia.ui.display.SystemReminder
 import com.tulipskun.aixodia.ui.display.OfflineBanner
 import com.tulipskun.aixodia.ui.display.SessionStrip
 import com.tulipskun.aixodia.ui.display.sessionTotals
@@ -1143,16 +1143,11 @@ fun ChatScreen(
                         // puts them at the head of every request for the whole
                         // chat, so the reader sees the same list the model does,
                         // statuses and all; nothing is removed from it when a
-                        // goal is finished. It reads as one more message in the
-                        // thread, because that is what it is.
+                        // goal is finished. It is the engine speaking rather than
+                        // the assistant, so it is drawn as a system note with its
+                        // role on it, not as one more line of the answer.
                         is LiveBlock.Note -> item(key = row.key) {
-                            val note = noteText(block.text)
-                            if (note.isNotEmpty()) {
-                                MarkdownText(
-                                    text = note,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
+                            SystemReminder(block.text)
                         }
                     }
                 }

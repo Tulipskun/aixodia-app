@@ -1360,18 +1360,178 @@ private fun GoalsSection(
     }
 }
 
+/** The markers the engine wraps its reminder in. */
+internal const val REMINDER_OPEN = "<system-remind>"
+internal const val REMINDER_CLOSE = "</system-remind>"
+
+/** One line of the reminder: the id the model uses, its status, and its text. */
+internal data class ReminderItem(val id: String, val status: String, val text: String)
+
 /**
- * The goals and plans the request carries, as a plain message in the thread.
+ * The reminder split into what it says and the two lists it carries.
+ *
+ * [intro] is the sentence the engine writes for the model — kept, because the
+ * reader is looking at the request the model was given, but drawn as the note
+ * it is rather than as something the assistant said.
+ */
+internal data class ReminderNote(
+    val intro: String,
+    val goals: List<ReminderItem>,
+    val plans: List<ReminderItem>,
+)
+
+private val REMINDER_ITEM = Regex("""^-\s+\[([^\]]+)]\s+(\S+)\s*·\s*(.*)$""")
+
+/**
+ * Reads the `<system-remind>` block the engine puts at the head of a request.
+ *
+ * Returns null when the text carries no list — an empty reminder, or a daemon
+ * that formats it differently — so the caller can fall back to the plain text
+ * instead of drawing an empty card.
+ */
+internal fun parseReminder(text: String): ReminderNote? {
+    val body = noteText(text)
+    if (body.isEmpty()) return null
+    var section = ""
+    var sawList = false
+    val goals = mutableListOf<ReminderItem>()
+    val plans = mutableListOf<ReminderItem>()
+    val intro = StringBuilder()
+    body.lineSequence().forEach { raw ->
+        val line = raw.trim()
+        when {
+            line.equals("Goals:", ignoreCase = true) -> {
+                section = "goals"
+                sawList = true
+            }
+            line.equals("Plans:", ignoreCase = true) -> {
+                section = "plans"
+                sawList = true
+            }
+            line.isEmpty() -> Unit
+            else -> {
+                val found = REMINDER_ITEM.matchEntire(line)
+                if (found != null && section.isNotEmpty()) {
+                    val (id, status, content) = found.destructured
+                    val item = ReminderItem(id, status, content.trim())
+                    if (section == "plans") plans += item else goals += item
+                } else if (!sawList) {
+                    if (intro.isNotEmpty()) intro.append(' ')
+                    intro.append(line)
+                }
+            }
+        }
+    }
+    if (goals.isEmpty() && plans.isEmpty()) return null
+    return ReminderNote(intro.toString(), goals, plans)
+}
+
+/** The reminder's text with its markers taken off. */
+internal fun noteText(text: String): String =
+    text.replace(REMINDER_OPEN, "").replace(REMINDER_CLOSE, "").trim()
+
+/**
+ * The goals and plans the request carries, drawn as a system note.
  *
  * The engine places this list at the head of every request for the whole chat
  * rather than re-writing it round by round, so an item keeps its place after it
- * is done or dropped and the reader sees the same text the model does.
- *
- * Nothing is cut out of it: the message is the reminder exactly as it was sent,
- * head and tail markers included, so what the reader sees is what the model was
- * given and not a summary of it.
+ * is done or dropped and the reader sees the same list the model does. It is
+ * the engine talking, not the assistant, so it says so: the block is labelled
+ * `system`, sits in a surface of its own, and its list carries the same status
+ * marks the goals card uses. The sentence written for the model stays, dimmed,
+ * because the block is the request as it was sent.
  */
-internal fun noteText(text: String): String = text.trim()
+@Composable
+fun SystemReminder(text: String) {
+    val note = remember(text) { parseReminder(text) }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(4.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.reminder_role),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    stringResource(R.string.reminder_title),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (note == null) {
+                MarkdownText(
+                    text = noteText(text),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                return@Column
+            }
+            if (note.intro.isNotEmpty()) {
+                Text(
+                    note.intro,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            ReminderSection(stringResource(R.string.reminder_goals), note.goals)
+            ReminderSection(stringResource(R.string.reminder_plans), note.plans)
+        }
+    }
+}
+
+@Composable
+private fun ReminderSection(title: String, items: List<ReminderItem>) {
+    if (items.isEmpty()) return
+    Text(
+        title,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 6.dp),
+    )
+    items.forEach { item ->
+        Row(
+            Modifier.padding(start = 4.dp, top = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                when (item.status) {
+                    "done" -> "✓"
+                    "dropped" -> "✕"
+                    else -> "○"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(6.dp))
+            Text(
+                item.text,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    textDecoration = if (item.status == "dropped")
+                        androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 /**
  * The engine trimmed the prompt to make this request fit: whole older turns
