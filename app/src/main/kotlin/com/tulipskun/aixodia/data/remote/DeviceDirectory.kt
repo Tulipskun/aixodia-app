@@ -4,8 +4,11 @@ import com.tulipskun.aixodia.DeviceCatalog
 import com.tulipskun.aixodia.DeviceEntry
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.SettingsStore
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,6 +24,9 @@ import org.json.JSONObject
  * whether it answers. It answers through the gateway, which attaches the Access
  * service token, so a phone never holds a credential for somebody's device.
  */
+/** How long a stream may be silent before the phone is called away. */
+private const val STREAM_SILENCE_SECONDS = 15L
+
 class DeviceDirectory(
     private val settings: SettingsStore,
     private val client: OkHttpClient = EngineDirectory.client(),
@@ -88,6 +94,50 @@ class DeviceDirectory(
         } catch (e: Exception) {
             android.util.Log.w("Devices", "screen $id: $e")
             null
+        }
+    }
+
+    /**
+     * The device's own live picture: every frame the phone sends, as it arrives,
+     * until the pane goes away or the phone stops sending.
+     *
+     * This is not the same question as [screen]. One screenshot per request costs
+     * a whole round trip per frame — measured at 1.2-1.7 s through the gateway —
+     * so a pane built out of them shows still pictures with a lag on each one.
+     * The stream is one connection that keeps delivering frames at whatever rate
+     * the phone can take them, and the reading of its parts is [JpegFrames]'.
+     *
+     * Returns false when the phone would not stream at all, so a caller can say
+     * so instead of showing an empty pane.
+     */
+    suspend fun stream(id: String, onFrame: (ByteArray) -> Unit): Boolean = withContext(Dispatchers.IO) {
+        val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return@withContext false
+        val request = Request.Builder().url("$base/api/devices/$id/stream")
+            .header("Accept", "multipart/x-mixed-replace")
+            .get()
+            .build()
+        // A stream is open for as long as it is watched, so the read timeout is
+        // the only thing that can call a silent phone dead.
+        val streaming = client.newBuilder()
+            .readTimeout(STREAM_SILENCE_SECONDS, TimeUnit.SECONDS)
+            .build()
+        val call = streaming.newCall(request)
+        // Closing the pane cancels this coroutine; cancelling the call is what
+        // stops the blocking read, so a closed pane does not keep reading a
+        // thread's worth of frames nobody draws.
+        currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return@use false
+                val body = response.body ?: return@use false
+                JpegFrames.read(body.byteStream(), onFrame)
+                true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("Devices", "stream $id: $e")
+            false
         }
     }
 

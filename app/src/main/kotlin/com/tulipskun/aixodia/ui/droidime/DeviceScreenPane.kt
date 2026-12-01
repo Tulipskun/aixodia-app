@@ -46,17 +46,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * The least gap between one picture and the next.
+ * How long to wait before opening the stream again after it ends.
  *
- * A phone's screen is a picture, not a stream: DroidIME's MCP server answers
- * `screenshot` with a PNG, and the round trip — screenshot, encode, tunnel,
- * gateway, decode — is what decides how often the pane can update. Waiting a
- * further second on top of that made every move arrive two to three seconds late
- * on a link that was already spending most of its time on the picture itself, so
- * the wait was removed and only this floor is kept, to stop a phone on a local
- * link from being asked in a tight loop.
+ * A stream that ends is normal — the phone changed network, the tunnel hopped
+ * edges — and the pane should be back within about a second of it. This is the
+ * only pause in the pane: the frames themselves arrive at whatever rate the
+ * phone can take them.
  */
-private const val FRAME_FLOOR_MS = 150L
+private const val RECONNECT_MS = 1_000L
 
 /**
  * How long a swipe is allowed to take on the phone. A flick is short; a slow
@@ -67,7 +64,7 @@ private const val SWIPE_MIN_MS = 100
 private const val SWIPE_MAX_MS = 1_000
 
 /**
- * A DroidIME device's screen, drawn from the pictures its own server returns.
+ * A DroidIME device's screen, drawn from the stream its own server pushes.
  *
  * Two verbs, one picture: "View screen" opens it read-only and "Control screen"
  * opens it tappable. A tap is spoken in the device's own pixels — the picture is
@@ -176,21 +173,22 @@ fun DeviceScreenPane(
         deviceSize = devices.screenSize(device.id)
     }
 
+    // The screen arrives as a stream the phone pushes, not as a picture this app
+    // asks for: a screenshot per request costs a round trip per frame, and a pane
+    // built out of those shows still pictures with a lag on each one.
     LaunchedEffect(device.id, watching) {
         while (watching) {
-            val bytes = devices.screen(device.id)
-            if (bytes == null) {
-                failure = "The phone did not answer. Its MCP server may be down, or the tunnel with it."
-            } else {
+            val streamed = devices.stream(device.id) { bytes ->
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                if (decoded == null) {
-                    failure = "The phone sent a picture this app could not read."
-                } else {
+                if (decoded != null) {
                     picture = decoded
                     failure = ""
                 }
             }
-            delay(FRAME_FLOOR_MS)
+            if (!streamed) {
+                failure = "The phone did not answer. Its MCP server may be down, or the tunnel with it."
+            }
+            if (watching) delay(RECONNECT_MS)
         }
     }
 
