@@ -141,6 +141,41 @@ class DeviceDirectory(
         }
     }
 
+    /**
+     * The device's screen as video: encoded packets as the phone makes them.
+     *
+     * The picture stream paints JPEGs, which costs a capture and a copy per frame
+     * on the phone — about three frames a second. This is the phone's own encoder,
+     * fed by the display, so the pane can show motion. False means the phone has
+     * no projection running, and the caller should fall back to pictures.
+     */
+    suspend fun video(id: String, onPacket: (H264Packets.Packet) -> Unit): Boolean =
+        withContext(Dispatchers.IO) {
+            val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return@withContext false
+            val request = Request.Builder().url("$base/api/devices/$id/stream.h264")
+                .header("Accept", "application/x-droidime-h264")
+                .get()
+                .build()
+            val streaming = client.newBuilder()
+                .readTimeout(STREAM_SILENCE_SECONDS, TimeUnit.SECONDS)
+                .build()
+            val call = streaming.newCall(request)
+            currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) return@use false
+                    val body = response.body ?: return@use false
+                    H264Packets.read(body.byteStream(), onPacket)
+                    true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Devices", "video $id: $e")
+                false
+            }
+        }
+
     /** The device's own idea of its screen size, in the pixels a tap speaks. */
     suspend fun screenSize(id: String): Pair<Int, Int>? =
         tool(id, "screen_size", JSONObject())?.let { DeviceTools.size(it) }
