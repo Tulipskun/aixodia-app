@@ -153,4 +153,41 @@ class CellArtTest {
         assertNull(CellArt.of(0x2500, 0f, 18f))
         assertNull(CellArt.of(0x2500, 9f, 0f))
     }
+
+    @Test
+    fun thePlaybackMarksAreShapesBecauseNoFontHasThem() {
+        // `⏵⏵ bypass permissions on` used to arrive as two empty boxes.
+        val right = art(0x23F5)!!
+        right.mustBeInsideTheCell()
+        assertTrue("a triangle has more than one band", right.size > 4)
+        // Pointing right: every band starts on one left edge, the middle band is
+        // the widest, and the top and bottom rows come to a point.
+        val widths = right.map { it.right - it.left }
+        val middle = widths[widths.size / 2]
+        assertTrue("middle $middle is widest", middle > widths.first())
+        assertTrue("middle is widest", middle > widths.last())
+        assertEquals(widths.first(), widths.last(), 0.001f)
+        assertEquals(1, right.map { it.left }.distinct().size)
+
+        val left = art(0x23F4)!!
+        left.mustBeInsideTheCell()
+        assertEquals(1, left.map { it.right }.distinct().size)
+        assertTrue((left.map { it.right - it.left })[left.size / 2] > (left.first().right - left.first().left))
+    }
+
+    @Test
+    fun pauseIsTwoBarsAndStopIsASquare() {
+        val pause = art(0x23F8)!!
+        assertEquals(2, pause.size)
+        pause.mustBeInsideTheCell()
+        val stop = art(0x23F9)!!.single()
+        listOf(stop).mustBeInsideTheCell()
+        assertEquals(stop.right - stop.left, stop.bottom - stop.top, 0.001f)
+    }
+
+    @Test
+    fun anOrdinarySymbolIsStillLeftToTheFont() {
+        assertNull(art(0x25B6)) // ▶ the font draws it
+        assertNull(art(0x23FA)) // ⏺ is not one of the marks this knows
+    }
 }

@@ -38,6 +38,7 @@ object CellArt {
     fun of(codePoint: Int, cellWidth: Float, cellHeight: Float): List<Fill>? {
         if (cellWidth <= 0f || cellHeight <= 0f) return null
         block(codePoint, cellWidth, cellHeight)?.let { return it }
+        symbol(codePoint, cellWidth, cellHeight)?.let { return it }
         if (codePoint !in FIRST_BOX..LAST_BOX) return null
         val spec = SPECS[codePoint - FIRST_BOX]
         if (spec == NOTHING) return null
@@ -189,6 +190,72 @@ object CellArt {
             0x259F -> listOf(Fill(halfW, 0f, cw, ch), Fill(0f, halfH, halfW, ch))
             else -> null
         }
+    }
+
+    // =======================================================================
+    // playback marks
+    // =======================================================================
+
+    /**
+     * The transport marks a status bar is built from: `⏵` for "this is on",
+     * `⏸` for paused, `⏹` for stopped.
+     *
+     * These are shapes, not letters, and no font on the phone carries
+     * U+23F4..U+23F9: a TUI that prints `⏵⏵ bypass permissions on` was drawn as
+     * two empty boxes, which reads as a broken character rather than a state.
+     * A triangle is geometry like a box-drawing line, so it is drawn here and
+     * comes out the same size at every font size.
+     */
+    private fun symbol(cp: Int, cw: Float, ch: Float): List<Fill>? {
+        if (cp !in 0x23F4..0x23F9) return null
+        val size = min(cw, ch) * 0.62f
+        val left = (cw - size) / 2f
+        val top = (ch - size) / 2f
+        return when (cp) {
+            0x23F5 -> triangle(left, top, size, Direction.RIGHT)
+            0x23F4 -> triangle(left, top, size, Direction.LEFT)
+            0x23F6 -> triangle(left, top, size, Direction.UP)
+            0x23F7 -> triangle(left, top, size, Direction.DOWN)
+            0x23F8 -> listOf(
+                Fill(left + size * 0.14f, top, left + size * 0.38f, top + size),
+                Fill(left + size * 0.62f, top, left + size * 0.86f, top + size),
+            )
+            else -> listOf(Fill(left, top, left + size, top + size))
+        }
+    }
+
+    private enum class Direction { UP, DOWN, LEFT, RIGHT }
+
+    /**
+     * A filled triangle as a stack of bands.
+     *
+     * The bands overlap by half a pixel: adjacent rows that only touch leave a
+     * hairline of background between them once the canvas scales, which is the
+     * same seam the box-drawing lines are drawn to avoid.
+     */
+    private fun triangle(left: Float, top: Float, size: Float, direction: Direction): List<Fill> {
+        val rows = max(6, (size / 1.5f).toInt())
+        val step = size / rows
+        val fills = ArrayList<Fill>(rows)
+        for (i in 0 until rows) {
+            val across = (i + 0.5f) / rows
+            val width = when (direction) {
+                Direction.RIGHT, Direction.LEFT -> size * (1f - kotlin.math.abs(across * 2f - 1f))
+                Direction.UP -> size * across
+                Direction.DOWN -> size * (1f - across)
+            }
+            val y0 = top + i * step
+            val y1 = y0 + step + 0.5f
+            when (direction) {
+                Direction.RIGHT -> fills.add(Fill(left, y0, left + width, y1))
+                Direction.LEFT -> fills.add(Fill(left + size - width, y0, left + size, y1))
+                Direction.UP, Direction.DOWN -> {
+                    val x0 = left + (size - width) / 2f
+                    fills.add(Fill(x0, y0, x0 + width, y1))
+                }
+            }
+        }
+        return fills
     }
 
     private const val FIRST_BOX = 0x2500
