@@ -279,6 +279,7 @@ class ChatRepository(
                 id = sid,
                 title = row.title.ifBlank { sid },
                 model = row.model,
+                provider = row.provider,
                 lastAt = row.updatedAt * 1000,
                 usageKnown = usage != null,
                 usagePromptTokens = usage?.promptTokens ?: 0,
@@ -408,12 +409,41 @@ class ChatRepository(
     /** Global provider health/key counts for the session picker caption. */
     suspend fun providerStatuses(): List<com.tulipskun.aixodia.data.model.ProviderStatus> = history.providers()
 
-    /** The provider/model the daemon has stored for one chat, if it has one. */
-    suspend fun sessionRoute(sid: String): Pair<String, String>? =
-        runCatchingCancellable { history.sessions().firstOrNull { it.id == sid } }
-            .getOrNull()
-            ?.let { it.provider to it.model }
-            ?.takeIf { it.first.isNotBlank() }
+    /**
+     * The provider/model the daemon has stored for one chat, if it has one.
+     *
+     * The cached row is asked first: the last sync already carried the route,
+     * and a chat opened now should not look unpinned for the length of a
+     * `GET /api/sessions`. Only when the phone has never stored an answer is
+     * the daemon asked again, and an engine that predates the provider column
+     * simply answers null as it always did.
+     */
+    suspend fun sessionRoute(sid: String): Pair<String, String>? {
+        val cached = runCatchingCancellable { db.sessions().get(sid) }.getOrNull()
+        if (cached != null && cached.provider.isNotBlank() && cached.model.isNotBlank()) {
+            return cached.provider to cached.model
+        }
+        val row = runCatchingCancellable { history.sessions().firstOrNull { it.id == sid } }
+            .getOrNull() ?: return null
+        // An engine that predates the provider column omits it, so the cached
+        // half is still the best answer for that half.
+        val provider = row.provider.ifBlank { cached?.provider.orEmpty() }
+        val model = row.model.ifBlank { cached?.model.orEmpty() }
+        if (provider.isBlank() || model.isBlank()) return null
+        if (cached == null || cached.provider != provider || cached.model != model) {
+            // Remember what the daemon said, so the next open is local. A failed
+            // write costs one more round trip, not a wrong route.
+            runCatchingCancellable {
+                db.sessions().upsert(
+                    (cached ?: SessionEntity(id = sid)).copy(
+                        provider = provider,
+                        model = model,
+                    ),
+                )
+            }
+        }
+        return provider to model
+    }
 
     /** One chat's goals and plans with statuses, from the daemon. */
     suspend fun objectives(sid: String): com.tulipskun.aixodia.data.remote.ObjectivesPage? =
@@ -951,6 +981,9 @@ internal fun mergeSessionRows(
                 prev?.title?.takeIf { it.isNotBlank() } ?: row.id
             },
             model = row.model,
+            // An engine that predates the provider column omits it; the cached
+            // answer is still the route that chat was last pinned to.
+            provider = row.provider.ifBlank { prev?.provider.orEmpty() },
             lastSnippet = prev?.lastSnippet.orEmpty(),
             lastAt = if (row.id in pending) maxOf(serverAt, prev?.lastAt ?: 0L) else serverAt,
             unread = prev?.unread ?: 0,

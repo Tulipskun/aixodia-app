@@ -25,12 +25,23 @@ class SessionSyncTest {
     @Test fun serverMetadataReplacesStaleLocalRowButKeepsUnreadAndPreview() {
         val merged = mergeSessionRows(
             listOf(local()),
-            listOf(SessionRow(id = "s1", title = "new title", model = "new-model", updatedAt = 200)),
+            listOf(
+                SessionRow(
+                    id = "s1",
+                    title = "new title",
+                    model = "new-model",
+                    provider = "new-provider",
+                    updatedAt = 200,
+                ),
+            ),
             pending = emptySet(),
         ).single()
 
         assertEquals("new title", merged.title)
         assertEquals("new-model", merged.model)
+        // Cached beside the model so the picker opens on the stored route
+        // without waiting for a network read.
+        assertEquals("new-provider", merged.provider)
         assertEquals(200_000L, merged.lastAt)
         assertEquals(4, merged.unread)
         assertEquals("local preview", merged.lastSnippet)
@@ -45,6 +56,17 @@ class SessionSyncTest {
         ).single()
 
         assertEquals(900_000L, merged.lastAt)
+    }
+
+    @Test fun anOldEngineWithoutProviderKeepsTheRouteThePhoneAlreadyKnew() {
+        val merged = mergeSessionRows(
+            listOf(local().copy(provider = "stored-provider")),
+            listOf(SessionRow(id = "s1", title = "server", model = "m", updatedAt = 200)),
+            pending = emptySet(),
+        ).single()
+
+        assertEquals("stored-provider", merged.provider)
+        assertEquals("m", merged.model)
     }
 
     @Test fun blankServerTitleDoesNotEraseTheNameOnThePhone() {

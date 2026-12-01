@@ -18,6 +18,11 @@ data class SessionEntity(
     val id: String,
     val title: String = id,
     val model: String = "",
+    // The provider the chat is pinned to, as the daemon last reported it. It
+    // sits beside the model so the picker can open on the stored route from
+    // the phone: asking the network for it made the model and provider look
+    // blank for the length of a round trip every time a chat was opened.
+    val provider: String = "",
     val lastSnippet: String = "",
     val lastAt: Long = 0,
     val unread: Int = 0,
@@ -205,7 +210,7 @@ interface MessageDao {
  * error and not a warning: it throws the first time the database is opened, and
  * the app closes before anything on screen. That is what shipped as v0.1.270.
  */
-internal const val DB_VERSION = 12
+internal const val DB_VERSION = 13
 
 // The version has to move whenever an entity gains a column, and it is the one
 // number nothing else forces you to touch: adding a field to MessageEntity and
@@ -330,10 +335,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        // v13 caches the provider beside the model the session already keeps.
+        // Old rows keep blank and the picker falls back to the daemon's answer
+        // once, exactly as before, then the next sync fills it in.
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         @Volatile private var inst: AppDatabase? = null
         fun get(ctx: Context): AppDatabase = inst ?: synchronized(this) {
             inst ?: Room.databaseBuilder(ctx, AppDatabase::class.java, "aixodia.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
                 .build()
                 .also { inst = it }
         }
