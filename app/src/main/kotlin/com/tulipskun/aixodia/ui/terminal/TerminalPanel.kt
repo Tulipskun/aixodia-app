@@ -55,7 +55,6 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
@@ -1169,13 +1168,12 @@ internal fun TerminalKeys(
     // without reaching for an edge. The modifiers hold the left of the lower
     // row in the order Ctrl, Shift, Alt. The two job keys share the right edge:
     // the whole-line erase (Ctrl-U then Ctrl-K, so it works from the middle
-    // too) sits above the one that replaces the running shell with a fresh
-    // login shell in place — exec $SHELL — which is how a wedged or
-    // half-configured session gets a clean one without a new tab. Every arrow
-    // and page key holds and repeats: nobody walks a file one tap at a time.
-    // The chips latch for one key, so every key on the bar is built with them:
-    // Ctrl then Esc is Ctrl+Esc's bytes, Shift then Tab is the backtab, and a
-    // latched modifier plus an arrow becomes the xterm modified cursor key.
+    // too) sits above Enter, the byte a shell needs to accept a line and the
+    // one key a phone keyboard puts elsewhere on its own. Every arrow and page
+    // key holds and repeats: nobody walks a file one tap at a time. The chips
+    // latch for one key, so every key on the bar is built with them: Ctrl then
+    // Esc is Ctrl+Esc's bytes, Shift then Tab is the backtab, and a latched
+    // modifier plus an arrow becomes the xterm modified cursor key.
     val mods = KeyMods(ctrlOn, altOn, shiftOn)
     Column(Modifier.fillMaxWidth()) {
         // The bar keeps the terminal's own background, so only this line
@@ -1235,11 +1233,7 @@ internal fun TerminalKeys(
                 HoldableKeyChip("\u2192", labelStyle = Arrows, onClick = { onCursor('C') })
             }
             Box(Modifier.weight(1f)) {
-                IconKey(
-                    icon = Icons.Default.Refresh,
-                    contentDescription = "New login shell",
-                    onClick = { onKey("exec \$SHELL\r".toByteArray()) },
-                )
+                KeyChip("\u23CE", onClick = { onKey(TerminalKeys.enter(mods).toByteArray(Charsets.US_ASCII)) })
             }
         }
         Spacer(Modifier.height(6.dp))
