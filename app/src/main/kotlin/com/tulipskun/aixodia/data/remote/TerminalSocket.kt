@@ -449,47 +449,6 @@ class TerminalSocket(
     }
 
     /**
-     * The window was closed on purpose: end the shells, not just the streams.
-     *
-     * Going back to the chat only hides the window, so a trip back keeps every
-     * socket attached. This is the explicit Close action: every tab is ended,
-     * the saved list is cleared, and the next open starts on a fresh shell
-     * instead of handing back tabs the user thought they had closed.
-     */
-    @Synchronized
-    fun endAllTabs() {
-        wanted = false
-        dialJob?.cancel()
-        dialJob = null
-        refreshJob?.cancel()
-        refreshJob = null
-        // dropLink issues the engine-side close for every id (the control frame
-        // may have no socket behind it if the tab had already ended).
-        links.values.toList().forEach { dropLink(it, kill = true) }
-        // A tab the window listed before any link attached has no stream to
-        // close, and its shell is on the engine just the same. Closing the
-        // terminal while the engine is down would otherwise leave every one of
-        // them to be handed back as tabs when it comes up again.
-        _sessions.value.filter { it !in links.keys }.forEach { forgetClosed(it, kill = true) }
-        links.clear()
-        activeLink = null
-        _sessions.value = emptyList()
-        _sessionPids.value = emptyMap()
-        _sessionTitles.value = emptyMap()
-        _activeSessionId.value = ""
-        _state.value = TermState.CLOSED
-        _error.value = 0
-        _detail.value = ""
-        scope.launch {
-            // dropLink already removes each id; these make sure nothing is left
-            // behind if a tab had no id yet.
-            settings.saveTerminalSessionIds(emptyList())
-            settings.saveTerminalSessionPids(emptyMap())
-            settings.clearTerminalSessionId()
-        }
-    }
-
-    /**
      * True while any tab is dialing or up — the terminal is doing something and
      * does not need to be poked.
      */

@@ -134,6 +134,7 @@ import com.tulipskun.aixodia.ui.display.ConsoleBar
 import com.tulipskun.aixodia.ui.display.EmptyChatState
 import com.tulipskun.aixodia.ui.display.ErrorCard
 import com.tulipskun.aixodia.ui.display.drawerFloorGuard
+import com.tulipskun.aixodia.ui.engines.DrawerNavRow
 import com.tulipskun.aixodia.ui.display.GoalsCard
 import com.tulipskun.aixodia.ui.display.LiveAnswer
 import com.tulipskun.aixodia.ui.display.LiveThink
@@ -221,8 +222,8 @@ fun ChatScreen(
     // visible window. Back only hides the window: every WebSocket stays
     // attached and every emulator keeps its screen, so returning to the
     // terminal lands on the same tab with the same scrollback instead of
-    // redialing or starting a new shell. Only the terminal's own Close action
-    // ends the tabs (see TerminalWindow.closeWindow).
+    // redialing or starting a new shell. A shell is ended from the drawer, one
+    // tab at a time, by holding the row that names it.
     val terminalSocket = remember(settings, history, clientToken) { TerminalSocket(settings, history, clientToken) }
     val terminalUi = remember(terminalSocket) { TerminalUiState(terminalSocket) }
     val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -319,18 +320,14 @@ fun ChatScreen(
         // engine and every tab's WebSocket stays attached for the trip back.
         //
         // Back leaves for the engine list — the terminal is opened from a card,
-        // so that is the screen behind it. The window's own Close ends the shells
-        // and lands in the chat instead, because that is the pane a reader who
-        // just closed their terminal is working in.
+        // so that is the screen behind it. Leaving only hides the window; the
+        // shells stay running on the engine with their tabs attached. A shell is
+        // ended from the drawer, one tab at a time, by holding the row that names
+        // it, so the window never needs an action that ends them all.
         TerminalWindow(
             socket = terminalSocket,
             ui = terminalUi,
             onLeave = { nav.back() },
-            // Closing the tabs lands in the chat, not one place up: the shells are
-            // gone, and the pane behind the window is where the reader works. A
-            // terminal opened straight from a card has no chat behind it, so it
-            // closes onto the list it was opened from.
-            onClose = { if (!nav.backTo(Place.Chat)) nav.home() },
         )
         return
     }
@@ -764,79 +761,34 @@ fun ChatScreen(
                 onNewChat = { vm.newChat(); scope.launch { drawer.close() } },
                 onOpen = { id -> vm.openChat(id); scope.launch { drawer.close() } },
                 onLongPress = { pending = it },
+                onDismiss = { scope.launch { drawer.close() } },
                 footer = {
                     Column(Modifier.fillMaxWidth()) {
-                        // Providers and Settings are the two controls over the
-                        // machine, so they sit together at the foot of the
-                        // drawer. Providers had a row here once and lost it when
-                        // the footer was restyled; without it a provider that
-                        // ran out of keys could not be re-keyed from the phone
-                        // at all, because every other path to that screen was
-                        // dead code.
                         // The drawer says where the reader can go in the rest of
                         // the app, not only which chats exist: leaving the chat for
                         // the engine list was the back button's job alone, and a
-                        // drawer with no way home is a room with one door.
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    scope.launch { drawer.close() }
-                                    nav.home()
-                                }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Default.Devices,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                stringResource(R.string.engines),
-                                modifier = Modifier.padding(start = 10.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { openFromDrawer(Place.Providers) }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Default.Key,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                stringResource(R.string.providers),
-                                modifier = Modifier.padding(start = 10.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { openFromDrawer(Place.Backup) }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                Icons.Default.CloudUpload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                stringResource(R.string.backup_and_restore),
-                                modifier = Modifier.padding(start = 10.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
+                        // drawer with no way home is a room with one door. Each
+                        // row is a destination and gets a destination's height, so
+                        // a thumb never has to aim at a line of text.
+                        DrawerNavRow(
+                            icon = Icons.Default.Devices,
+                            label = stringResource(R.string.engines),
+                            current = false,
+                            onClick = { scope.launch { drawer.close() }; nav.home() },
+                        )
+                        // Providers and Settings are controls over the machine.
+                        DrawerNavRow(
+                            icon = Icons.Default.Key,
+                            label = stringResource(R.string.providers),
+                            current = false,
+                            onClick = { openFromDrawer(Place.Providers) },
+                        )
+                        DrawerNavRow(
+                            icon = Icons.Default.CloudUpload,
+                            label = stringResource(R.string.backup_and_restore),
+                            current = false,
+                            onClick = { openFromDrawer(Place.Backup) },
+                        )
                         // Settings lives in the drawer, like ChatGPT and Claude put
                         // it behind the hamburger, instead of an icon crowding the
                         // top bar next to the status dot. The footer is anchored to

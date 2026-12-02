@@ -83,11 +83,10 @@ class Nav(initial: List<Place> = listOf(Place.Engines)) {
     /**
      * Shows the newest occurrence of [place] and drops everything above it.
      *
-     * Closing a terminal lands in the chat it was opened from, not one place up:
-     * the tabs are gone, so the pane behind the window is the only one that
-     * still has something to show. False when the history never held [place] —
-     * a terminal opened from a card has no chat behind it, and its caller has to
-     * decide where that goes.
+     * Used where a place must be returned to in one step rather than by popping
+     * the history one entry at a time — the engine list from a device screen.
+     * False when the history never held [place], and the caller has to decide
+     * where that goes.
      */
     fun backTo(place: Place): Boolean {
         val index = places.indexOfLast { it == place }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.RowScope
@@ -28,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Key
@@ -45,7 +47,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -66,16 +70,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -268,9 +277,29 @@ fun EnginesScreen(
         drawerContent = {
             ModalDrawerSheet(
                 drawerContainerColor = MaterialTheme.colorScheme.background,
-                modifier = Modifier.width(268.dp),
+                modifier = Modifier.width(300.dp),
             ) {
                 Column(Modifier.fillMaxSize().padding(Space.s3)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "AIxodia",
+                            modifier = Modifier.weight(1f).padding(start = Space.s1),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        IconButton(onClick = { scope.launch { drawer.close() } }) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Close menu",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(bottom = Space.s1))
+                    DrawerSectionLabel("Navigate")
                     DrawerNavRow(
                         icon = Icons.Default.Devices,
                         label = "Engines",
@@ -283,6 +312,8 @@ fun EnginesScreen(
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenDroidime() },
                     )
+                    Spacer(Modifier.height(Space.s2))
+                    DrawerSectionLabel("Machine")
                     // The same controls the chat's drawer carries, at the same
                     // depth: a key that ran out is repaired from either screen.
                     DrawerNavRow(
@@ -579,8 +610,12 @@ internal fun DrawerNavRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .clickable(onClick = onClick)
+            .defaultMinSize(minHeight = 48.dp)
+            .clip(MaterialTheme.shapes.small)
+            .clickable(role = Role.Button, onClick = onClick)
+            // The current destination is drawn with a surface and an outline,
+            // but a screen reader must hear it too: colour alone is not state.
+            .semantics { selected = current }
             .then(
                 if (current) Modifier
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
@@ -604,6 +639,18 @@ internal fun DrawerNavRow(
                     else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+}
+
+/** A drawer's section heading: the same label the chat list uses over its groups. */
+@Composable
+internal fun DrawerSectionLabel(label: String) {
+    Text(
+        label.uppercase(),
+        modifier = Modifier.padding(start = Space.s3, top = Space.s2, bottom = Space.s1),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        letterSpacing = 0.9.sp,
+    )
 }
 
 /**

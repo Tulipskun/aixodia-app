@@ -89,7 +89,10 @@
     <string name="terminal_session_starting">starting…</string>
     <string name="terminal_active">Active</string>
     <string name="terminal_window">Window title</string>
-    <string name="terminal_close">Close terminal</string>
+    <string name="terminal_connection">Connection</string>
+    <string name="terminal_leave">Leave terminal</string>
+    <string name="terminal_leave_hint">The shells keep running on the machine.</string>
+    <string name="terminal_dismiss">Close menu</string>
     <string name="terminal_close_session">Close session</string>
     <string name="terminal_close_session_title">Close this shell?</string>
     <string name="terminal_close_session_body">The shell and every process running in it will stop. This cannot be undone.</string>
@@ -142,6 +145,7 @@
 
     <!-- Drawer. -->
     <string name="drawer_chats">Chats</string>
+    <string name="drawer_close">Close menu</string>
     <string name="drawer_search">Search chats…</string>
     <string name="drawer_empty_title">No chats yet</string>
     <string name="drawer_empty_hint">Press "New chat" to start talking to the agent</string>

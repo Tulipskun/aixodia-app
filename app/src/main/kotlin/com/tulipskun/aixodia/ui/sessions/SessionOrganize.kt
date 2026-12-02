@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -24,6 +25,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.OutlinedButton
@@ -106,8 +108,14 @@ fun sessionTitle(sessions: List<ChatSession>, id: String): String =
     sessions.firstOrNull { it.id == id }?.title?.takeIf { it.isNotBlank() } ?: id.ifBlank { "New chat" }
 
 /**
- * Drawer content: search + new chat + date-grouped session list.
- * Typical AI chatbot sidebar pattern (ChatGPT / Claude mobile).
+ * Drawer content: a header that names the sheet and dismisses it, then search,
+ * new chat and the date-grouped session list, with the caller's app rows pinned
+ * at the foot.
+ *
+ * It is a navigation drawer, so it follows the pattern Material documents: a
+ * modal sheet with its own way out, destinations grouped under section labels
+ * with dividers, a 48dp row for anything tappable, and an active destination
+ * marked by more than colour.
  */
 @Composable
 fun SessionDrawerContent(
@@ -116,6 +124,7 @@ fun SessionDrawerContent(
     onNewChat: () -> Unit,
     onOpen: (String) -> Unit,
     onLongPress: (ChatSession) -> Unit,
+    onDismiss: () -> Unit,
     footer: @Composable () -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
@@ -137,14 +146,35 @@ fun SessionDrawerContent(
         drawerTonalElevation = 0.dp,
         drawerShape = RoundedCornerShape(0.dp),
     ) {
-        // The list scrolls and takes the room it needs; the footer stays pinned
-        // to the bottom of the sheet. Sharing one scroll left the footer
-        // floating mid-sheet with dead space under it.
         Column(
             Modifier
                 .fillMaxWidth()
                 .padding(bottom = 16.dp),
         ) {
+            // A drawer must be dismissable without knowing the swipe: the
+            // header carries the control and names what is being left.
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.app_name),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = stringResource(R.string.drawer_close),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+
             // Lazy, not a Column that composes every row: a few hundred chats
             // were all built and measured on every open, and the search filter
             // walked the whole set on the main thread.
@@ -159,7 +189,7 @@ fun SessionDrawerContent(
                     Text(
                         stringResource(R.string.drawer_chats).uppercase() + "  \u00b7  " +
                             pluralStringResource(R.plurals.drawer_sessions, sessions.size, sessions.size),
-                        modifier = Modifier.padding(start = 12.dp, top = 16.dp, end = 12.dp, bottom = 8.dp),
+                        modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 8.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         letterSpacing = 0.9.sp,
@@ -174,7 +204,7 @@ fun SessionDrawerContent(
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                             .border(1.dp, MaterialTheme.aixodia.line, MaterialTheme.shapes.small)
                             .clickable(onClick = onNewChat)
-                            .defaultMinSize(minHeight = 44.dp)
+                            .defaultMinSize(minHeight = 48.dp)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -196,7 +226,7 @@ fun SessionDrawerContent(
                         value = query,
                         onValueChange = { query = it },
                         modifier = Modifier
-                            .padding(horizontal = 16.dp)
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
                             .fillMaxWidth(),
                         placeholder = { Text(stringResource(R.string.drawer_search)) },
                         leadingIcon = {
@@ -206,7 +236,7 @@ fun SessionDrawerContent(
                         shape = MaterialTheme.shapes.medium,
                     )
                 }
-                item(key = "divider") { HorizontalDivider(Modifier.padding(vertical = 12.dp)) }
+                item(key = "divider") { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
                 if (sessions.isEmpty()) {
                     item(key = "empty") {
                         Column(
@@ -245,7 +275,7 @@ fun SessionDrawerContent(
                         item(key = "g-" + group.label) {
                             Text(
                                 stringResource(group.labelRes).uppercase(),
-                                modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp),
+                                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 letterSpacing = 0.9.sp,

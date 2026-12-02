@@ -48,6 +48,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -60,6 +61,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -95,6 +97,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick as semanticsOnClick
 import androidx.compose.ui.semantics.role
@@ -238,12 +241,6 @@ class TerminalUiState(private val socket: TerminalSocket) {
         }
     }
 
-    /** A deliberately closed terminal starts clean on its next open. */
-    fun reset() {
-        emulators.clear()
-        active = null
-    }
-
     /**
      * Drains every tab's bytes into its grid. This belongs to the screen rather
      * than the visible window: while the user is in the chat the shells keep
@@ -294,14 +291,16 @@ fun TerminalWindow(
     ui: TerminalUiState,
     /** The system back button: leave the window, the shells still running. */
     onLeave: () -> Unit,
-    /** The window's own Close action: the tabs have just been ended. */
-    onClose: () -> Unit,
 ) {
     val state by socket.state.collectAsStateWithLifecycle()
     val errorRes by socket.error.collectAsStateWithLifecycle()
     val detail by socket.detail.collectAsStateWithLifecycle()
     val activeSessionId by socket.activeSessionId.collectAsStateWithLifecycle()
     val sessionTitles by socket.sessionTitles.collectAsStateWithLifecycle()
+    // Collected once, at the window, so the drawer and its list are drawn from
+    // the same snapshot instead of each subscribing for itself.
+    val sessions = socket.sessions.collectAsStateWithLifecycle()
+    val pids = socket.sessionPids.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var ready by remember { mutableStateOf<TermEvent.Ready?>(null) }
@@ -367,10 +366,10 @@ fun TerminalWindow(
                 emulators[id]?.let { socket.rememberModes(id, it.snapshotModes()) }
             }
             // The window is only being hidden (back to chat) or the whole
-            // screen is going away; ChatScreen owns the sockets and closes them
-            // on its own dispose, while Close ends the tabs explicitly
-            // (closeWindow). Tearing them down here is what made returning to
-            // the terminal redial and lose the screen.
+            // screen is going away; ChatScreen owns the sockets, keeps every
+            // tab attached across the hide and closes them only when the whole
+            // screen is disposed. Tearing them down here is what made returning
+            // to the terminal redial and lose the screen.
             if (ui.view === terminalView.value) ui.view = null
         }
     }
@@ -450,26 +449,15 @@ fun TerminalWindow(
     }
 
     val currentOnLeave by rememberUpdatedState(onLeave)
-    val currentOnClose by rememberUpdatedState(onClose)
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val drawerScope = rememberCoroutineScope()
 
-    // Closing the window closes the terminal: the shells are ended on the
-    // engine and the saved tab list is cleared, so reopening the terminal
-    // starts fresh instead of handing back the tabs that were closed.
-    val closeWindow = {
-        socket.endAllTabs()
-        ui.reset()
-        TerminalLiveService.stop(context)
-        currentOnClose()
-    }
-
-    // Back leaves the window instead of closing the terminal: the drawer closes
-    // first, then the screen the window was opened from is shown again with every
-    // tab still attached. The explicit "Close terminal" action in the drawer is
-    // the only thing that ends shells. Compose's BackHandler callbacks run
-    // newest-first, so this one is layered above the chat screen's own handler;
-    // that one only fires if this one is not composed.
+    // Leaving the window leaves the terminal running: every shell stays on the
+    // engine with its WebSocket attached, so coming back lands on the same tabs.
+    // There is no action here that ends them — a shell is ended from the drawer
+    // one tab at a time, by holding the row that names it. BackHandler callbacks
+    // run newest-first, so this one is layered above the chat screen's own
+    // handler; that one only fires if this one is not composed.
     BackHandler {
         if (drawerState.isOpen || drawerState.targetValue != DrawerValue.Closed) {
             drawerScope.launch { drawerState.close() }
@@ -518,7 +506,9 @@ fun TerminalWindow(
                 drawerContentColor = InkText,
             ) {
                 TerminalSidebar(
-                    socket = socket,
+                    sessions = sessions.value,
+                    pids = pids.value,
+                    activeSessionId = activeSessionId,
                     status = status,
                     state = state,
                     title = sessionTitles[activeSessionId].orEmpty(),
@@ -530,11 +520,15 @@ fun TerminalWindow(
                         drawerScope.launch { drawerState.close() }
                         closeSession(id)
                     },
-                    onClose = {
+                    onPickSession = {
+                        socket.switchSession(it)
                         drawerScope.launch { drawerState.close() }
-                        closeWindow()
                     },
-                    onPicked = { drawerScope.launch { drawerState.close() } },
+                    onLeave = {
+                        drawerScope.launch { drawerState.close() }
+                        currentOnLeave()
+                    },
+                    onDismiss = { drawerScope.launch { drawerState.close() } },
                 )
             }
         },
@@ -831,21 +825,28 @@ private suspend fun pumpTabOutput(
  * The drawer's one screen: which shells there are and how to get another, then
  * why the link looks the way it does, then the way out.
  *
- * The session list is the first thing below the title because it is what the
- * thumb comes for, and a tab is closed by holding it rather than by a button of
- * its own: the row already names the shell, so a second control that means
- * "close the one you were just looking at" only asks to be mis-tapped.
+ * It reads as a navigation drawer, not a card laid on the page: a header that
+ * names the place and carries the dismiss control, one scrollable body of
+ * labelled sections, and a pinned footer. The session list is the first
+ * section because it is what the thumb comes for, and a tab is closed by
+ * holding it rather than by a button of its own: the row already names the
+ * shell, so a second control that means "close the one you were just looking
+ * at" only asks to be mis-tapped. Leaving is not closing — the footer says
+ * where it goes and that the shells keep running.
  */
 @Composable
-private fun TerminalSidebar(
-    socket: TerminalSocket,
+internal fun TerminalSidebar(
+    sessions: List<String>,
+    pids: Map<String, Int>,
+    activeSessionId: String,
     status: String,
     state: TermState,
     title: String,
     onRestart: () -> Unit,
     onCloseSession: (String) -> Unit,
-    onClose: () -> Unit,
-    onPicked: () -> Unit,
+    onPickSession: (String) -> Unit,
+    onLeave: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
     // The tab a hold picked out, kept with the words that name it so the
     // confirmation can say which shell is about to stop.
@@ -854,26 +855,29 @@ private fun TerminalSidebar(
     Column(
         Modifier
             .fillMaxHeight()
+            .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
     ) {
+        // The header names the place and gives the sheet its own way out. A
+        // modal drawer must be dismissable without knowing the swipe.
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
                 color = InkRaised,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, InkLine),
-                modifier = Modifier.size(46.dp),
+                modifier = Modifier.size(44.dp),
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Default.Terminal,
                         contentDescription = null,
                         tint = Signal,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
             }
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     stringResource(R.string.terminal),
@@ -896,13 +900,28 @@ private fun TerminalSidebar(
                     )
                 }
             }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = stringResource(R.string.terminal_dismiss),
+                    tint = InkDim,
+                )
+            }
         }
+
+        Spacer(Modifier.height(12.dp))
+        // The sheet is the page here too: one hairline under the header, the
+        // same line the console draws between two darks.
+        HorizontalDivider(color = InkLine)
+        Spacer(Modifier.height(12.dp))
 
         // What the running program calls itself (OSC 0/2). tmux answers the
         // program itself and keeps the title, so it lives here beside the shell
         // rather than on a bar of its own over the grid.
         if (title.isNotBlank()) {
-            Spacer(Modifier.height(14.dp))
             Surface(
                 color = InkRaised,
                 shape = RoundedCornerShape(14.dp),
@@ -925,65 +944,62 @@ private fun TerminalSidebar(
                     )
                 }
             }
+            Spacer(Modifier.height(16.dp))
         }
 
-        Spacer(Modifier.height(18.dp))
         Column(
             Modifier
                 .weight(1f)
+                .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(R.string.terminal_sessions),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = InkDim,
-                )
-                NewSessionButton(onClick = onRestart)
-            }
+            SectionLabel(
+                label = stringResource(R.string.terminal_sessions),
+                count = sessions.size,
+            )
+            Spacer(Modifier.height(8.dp))
+            NewSessionButton(onClick = onRestart, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(10.dp))
-            TerminalSessionBar(
-                socket = socket,
-                onPicked = onPicked,
+            TerminalSessionList(
+                sessions = sessions,
+                pids = pids,
+                active = activeSessionId,
+                onPicked = onPickSession,
                 onLongPressed = { id, label -> pendingClose = id to label },
             )
 
             Spacer(Modifier.height(24.dp))
+            SectionLabel(label = stringResource(R.string.terminal_connection))
+            Spacer(Modifier.height(8.dp))
             Surface(
                 color = InkRaised,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-                    Text(
-                        "CONNECTION",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = InkDim,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        status.ifBlank { "—" },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = InkText,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    status.ifBlank { "—" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkText,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                )
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         HorizontalDivider(color = InkLine)
-        Spacer(Modifier.height(4.dp))
         SidebarAction(
-            label = stringResource(R.string.terminal_close),
-            icon = Icons.Default.Close,
-            onClick = onClose,
+            label = stringResource(R.string.terminal_leave),
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            onClick = onLeave,
+        )
+        Text(
+            stringResource(R.string.terminal_leave_hint),
+            style = MaterialTheme.typography.labelSmall,
+            color = InkDim,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 
@@ -1022,18 +1038,47 @@ private fun TerminalSidebar(
 }
 
 @Composable
-private fun NewSessionButton(onClick: () -> Unit) {
-    val shape = RoundedCornerShape(50)
+private fun SectionLabel(label: String, count: Int? = null) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label.uppercase(),
+            style = MaterialTheme.typography.labelMedium,
+            color = InkDim,
+            letterSpacing = 0.9.sp,
+        )
+        if (count != null && count > 0) {
+            Text(
+                "$count",
+                style = MaterialTheme.typography.labelMedium,
+                color = InkDim,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NewSessionButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(12.dp)
     Surface(
         color = InkActive,
         shape = shape,
         border = BorderStroke(1.dp, InkLine),
-        modifier = Modifier
+        modifier = modifier
             .clip(shape)
             .clickable(onClick = onClick),
     ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 44.dp)
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1042,16 +1087,17 @@ private fun NewSessionButton(onClick: () -> Unit) {
                 tint = Signal,
                 modifier = Modifier.size(16.dp),
             )
-            Spacer(Modifier.width(5.dp))
+            Spacer(Modifier.width(8.dp))
             Text(
                 stringResource(R.string.terminal_new),
-                style = MaterialTheme.typography.labelMedium,
-                color = Signal,
+                style = MaterialTheme.typography.bodyMedium,
+                color = InkText,
             )
         }
     }
 }
 
+/** The footer's way out: a full-width row, not a floating link under a list. */
 @Composable
 private fun SidebarAction(
     label: String,
@@ -1062,8 +1108,9 @@ private fun SidebarAction(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 13.dp),
+            .clickable(role = Role.Button, onClick = onClick)
+            .defaultMinSize(minHeight = 48.dp)
+            .padding(horizontal = 10.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -1573,15 +1620,13 @@ private fun TerminalComposer(
 }
 
 @Composable
-private fun TerminalSessionBar(
-    socket: TerminalSocket,
-    onPicked: () -> Unit,
+internal fun TerminalSessionList(
+    sessions: List<String>,
+    pids: Map<String, Int>,
+    active: String,
+    onPicked: (String) -> Unit,
     onLongPressed: (id: String, label: String) -> Unit,
 ) {
-    val sessions by socket.sessions.collectAsStateWithLifecycle()
-    val pids by socket.sessionPids.collectAsStateWithLifecycle()
-    val active by socket.activeSessionId.collectAsStateWithLifecycle()
-
     if (sessions.isEmpty()) {
         Surface(
             color = InkRaised,
@@ -1628,13 +1673,12 @@ private fun TerminalSessionBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(shape)
+                    .semantics { this.selected = selected }
                     .combinedClickable(
-                        onClick = {
-                            socket.switchSession(id)
-                            onPicked()
-                        },
+                        onClick = { onPicked(id) },
                         onLongClick = { onLongPressed(id, "Shell ${i + 1}  ·  $subtitle") },
-                    ),
+                    )
+                    .defaultMinSize(minHeight = 48.dp),
             ) {
                 Row(
                     Modifier.padding(horizontal = 12.dp, vertical = 11.dp),

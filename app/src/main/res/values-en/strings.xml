@@ -25,6 +25,7 @@
     <string name="token_fields_help">Comma separated, in the order you want to read them\nAvailable: in out rate model time\nDefault: in,out,rate,model,time</string>
 
     <!-- First-launch sign-in (see values/ for the note). -->
+    <string name="drawer_close">Close the menu</string>
     <string name="login_title">Welcome to AIxodia</string>
     <string name="login_subtitle">Enter your Cloudflare API token to get started.</string>
     <string name="login_token_label">Cloudflare API token</string>
@@ -36,7 +37,10 @@
     <string name="login_advanced">Advanced settings</string>
     <string name="terminal">Terminal</string>
     <string name="terminal_window">Window title</string>
-    <string name="terminal_close">Close the terminal</string>
+    <string name="terminal_connection">Connection</string>
+    <string name="terminal_leave">Leave the terminal</string>
+    <string name="terminal_leave_hint">The shells keep running on the machine.</string>
+    <string name="terminal_dismiss">Close the menu</string>
     <string name="terminal_open_new">Open a new shell</string>
     <string name="terminal_connecting">Connecting…</string>
     <string name="terminal_no_address">No daemon address yet — wait for the app to find the machine</string>

@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryFull
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Key
@@ -37,7 +38,9 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -66,6 +69,7 @@ import com.tulipskun.aixodia.data.remote.DeviceDirectory
 import com.tulipskun.aixodia.ui.display.ConsoleBar
 import com.tulipskun.aixodia.ui.display.ScreenHead
 import com.tulipskun.aixodia.ui.engines.DrawerNavRow
+import com.tulipskun.aixodia.ui.engines.DrawerSectionLabel
 import com.tulipskun.aixodia.ui.engines.EngineAction
 import com.tulipskun.aixodia.ui.engines.MetricCell
 import com.tulipskun.aixodia.ui.theme.Space
@@ -165,9 +169,29 @@ fun DroidimeScreen(
         drawerContent = {
             ModalDrawerSheet(
                 drawerContainerColor = MaterialTheme.colorScheme.background,
-                modifier = Modifier.width(268.dp),
+                modifier = Modifier.width(300.dp),
             ) {
                 Column(Modifier.fillMaxSize().padding(Space.s3)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "AIxodia",
+                            modifier = Modifier.weight(1f).padding(start = Space.s1),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        IconButton(onClick = { scope.launch { drawer.close() } }) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Close menu",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(bottom = Space.s1))
+                    DrawerSectionLabel("Navigate")
                     DrawerNavRow(
                         icon = Icons.Default.Devices,
                         label = "Engines",
@@ -180,19 +204,21 @@ fun DroidimeScreen(
                         current = true,
                         onClick = { scope.launch { drawer.close() } },
                     )
+                    Spacer(Modifier.height(Space.s2))
+                    DrawerSectionLabel("Machine")
                     DrawerNavRow(
                         icon = Icons.Default.CloudUpload,
                         label = "Backup & restore",
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenBackup() },
                     )
-                    Spacer(Modifier.weight(1f))
                     DrawerNavRow(
                         icon = Icons.Default.Key,
                         label = "Providers",
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenProviders() },
                     )
+                    Spacer(Modifier.weight(1f))
                     DrawerNavRow(
                         icon = Icons.Default.Settings,
                         label = "Settings",
