@@ -60,7 +60,13 @@ fun friendlyError(raw: String): String {
         "tunnel" in s || "connection refused" in s || "no such host" in s ->
             "Cannot reach the daemon. Check that the machine running ai-engine is still up."
 
-        "502" in s || "503" in s || "504" in s || "upstream" in s || "unavailable" in s ->
+        // A 503 is the provider saying "not now". Name the status so the user
+        // can tell it apart from a key or quota problem, and say plainly that
+        // nothing about the model was changed — the question is kept for Retry.
+        "503" in s ->
+            "HTTP 503 — the provider is temporarily unavailable. Try again later; the model has not been changed."
+
+        "502" in s || "504" in s || "upstream" in s || "unavailable" in s ->
             "The provider is temporarily unavailable. Try again later."
 
         else ->

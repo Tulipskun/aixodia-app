@@ -87,6 +87,14 @@ class ErrorTextTest {
             friendlyError("upstream HTTP 503: model claude-x is not available for this key"),
         )
 
+    // A bare 503 — no message from the provider — still has to say what
+    // happened, and must not claim the model was switched: it never is.
+    @Test fun bare503NamesTheStatusAndKeepsTheModel() =
+        assertEquals(
+            "HTTP 503 — the provider is temporarily unavailable. Try again later; the model has not been changed.",
+            friendlyError("the run failed: 503"),
+        )
+
     @Test fun unknownErrorFallsBack() =
         assertEquals("Failed to send the message. Please try again.", friendlyError("something odd"))
 }

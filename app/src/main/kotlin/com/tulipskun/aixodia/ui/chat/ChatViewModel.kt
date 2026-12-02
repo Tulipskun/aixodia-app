@@ -649,9 +649,14 @@ class ChatViewModel(
         viewModelScope.launch {
             repo.liveFrames.collect { f ->
                 if (f.sessionId.isNotEmpty() && f.sessionId != sessionId) return@collect
-                // Any frame, an ack included, means the daemon has the turn.
+                // Any frame, an ack included, means the daemon has the turn, so
+                // the clock starts again. Only a frame from the running turn
+                // counts as the daemon answering: the ack is sent by this app
+                // as soon as the POST succeeds, before any agent work begins.
+                // Counting it as "heard" disarmed the silence watcher and left
+                // a turn that died before its first token busy forever.
                 lastFrameAt = SystemClock.elapsedRealtime()
-                turnHeard = true
+                turnHeard = f.kind != "ack"
                 when (f.kind) {
                     // One streamed chunk: append to the bubble the phone is
                     // already showing.
@@ -1875,10 +1880,13 @@ class ChatViewModel(
             // can be on screen in the same frame as the tap.
             runCatchingCancellable {
                 if (!switchChat(id, request)) return@launch
+                // The route is already on the phone in Room. Read it before the
+                // network selection: waiting for `completeSelection` made the
+                // model button show the catalogue default and then change.
                 val owner = chatOwner()
                 val version = routeVersion
-                if (!completeSelection(id, request)) return@launch
                 readRoute(owner, version)
+                if (!completeSelection(id, request)) return@launch
                 if (owns(owner) && request == navigationVersion) recoverInterruptedTurn()
             }.onFailure {
                 if (request == navigationVersion) notice.value = "Failed to open chat: ${it.message}"

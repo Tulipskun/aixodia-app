@@ -59,6 +59,15 @@ class ChatRepository(
     private val _active = MutableStateFlow("default")
     val activeSession: StateFlow<String> = _active
 
+    /**
+     * The id of the question the daemon last acknowledged in each chat. An ack
+     * carries it, but the committed user row that follows does not: the engine
+     * numbers turns without echoing the phone's id. Keeping it here lets the
+     * merge recognise that row as the same question the phone already drew,
+     * even when the daemon rewrote its text (a file note) or gave it a new seq.
+     */
+    private val ackedClientIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     init {
         scope.launch {
             socket.frames.collect {
@@ -850,6 +859,10 @@ class ChatRepository(
     private suspend fun onFrame(f: AiOutput) {
         if (f.kind == "ack" && f.clientMsgId.isNotBlank()) {
             db.messages().markAcked(f.clientMsgId)
+            val sid = f.sessionId.ifBlank {
+                db.messages().allPending().firstOrNull { it.clientMsgId == f.clientMsgId }?.sessionId
+            }.orEmpty()
+            if (sid.isNotBlank()) ackedClientIds[sid] = f.clientMsgId
         }
         if (f.sessionId.isBlank()) return
         val sid = f.sessionId
@@ -860,7 +873,7 @@ class ChatRepository(
         }
         db.withTransaction {
             val local = db.messages().allNow(sid)
-            val merged = mergeCommittedTurns(local, entities, f.clientMsgId)
+            val merged = mergeCommittedTurns(local, entities, f.clientMsgId.ifBlank { ackedClientIds[sid].orEmpty() })
             val keptSeqs = merged.map { it.seq }.toSet()
             for (row in local) {
                 if (row.seq !in keptSeqs) db.messages().deleteOne(sid, row.seq)

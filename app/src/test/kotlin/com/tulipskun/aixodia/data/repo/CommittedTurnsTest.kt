@@ -39,6 +39,20 @@ class CommittedTurnsTest {
         assertEquals(listOf(old, committed.copy(clientMsgId = "c1")), merged)
     }
 
+    // The engine does not echo the phone's id on the committed turn, so the
+    // repository has to remember it from the ack and hand it to the merge.
+    // Without that remembered id, the optimistic row and the daemon's row are
+    // two different seqs and the chat shows the same question twice.
+    @Test fun aCommittedQuestionWithoutAnIdIsNotATwinUnlessTheAckIdIsCarried() {
+        val optimistic = row(2, "user", "photo", "c1")
+        val committed = row(6, "user", "photo\n[ไฟล์แนบ]")
+        val withoutAck = mergeCommittedTurns(listOf(optimistic), listOf(committed), "")
+        assertEquals(2, withoutAck.size)
+
+        val withAck = mergeCommittedTurns(listOf(optimistic), listOf(committed), "c1")
+        assertEquals(listOf(committed.copy(clientMsgId = "c1")), withAck)
+    }
+
     @Test fun seqCollisionDoesNotLoseAnotherQueuedQuestion() {
         val queued = row(3, "user", "next question", "c2").copy(pending = true)
         val answer = row(3, "model", "answer")

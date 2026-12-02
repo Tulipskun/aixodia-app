@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -353,6 +354,23 @@ class ChatViewModelDraftTest {
     @Test fun `startup reads the saved session when composition has not emitted it yet`() = modelTest(initialSession = "") { vm ->
         assertEquals("A", vm.sessionId)
         verify(repo).ensureSession("A")
+    }
+
+    @Test fun `an ack alone does not disarm the silence watcher`() = modelTest { vm ->
+        connection.value = ConnState.ONLINE
+        vm.send("first")
+        runCurrent()
+        // The ack is this app's own note that the POST succeeded. It must start
+        // the clock, but it is not the daemon answering the turn: a turn that
+        // dies before its first token used to stay busy forever.
+        frames.emit(AiOutput(sessionId = "A", kind = "ack", clientMsgId = "c1"))
+        runCurrent()
+        assertTrue(vm.busy.value)
+        clock.`when`<Long> { SystemClock.elapsedRealtime() }.thenReturn(47_000L)
+        advanceTimeBy(46_000L)
+        runCurrent()
+        assertFalse(vm.busy.value)
+        assertTrue(vm.errorCard.value.contains("daemon did not answer"))
     }
 
     @Test fun `queued live mutations cannot survive stop and repaint the next turn`() = modelTest { vm ->
