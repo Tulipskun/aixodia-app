@@ -172,6 +172,12 @@ fun ScreenPanel(
     // to notice the tunnel was gone.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, baseUrl) {
+        // Dial before the observer is added: addObserver hands an already STARTED
+        // lifecycle its ON_START at once, and a socket that has not dialled yet
+        // would answer with reconnect() to an empty target first. The link is
+        // the thing that gives this pane a picture; the observer only maintains
+        // it while the app is in the foreground.
+        socket.connect(baseUrl)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
@@ -182,7 +188,6 @@ fun ScreenPanel(
             }
         }
         lifecycle.addObserver(observer)
-        socket.connect(baseUrl)
         onDispose {
             lifecycle.removeObserver(observer)
             socket.close()
@@ -194,6 +199,13 @@ fun ScreenPanel(
             when (event) {
                 is ScreenSocket.Event.Ready -> {
                     hello = event.hello
+                    // A reopened pane starts from a blank bitmap, and a video
+                    // decoder starts from no picture at all. The engine sends a
+                    // full JPEG frame when a link opens, but a keyframe can be
+                    // lost between hello and the TextureView attaching. Asking
+                    // here is cheap and makes the first picture certain in both
+                    // codecs, so a fresh pane is never left looking black.
+                    socket.requestKeyframe()
                     // The engine reports the quality it is encoding at, which is
                     // its own default until this phone says otherwise. A reader
                     // who chose a sharpness expects it back on the next visit, so

@@ -87,7 +87,15 @@ class VideoSurface(
     fun submit(accessUnit: ByteArray, keyframe: Boolean) {
         val codec = codec ?: return
         val handler = handler ?: return
-        if (awaitingKeyframe && !keyframe) return
+        // A frame that does not stand on its own is dropped until a keyframe has
+        // been seen, because a partly-known picture decodes to garbage that is
+        // worse to look at than the last good frame. Say so when dropping: a
+        // decoder starts every fresh link awaiting a keyframe, and silence here
+        // leaves a reopened pane black until the encoder sends one on its clock.
+        if (needsKeyframe(awaitingKeyframe, keyframe)) {
+            dropForMissingKeyframe()
+            return
+        }
         handler.post {
             val decoder = codec
             var dropped = false
@@ -129,10 +137,14 @@ class VideoSurface(
                 restart()
             }
             if (dropped) {
-                awaitingKeyframe = true
-                onNeedKeyframe()
+                dropForMissingKeyframe()
             }
         }
+    }
+
+    private fun dropForMissingKeyframe() {
+        awaitingKeyframe = true
+        onNeedKeyframe()
     }
 
     /** Rebuilds the decoder, which is the only reliable repair after a failure. */
@@ -161,6 +173,14 @@ class VideoSurface(
     }
 
     private var frameTime = 0L
+
+    /**
+     * Whether an access unit has to be dropped because the decoder has no
+     * picture it can predict from. Kept on its own so the decision that leaves
+     * a reopened pane black is a tested one rather than a line in a thread.
+     */
+    internal fun needsKeyframe(awaiting: Boolean, keyframe: Boolean): Boolean =
+        awaiting && !keyframe
 
     private companion object {
         const val TAG = "AixodiaVideo"
