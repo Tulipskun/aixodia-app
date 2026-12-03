@@ -135,23 +135,41 @@ class EngineDirectory(
      * where an engine already publishes its CPU, memory and disk. Nothing new is
      * asked of it, and an engine that is not reachable simply has no reading.
      */
-    suspend fun health(url: String): Health? = withContext(Dispatchers.IO) {
+    suspend fun health(url: String): Health? = check(url).health
+
+    /**
+     * The readings behind one engine's card, and the reason there are none.
+     *
+     * null readings alone said "offline" and nothing else: a card with a dead
+     * machine, a wrong address and a wall in front of it all drew the same word, so
+     * a reader had no way to tell a machine that had stopped from a name that had
+     * never been right. The reason is the probe's own error, carried beside the
+     * silence.
+     */
+    suspend fun check(url: String): Check = withContext(Dispatchers.IO) {
         val base = url.trim().trimEnd('/')
         if (!(base.startsWith("https://") || base.startsWith("http://"))) {
-            return@withContext null
+            return@withContext Check(null, "not an http(s) address")
         }
         val request = Request.Builder().url("$base/healthz")
             .header("Accept", "application/json")
             .get().build()
         try {
             client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext null
-                Health.parse(response.body?.string().orEmpty())
+                if (!response.isSuccessful) return@withContext Check(null, "HTTP ${response.code}")
+                val health = Health.parse(response.body?.string().orEmpty())
+                    ?: return@withContext Check(null, "not an engine")
+                Check(health, "")
             }
-        } catch (_: Exception) {
-            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Check(null, e.message ?: "unreachable")
         }
     }
+
+    /** A card's readings, or the sentence that stands where they would be. */
+    data class Check(val health: Health?, val error: String)
 
     data class Snapshot(
         val engines: List<EngineEntry>,
