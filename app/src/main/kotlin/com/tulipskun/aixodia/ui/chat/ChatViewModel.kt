@@ -10,6 +10,7 @@ import com.tulipskun.aixodia.data.model.AiOutput
 import com.tulipskun.aixodia.data.model.AttachmentRef
 import com.tulipskun.aixodia.data.model.Block
 import com.tulipskun.aixodia.data.model.ChatMessage
+import com.tulipskun.aixodia.data.model.ModelsPage
 import com.tulipskun.aixodia.data.model.ProviderStatus
 import com.tulipskun.aixodia.data.model.ProviderView
 import com.tulipskun.aixodia.data.model.StoredTotals
@@ -447,6 +448,8 @@ class ChatViewModel(
     val providers = MutableStateFlow<List<ProviderView>>(emptyList())
     /** Same catalogue's global health/key counts, shown as a caption in the session sheet. */
     val providerStatuses = MutableStateFlow<List<ProviderStatus>>(emptyList())
+    /// Per provider, the reason its model list could not be read.
+    val providerErrors = MutableStateFlow<Map<String, String>>(emptyMap())
 
     /** Model, tokens, elapsed time and rate for the footer. */
     val turnStats = MutableStateFlow(TurnStats())
@@ -1395,10 +1398,13 @@ class ChatViewModel(
         val version = routeVersion
         val request = ++catalogueRequest
         viewModelScope.launch {
-            val list = runCatchingCancellable { repo.models() }.getOrDefault(emptyList())
+            val page: ModelsPage? = runCatchingCancellable { repo.models() }.getOrNull()
             val statuses = runCatchingCancellable { repo.providerStatuses() }.getOrDefault(emptyList())
             if (request != catalogueRequest) return@launch
-            providers.value = list
+            providers.value = page?.providers.orEmpty()
+            // A provider that could not be asked says why, instead of standing
+            // there with no models and no word about it.
+            providerErrors.value = page?.errors.orEmpty()
             providerStatuses.value = statuses
             // Start from what this chat already uses: the picker must not look
             // like a pending change just because it was opened.

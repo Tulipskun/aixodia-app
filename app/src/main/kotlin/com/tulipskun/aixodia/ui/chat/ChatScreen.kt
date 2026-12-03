@@ -380,6 +380,9 @@ fun ChatScreen(
     // the keys here let them lag the blocks by one recomposition.
     val providers by vm.providers.collectAsStateWithLifecycle()
     val providerStatuses by vm.providerStatuses.collectAsStateWithLifecycle()
+    // Per provider, why its catalogue could not be read: the picker says it
+    // instead of showing an empty list with no word about it.
+    val providerErrors by vm.providerErrors.collectAsStateWithLifecycle()
     val pickedProvider by vm.selectedProvider.collectAsStateWithLifecycle()
     val pickedModel by vm.selectedModel.collectAsStateWithLifecycle()
     val hasStoredRoute by vm.hasStoredRoute.collectAsStateWithLifecycle()
@@ -729,6 +732,7 @@ fun ChatScreen(
         ChatModelSheet(
             providers = providers,
             statuses = providerStatuses.associateBy { it.id },
+            errors = providerErrors,
             pickedProvider = pickedProvider,
             pickedModel = pickedModel,
             hasStoredRoute = hasStoredRoute,
@@ -1120,6 +1124,7 @@ fun ChatScreen(
 private fun ChatModelSheet(
     providers: List<com.tulipskun.aixodia.data.model.ProviderView>,
     statuses: Map<String, com.tulipskun.aixodia.data.model.ProviderStatus>,
+    errors: Map<String, String>,
     pickedProvider: String,
     pickedModel: String,
     hasStoredRoute: Boolean,
@@ -1244,11 +1249,20 @@ private fun ChatModelSheet(
                     .heightIn(max = 240.dp),
             ) {
                 if (filtered.isEmpty()) {
+                    // An empty list because the daemon could not ask this
+                    // provider says so in the provider's own words: "no matching
+                    // model" reads as "this provider has none", which is the
+                    // wrong conclusion to draw from a wall.
+                    val reason = errors[pickedProvider].orEmpty()
                     item {
                         Text(
-                            stringResource(R.string.no_matching_model),
+                            if (reason.isNotBlank()) reason else stringResource(R.string.no_matching_model),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (reason.isNotBlank()) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             modifier = Modifier.padding(vertical = 8.dp),
                         )
                     }

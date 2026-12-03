@@ -30,6 +30,10 @@ import com.tulipskun.aixodia.data.model.ProviderStatus
 fun AgentSettingsDialog(
     providers: List<ProviderStatus>,
     modelsByProvider: Map<String, List<ModelView>>,
+    // Per provider, the reason its catalogue is empty. An empty list with no
+    // reason reads as "this provider has no models", which is the wrong answer
+    // when the truth is a wall in front of the provider.
+    errors: Map<String, String> = emptyMap(),
     mainRoute: AgentRoute,
     mainGen: GenerationSettings,
     onDismiss: () -> Unit,
@@ -82,6 +86,15 @@ fun AgentSettingsDialog(
                             })
                         }
                     }
+                }
+                // Why a provider's list is empty, in the provider's own words.
+                val modelReason = errors[main.provider].orEmpty()
+                if (modelsByProvider[main.provider].isNullOrEmpty() && modelReason.isNotBlank()) {
+                    Text(
+                        modelReason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 ExposedDropdownMenuBox(expanded = expMainThink, onExpandedChange = { expMainThink = it }) {
                     OutlinedTextField(

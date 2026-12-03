@@ -94,7 +94,13 @@ data class GenerationSettings(
 }
 
 @JsonClass(generateAdapter = true)
-data class ModelsPage(@Json(name = "providers") val providers: List<ProviderView> = emptyList())
+data class ModelsPage(
+    @Json(name = "providers") val providers: List<ProviderView> = emptyList(),
+    // A provider that could not be asked is carried here by name, with the reason
+    // it gave. It used to be dropped: the picker then offered a provider with no
+    // models and no word about why, which reads as "this provider has none".
+    @Json(name = "errors") val errors: Map<String, String> = emptyMap(),
+)
 
 /** One configured provider as the daemon reports it. Keys are never sent back. */
 @JsonClass(generateAdapter = true)

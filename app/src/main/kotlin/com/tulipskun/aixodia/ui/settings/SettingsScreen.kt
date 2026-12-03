@@ -142,6 +142,9 @@ fun SettingsScreen(
     BackHandler(enabled = page != SettingsPage.Main) { page = SettingsPage.Main }
     var probedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var catalogue by remember { mutableStateOf<List<ProviderView>>(emptyList()) }
+    // Per provider, why its catalogue could not be read: the model list says it
+    // rather than reading as "this provider has no models".
+    var catalogueErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var mainRoute by remember { mutableStateOf(AgentRoute()) }
     var mainGeneration by remember { mutableStateOf(GenerationSettings()) }
     // Names the reader cleared, sent once with the save so the daemon removes
@@ -189,7 +192,10 @@ fun SettingsScreen(
             msg = "Couldn't load providers. Check the connection and try again."
             msgIsError = true
         }
-        runCatchingCancellable { history.models() }.getOrNull()?.let { catalogue = it }
+        runCatchingCancellable { history.models() }.getOrNull()?.let {
+            catalogue = it.providers
+            catalogueErrors = it.errors
+        }
         runCatchingCancellable { history.agentSettings() }.getOrNull()?.let {
             mainRoute = AgentRoute(it.main.provider, it.main.model)
             mainGeneration = it.main.generation
@@ -481,6 +487,7 @@ fun SettingsScreen(
         AgentSettingsDialog(
             providers = routable,
             modelsByProvider = modelsByProvider,
+            errors = catalogueErrors,
             mainRoute = mainRoute,
             mainGen = mainGeneration,
             onDismiss = { showAgentDialog = false },

@@ -937,18 +937,22 @@ class HistoryApi(
     /**
      * The providers and models the daemon can route to right now, so the app
      * never has to hardcode a model list or a provider name.
+     *
+     * The whole page and not only its providers: a provider the daemon could not
+     * ask comes back in `errors` with the reason it gave, and a picker that drops
+     * that shows a provider with no models and no word about why.
      */
-    suspend fun models(): List<ProviderView> = withContext(Dispatchers.IO) {
+    suspend fun models(): ModelsPage = withContext(Dispatchers.IO) {
         val c = engineConfig()
-        val base = absoluteUrl(c.daemonUrl) ?: return@withContext emptyList()
+        val base = absoluteUrl(c.daemonUrl) ?: return@withContext ModelsPage()
         runCatching {
             val req = Request.Builder().url("$base/api/models")
                 .header("Authorization", "Bearer " + c.token).get().build()
             client.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) return@use emptyList()
-                modelsAdapter.fromJson(r.body!!.source())?.providers ?: emptyList()
+                if (!r.isSuccessful) return@use ModelsPage()
+                modelsAdapter.fromJson(r.body!!.source()) ?: ModelsPage()
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(ModelsPage())
     }
 
     /** Pins the provider and model for one chat; the daemon keeps it for good. */

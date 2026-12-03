@@ -11,6 +11,7 @@ import com.tulipskun.aixodia.data.local.SessionEntity
 import com.tulipskun.aixodia.data.model.AiOutput
 import com.tulipskun.aixodia.data.model.Block
 import com.tulipskun.aixodia.data.model.ChatMessage
+import com.tulipskun.aixodia.data.model.ModelsPage
 import com.tulipskun.aixodia.data.model.ProviderView
 import com.tulipskun.aixodia.data.model.StoredTotals
 import com.tulipskun.aixodia.data.model.ChatSession
@@ -396,7 +397,8 @@ class ChatRepository(
         if (sid.isBlank()) null else history.undo(sid)
 
     /** The provider and model the daemon currently offers, for the picker. */
-    suspend     fun models(): List<ProviderView> = history.models()
+    /** The catalogue and, per provider, why one could not be asked. */
+    suspend fun models(): ModelsPage = history.models()
 
     /**
      * The daemon's D1 row: tunnel URL, heartbeat age and the unix second it
