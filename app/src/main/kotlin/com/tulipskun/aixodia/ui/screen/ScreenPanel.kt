@@ -69,6 +69,10 @@ fun ScreenPanel(
     var hello by remember { mutableStateOf<ScreenSocket.Hello?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var quality by remember { mutableIntStateOf(62) }
+    // The engine answers with the rate it is actually using, so this is a
+    // starting point until the greeting arrives; a rate the reader chose is
+    // asked for again below.
+    var fps by remember { mutableIntStateOf(15) }
     var mode by remember { mutableStateOf(InputMode.TRACKPAD) }
     var codec by remember { mutableStateOf("jpeg") }
     var keyboardShown by remember { mutableStateOf(false) }
@@ -223,6 +227,15 @@ fun ScreenPanel(
                     if (wantedCodec != null && wantedCodec != event.hello.codec) {
                         codec = wantedCodec
                         socket.settings(codec = wantedCodec)
+                    }
+                    // The rate the engine reports is its own default until this
+                    // phone says otherwise. Asking for the saved one again is
+                    // what carries a choice across an engine restart.
+                    fps = event.hello.fps
+                    val savedFps = socket.savedFps()
+                    if (savedFps != null && savedFps != event.hello.fps) {
+                        fps = savedFps
+                        socket.settings(fps = savedFps)
                     }
                     failure = null
                     // A codec change is a new picture: the surface is resized and
@@ -388,6 +401,7 @@ fun ScreenPanel(
                 settings = settingsOpen,
                 keyboard = keyboardShown,
                 quality = quality,
+                fps = fps,
                 mode = mode,
                 codec = codec,
                 onOpen = { railOpen = it },
@@ -418,6 +432,11 @@ fun ScreenPanel(
                     socket.settings(quality = value)
                 },
                 onQualitySettled = { socket.keepQuality(quality) },
+                onFps = { value ->
+                    fps = value
+                    socket.settings(fps = value)
+                    socket.keepFps(value)
+                },
                 onFit = {
                     if (view?.isActualSize() == true) view?.fitScreen() else view?.actualSize()
                 },

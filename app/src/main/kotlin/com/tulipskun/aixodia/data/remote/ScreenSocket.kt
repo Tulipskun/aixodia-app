@@ -462,6 +462,21 @@ class ScreenSocket(
     }
 
     /**
+     * The frame rate this phone last asked for, or null if it never chose.
+     *
+     * A rate belongs to the link the phone is on, so it is remembered here
+     * rather than left to the engine's default: a visit after an engine restart
+     * should still open at the rate the reader picked.
+     */
+    suspend fun savedFps(): Int? = settings.screenFps()
+
+    /** Records the frame rate, so the next visit opens at it. */
+    fun keepFps(value: Int) {
+        profile = profile.mergedWith(Profile(fps = value))
+        scope.launch { settings.saveScreenFps(value) }
+    }
+
+    /**
      * Whether the picture travels as tiles or as video, for the next visit.
      *
      * A redial repeats the chosen codec through the profile, so switching stays

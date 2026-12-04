@@ -74,6 +74,7 @@ fun SessionChrome(
     settings: Boolean,
     keyboard: Boolean,
     quality: Int,
+    fps: Int,
     mode: InputMode,
     codec: String,
     onOpen: (Boolean) -> Unit,
@@ -86,6 +87,7 @@ fun SessionChrome(
     onCodec: (String) -> Unit,
     onQuality: (Int) -> Unit,
     onQualitySettled: () -> Unit,
+    onFps: (Int) -> Unit,
     onFit: () -> Unit,
     onHold: (String) -> Unit,
     onRelease: () -> Unit,
@@ -148,12 +150,14 @@ fun SessionChrome(
             if (settings) {
                 SettingsPane(
                     quality = quality,
+                    fps = fps,
                     mode = mode,
                     codec = codec,
                     onMode = onMode,
                     onCodec = onCodec,
                     onQuality = onQuality,
                     onQualitySettled = onQualitySettled,
+                    onFps = onFps,
                     onFit = onFit,
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
@@ -361,19 +365,22 @@ private fun Wheel(onScroll: (Int) -> Unit) {
 private val WHEEL_STEP = 24.dp
 
 /**
- * The pane the settings item opens: the two choices a viewer has that the rail
- * has no room for — how a finger becomes a pointer, and how the picture is
- * carried — plus the sharpness, which needs a slider to be adjustable at all.
+ * The pane the settings item opens: the choices a viewer has that the rail has
+ * no room for — how a finger becomes a pointer, how the picture is carried, and
+ * how often it is sent — plus the sharpness, which needs a slider to be
+ * adjustable at all.
  */
 @Composable
 private fun SettingsPane(
     quality: Int,
+    fps: Int,
     mode: InputMode,
     codec: String,
     onMode: (InputMode) -> Unit,
     onCodec: (String) -> Unit,
     onQuality: (Int) -> Unit,
     onQualitySettled: () -> Unit,
+    onFps: (Int) -> Unit,
     onFit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -385,9 +392,9 @@ private fun SettingsPane(
             .border(1.dp, Color(SessionLayout.EDGE_COLOUR), pane)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
-        // Two rows rather than one scrolled row: five choices in one line are
-        // narrower than the pill, and a choice that has to be found by scrolling
-        // is a choice that is not there.
+        // Rows rather than one scrolled row: the choices together are wider than
+        // the pill, and a choice that has to be found by scrolling is a choice
+        // that is not there.
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Choice(mode == InputMode.TRACKPAD, "trackpad") { onMode(InputMode.TRACKPAD) }
             Choice(mode == InputMode.DIRECT, "touch") { onMode(InputMode.DIRECT) }
@@ -397,6 +404,19 @@ private fun SettingsPane(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Choice(codec == "h264", "h264") { onCodec("h264") }
             Choice(codec != "h264", "jpeg") { onCodec("jpeg") }
+        }
+        Spacer(Modifier.height(6.dp))
+        // The rate is a few named steps rather than a slider: a phone link
+        // wants "as low as it goes", and a slider would spend a row of the pill
+        // to make 8, 9 and 10 look different when they do not.
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("fps", color = Color(SessionLayout.EDGE_COLOUR), fontSize = 12.sp)
+            for (rate in intArrayOf(8, 15, 24, 30)) {
+                Choice(fps == rate, "$rate") { onFps(rate) }
+            }
         }
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {

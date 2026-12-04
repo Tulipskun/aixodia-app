@@ -120,6 +120,10 @@ class SettingsStore(private val ctx: Context) {
     // quality on connect, so this only records what this phone chose; without it
     // every revisit opened at whatever the engine's last default was.
     private val screenQuality = intPreferencesKey("screen_quality")
+    // The frame rate this phone asks for, in frames per second. Kept beside the
+    // quality for the same reason: a redial repeats it, and without the store a
+    // revisit would open at the engine's default again.
+    private val screenFps = intPreferencesKey("screen_fps")
     // Whether a finger pushes the pointer around or is the pointer, and which
     // codec the picture uses. Both are choices about this phone's link, so both
     // are kept here rather than on the engine.
@@ -165,6 +169,13 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun saveScreenQuality(value: Int) {
         ctx.ds.edit { it[screenQuality] = value }
+    }
+
+    /** The frame rate this phone asked for last, or null when it never chose. */
+    suspend fun screenFps(): Int? = ctx.ds.data.first()[screenFps]
+
+    suspend fun saveScreenFps(value: Int) {
+        ctx.ds.edit { it[screenFps] = value }
     }
 
     /** How a finger becomes the pointer: "trackpad" or "direct". */
