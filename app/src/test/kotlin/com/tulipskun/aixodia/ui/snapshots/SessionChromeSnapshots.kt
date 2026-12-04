@@ -33,6 +33,7 @@ class SessionChromeSnapshots {
         settings: Boolean = false,
         keyboard: Boolean = false,
         quality: Int = 62,
+        fps: Int = 8,
         mode: InputMode = InputMode.TRACKPAD,
         codec: String = "jpeg",
     ) {
@@ -47,6 +48,7 @@ class SessionChromeSnapshots {
                 settings = settings,
                 keyboard = keyboard,
                 quality = quality,
+                fps = fps,
                 mode = mode,
                 codec = codec,
                 onOpen = {},
@@ -59,6 +61,7 @@ class SessionChromeSnapshots {
                 onCodec = {},
                 onQuality = {},
                 onQualitySettled = {},
+                onFps = {},
                 onFit = {},
                 onHold = {},
                 onRelease = {},
