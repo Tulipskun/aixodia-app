@@ -1026,9 +1026,15 @@ class ScreenView(context: Context) : View(context) {
         val zoomed = abs(wanted - viewport.pinchBase) > ZOOM_SLOP
         if (zoomed || abs(dx) > 0.5f || abs(dy) > 0.5f) pinched = true
 
-        // The picture follows the fingers: zoom about the point between them,
-        // and slide by however far the pair moved.
-        applyZoom(wanted, dx, dy)
+        // A picture that fits the screen has nowhere to be panned to, so two
+        // fingers there are the application's, not the picture's: the movement is
+        // spent on scroll notches and the picture stays where it is. Sliding it as
+        // well pushed the desktop off-centre under a drag that was meant for the
+        // page — reported as "scroll does not work", because the page did move and
+        // the hand's own picture moved against it at the same time. A magnified
+        // picture is panned, because there is somewhere to go.
+        val canPan = zoom > 1.001f
+        if (zoomed || canPan) applyZoom(wanted, dx, dy) else applyZoom(wanted, 0f, 0f)
 
         // Scrolling the machine is a separate thing from moving the picture, and
         // RealVNC offers it with the same two fingers, both ways: "drag up or
@@ -1042,7 +1048,6 @@ class ScreenView(context: Context) : View(context) {
         // desktop are how you move around it, and sending wheel notches at the
         // same time would scroll whatever is under them — the picture would move
         // one way and the application the other.
-        val canPan = zoom > 1.001f
         if (!zoomed && !canPan) {
             owedScrollX += focusNowX - scrollFromX
             owedScrollY += focusNowY - scrollFromY
