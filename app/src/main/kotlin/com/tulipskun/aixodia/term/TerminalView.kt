@@ -1447,8 +1447,10 @@ class TerminalView @JvmOverloads constructor(
         // A program that owns the screen and did not ask for the mouse pages
         // with PgUp/PgDn, so a notch there is a page turn and one notch per row
         // would turn a page for every line the finger crosses: a notch costs a
-        // screenful of drag instead.
-        val step = if (em.alternateScreen && !em.mouseReporting()) {
+        // screenful of drag instead. The same holds for a session whose modes
+        // are unknown and that holds no local history — it is a full-screen
+        // program the tracker lost, and it pages the same way.
+        val step = if (!em.mouseReporting() && (em.alternateScreen || em.buffer.scrollback.isEmpty())) {
             (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
         } else {
             cellHeight.coerceAtLeast(1f)
@@ -1500,6 +1502,19 @@ class TerminalView @JvmOverloads constructor(
         // and the bar's own page buttons already page this way. The wheel
         // arrives as a page turn.
         if (em.alternateScreen) {
+            return if (button == 65) {
+                "\u001b[6~".toByteArray(Charsets.US_ASCII)
+            } else {
+                "\u001b[5~".toByteArray(Charsets.US_ASCII)
+            }
+        }
+        // A session whose modes the attach replay never carried is unknown
+        // territory: the tracker lost the sequences to a rotated-out ring, so
+        // this emulator cannot tell a prompt from a TUI. Panning is only worth
+        // anything when there is history to pan, and a full-screen program
+        // leaves none of itself here — an empty local scrollback on a session
+        // that is clearly running something is that shape. Page the program.
+        if (em.buffer.scrollback.isEmpty()) {
             return if (button == 65) {
                 "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {
