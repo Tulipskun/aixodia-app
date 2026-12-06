@@ -1405,7 +1405,15 @@ class TerminalView @JvmOverloads constructor(
      * program reads the whole move at once and repaints once.
      */
     private fun dispatchWheelAt(em: TerminalEmulator, col: Int, row: Int) {
-        val step = cellHeight.coerceAtLeast(1f)
+        // A program that owns the screen and did not ask for the mouse pages
+        // with PgUp/PgDn, so a notch there is a page turn and one notch per row
+        // would turn a page for every line the finger crosses: a notch costs a
+        // screenful of drag instead.
+        val step = if (em.alternateScreen && !em.mouseReporting()) {
+            (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
+        } else {
+            cellHeight.coerceAtLeast(1f)
+        }
         // Dragging up (dy > 0) means "show me later content", which is wheel
         // down; dragging down is wheel up. Truncation towards zero keeps the
         // fraction that is not a notch yet.
@@ -1441,13 +1449,16 @@ class TerminalView @JvmOverloads constructor(
      */
     private fun wheelBytes(em: TerminalEmulator, button: Int, col: Int, row: Int): ByteArray? {
         if (em.mouseReporting()) return em.mouseReport(button, col, row, release = false)
-        // No mouse mode but a full-screen program: the terminal convention is
-        // that the wheel arrives as an arrow key.
+        // No mouse mode but a full-screen program: the convention used to be
+        // that the wheel arrives as an arrow key, but a pager that pages with
+        // PgUp/PgDn — less, vim, opencode — does not scroll on arrows at all,
+        // and the bar's own page buttons already page this way. The wheel
+        // arrives as a page turn.
         if (em.alternateScreen) {
             return if (button == 65) {
-                "\u001b[B".toByteArray(Charsets.US_ASCII)
+                "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {
-                "\u001b[A".toByteArray(Charsets.US_ASCII)
+                "\u001b[5~".toByteArray(Charsets.US_ASCII)
             }
         }
         return null
