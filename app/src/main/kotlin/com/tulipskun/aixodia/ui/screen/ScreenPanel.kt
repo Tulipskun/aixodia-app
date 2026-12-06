@@ -46,8 +46,8 @@ import kotlinx.coroutines.launch
  * The engine's screen, on the phone, under a finger.
  *
  * The engine streams JPEG tiles or H.264, and the view turns touches into pointer events the
- * same way a remote-desktop viewer does — tap is a click, a held drag is a drag,
- * two fingers scroll, and a long press is the right button.
+ * same way a remote-desktop viewer does — tap is a click, a hold followed by
+ * movement drags with the left button, and two fingers scroll or pinch.
  *
  * The picture is painted outside Compose: a frame
  * arrives tens of times a second, and rebuilding a composable that often would
@@ -131,8 +131,8 @@ fun ScreenPanel(
         hasPicture = false
         centredArrow = false
         video.stop()
-        surface.clear()
         view?.cleared()
+        surface.clear()
     }
 
     // The reader's choices for this pane: the way a finger becomes a pointer, a
@@ -206,8 +206,8 @@ fun ScreenPanel(
                     if (socket.state.value == ScreenSocket.State.CLOSED) socket.reconnect()
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    socket.close()
                     clearPicture()
+                    socket.close()
                 }
                 else -> Unit
             }
@@ -215,8 +215,8 @@ fun ScreenPanel(
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
-            socket.close()
             clearPicture()
+            socket.close()
         }
     }
 

@@ -92,6 +92,17 @@ class ViewportTest {
     }
 
     @Test
+    fun sliding_while_zooming_keeps_the_anchor_under_the_fingers() {
+        val v = viewport()
+        val before = pictureUnder(v, 450f, 250f)
+        v.beginPinch(450f, 250f)
+        v.pinch(2f, 45f, -30f, viewW, viewH, picW, picH)
+        val after = pictureUnder(v, 495f, 220f)
+        assertEquals(before.first, after.first, 0.01f)
+        assertEquals(before.second, after.second, 0.01f)
+    }
+
+    @Test
     fun a_zoom_survives_the_picture_being_dropped() {
         // This is the "pinch in, and a second later it is fitted again" fault:
         // the link blinked, the picture was dropped, and the drop reset the zoom.

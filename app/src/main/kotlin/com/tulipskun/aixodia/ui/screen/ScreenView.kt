@@ -8,16 +8,18 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.Size
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewConfiguration
 import com.tulipskun.aixodia.data.remote.ScreenSocket
 import com.tulipskun.aixodia.data.remote.ScrollAxis
 import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.withSign
 
 /**
  * The picture's geometry and the bitmap used for JPEG tiles.
@@ -105,20 +107,10 @@ class ScreenSurface {
 /**
  * The view that draws the picture and turns a finger into a mouse.
  *
- * Zoom and pan work the way a phone's image viewer does, and the way the VNC
- * viewer everyone knows does: one finger drags the pointer when the picture fits
- * the screen, and pans the picture when it does not; two fingers pinch to zoom;
- * a double tap fits the picture or returns to actual size. Everything is
- * anchored on the point between the fingers, so a pinch grows the part being
- * looked at rather than the middle of the screen.
- *
- * Which of two ways a finger moves the pointer is the reader's choice ([inputMode]),
- * the same one the VNC viewers offer: the pad, where the arrow moves with the
- * finger and a tap clicks under the arrow, or the screen itself, where a touch
- * lands where it is put and a drag drags what is under it. Both keep the
- * gestures a remote desktop needs and a photo viewer does not: a tap is a click,
- * two fingers moving together scroll instead of zooming, and a button held from
- * the panel turns a one-finger drag into a window being carried.
+ * In trackpad mode, movement steers the arrow and a stationary hold followed
+ * by movement drags from the arrow. In touch mode, the press lands under the
+ * finger immediately. Two fingers pinch to zoom, pan a zoomed picture, or
+ * scroll on a fitted picture.
  */
 @SuppressLint("ViewConstructor")
 class ScreenView(context: Context) : View(context) {
@@ -148,44 +140,18 @@ class ScreenView(context: Context) : View(context) {
     /** Where the picture sits in this view: fitted, zoomed, panned. */
     private val viewport = Viewport()
 
-    /** 1 means the picture exactly fits the view. */
-    private val zoom: Float get() = viewport.zoom
-
+    private val viewConfiguration = ViewConfiguration.get(context)
+    private val touchSlop = viewConfiguration.scaledTouchSlop.toFloat()
+    private val moveSlop = resources.displayMetrics.density // 1 dp while moving or lifting
     private var downAt = 0L
-    private var downX = 0f
-    private var downY = 0f
-    /** Where the press began, in picture pixels. */
-    private var downPx = 0
-    private var downPy = 0
     private var lastX = 0f
     private var lastY = 0f
-    private var dragged = false
-    /** True while a double tap is holding the left button down. */
-    private var held = false
-    /** True once a two-finger gesture has spread, so it is a pinch not a scroll. */
-    private var pinched = false
-    /** True once a two-finger gesture has scrolled the machine. */
-    private var scrolled = false
     private var movedEnough = false
-    private var fingersDown = 0
-    /** How many fingers the touch began with, which decides what a click means. */
-    private var fingersAtStart = 0
-    /** The most fingers down at once during this touch. */
+    /** The widest finger count until the whole touch ends; zero between touches. */
     private var maxFingers = 0
-    /** When the last tap ended, so a second one can be recognised. */
-    private var lastTapAt = 0L
-    /** True when this touch is the second tap of a double tap. */
+    private data class Tap(val x: Float, val y: Float, val time: Long)
+    private var lastTap: Tap? = null
     private var secondTap = false
-    private var scrollFromY = 0f
-    private var scrollFromX = 0f
-    /** True once a second finger has turned the gesture into picture handling. */
-    private var twoFinger = false
-    /** Where two fingers started, so their movement can be measured. */
-    private var twoFingerX = 0f
-    private var twoFingerY = 0f
-    /** Movement a two-finger drag has made but not yet spent on a notch. */
-    private var owedScrollX = 0f
-    private var owedScrollY = 0f
 
     /**
      * Where the arrow is while a finger is moving it, in picture pixels.
@@ -203,11 +169,8 @@ class ScreenView(context: Context) : View(context) {
     /** Movement owed to the arrow but not yet worth a whole pixel. */
     private var owedMoveX = 0f
     private var owedMoveY = 0f
-    /** The finger's speed, smoothed, in view pixels per millisecond. */
-    private var moveSpeed = 0f
     /** The hand's speed over the last stretch of the drag. */
     private val speedWindow = PointerSpeed.SpeedWindow()
-    private var lastMoveAt = 0L
 
     /** The texture beneath this view, when the picture is video. */
     var videoTexture: TextureView? = null
@@ -236,67 +199,59 @@ class ScreenView(context: Context) : View(context) {
     var inputMode: InputMode = InputMode.TRACKPAD
         set(value) {
             if (value == field) return
+            cancelTouch()
             field = value
-            // A press the other mode left down would stay down: touch mode leaves
-            // the button held for the whole touch, and the pad never touches it.
-            if (value == InputMode.TRACKPAD) cancelTouchPress()
         }
 
-    /** True while a touch in touch mode has the machine's button pressed. */
-    private var touchPressed = false
+    /** The left press belongs to this touch until lift or interruption. */
+    private var fingerPressed = false
 
     /** The button the panel is holding down, if any. */
     private var heldButton: String? = null
+    private var panelPressDuringTouch = false
 
-    /** When the last pointer move was sent, so they are not sent faster than frames. */
-    private var lastMoveSent = 0L
-    /** True when the newest position has been sent, false while it is only owed. */
-    private var pointerSettled = true
-    /** The move that is owed, kept as a closure so the newest one wins. */
-    private var settleMove: (() -> Unit)? = null
-    private val settleRun = Runnable {
-        if (!pointerSettled) {
-            settleMove?.invoke()
-            pointerSettled = true
-            lastMoveSent = System.currentTimeMillis()
-        }
-    }
+    private var lastMoveSent = -MOVE_INTERVAL_MS
+    private var pendingMove: Pair<Int, Int>? = null
+    private val settleRun = Runnable { flushMove() }
 
-    // Pinch state, captured when the second finger lands. The zoom and pan it
-    // began from are the viewport's own record, so there is one answer to "what
-    // did this pinch start as" rather than two that can drift apart.
+    // Keep the tracked pair stable if another finger joins or leaves.
+    private var firstPinchId = -1
+    private var secondPinchId = -1
     private var pinchStartDistance = 0f
     private var pinchFocusX = 0f
     private var pinchFocusY = 0f
-
+    private var scaling = false
+    private var pictureMoved = false
+    private var scrollFromX = 0f
+    private var scrollFromY = 0f
 
     fun attach(socket: ScreenSocket, surface: ScreenSurface) {
+        if (this.socket === socket && this.surface === surface) return
+        cleared()
         this.socket = socket
         this.surface = surface
     }
 
-    /**
-     * Holds a mouse button down, wherever the pointer is.
-     *
-     * This is the viewer's mouse-button panel: press it, then drag with one
-     * finger to carry the window; let go to drop it. Without it a phone cannot
-     * move a window at all, because a drag needs a button held for longer than a
-     * tap lasts.
-     */
+    /** Holds the panel's chosen mouse button while a finger steers the pointer. */
     fun holdButton(button: String) {
         val socket = socket ?: return
         val at = arrow() ?: return
+        if (heldButton == button) return
+        releaseButton()
+        flushMove()
         heldButton = button
-        socket.down(at.first, at.second, button)
+        if (maxFingers != 0) panelPressDuringTouch = true
+        if (!fingerPressed || button != "left") socket.down(at.first, at.second, button)
     }
 
     /** Lets go of a button the panel is holding, wherever the pointer ended up. */
     fun releaseButton() {
-        val socket = socket ?: return
         val button = heldButton ?: return
-        val at = arrow()
         heldButton = null
-        at?.let { socket.up(it.first, it.second, button) }
+        flushMove()
+        if (!fingerPressed || button != "left") {
+            arrow()?.let { (x, y) -> socket?.up(x, y, button) }
+        }
     }
 
     /** Whether the panel is holding a button down right now. */
@@ -334,10 +289,8 @@ class ScreenView(context: Context) : View(context) {
         val wantX = midX.toInt()
         val wantY = midY.toInt()
 
-        pointerX = wantX
-        pointerY = wantY
         markCursor(wantX, wantY)
-        socket?.let { sendMove(it, wantX, wantY) }
+        sendMove(wantX, wantY)
         // And the picture is kept where the arrow now is, so the next drag slides
         // it rather than losing the middle first.
         viewport.followPointer(
@@ -482,13 +435,21 @@ class ScreenView(context: Context) : View(context) {
      * the picture comes back a different size.
      */
     fun cleared() {
+        removeCallbacks(settleRun)
+        pendingMove = null
+        cancelTouch()
+        releaseButton()
         pointerX = -1
         pointerY = -1
-        pointerSettled = true
-        removeCallbacks(settleRun)
+        lastMoveSent = -MOVE_INTERVAL_MS
         gliding = false
         removeCallbacks(glideStep)
         postInvalidateOnAnimation()
+    }
+
+    override fun onDetachedFromWindow() {
+        cleared()
+        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -582,354 +543,201 @@ class ScreenView(context: Context) : View(context) {
         return px to py
     }
 
-    /**
-     * The pointer's place, in picture pixels, under the finger.
-     *
-     * A phone touch screen is used as the machine's screen, the way RealVNC does
-     * it: the arrow goes exactly where the finger is, unreached by any gain or
-     * offset. Anything else makes the arrow land somewhere the finger is not,
-     * which reads as "the position is wrong" — because it is.
-     */
-    private fun pointerFor(event: MotionEvent): Pair<Int, Int>? = toScreen(event.x, event.y)
-
-    private fun distance(event: MotionEvent): Float {
-        if (event.pointerCount < 2) return 0f
-        val dx = event.getX(0) - event.getX(1)
-        val dy = event.getY(0) - event.getY(1)
-        return kotlin.math.hypot(dx, dy)
-    }
-
-    private fun focusX(event: MotionEvent): Float =
-        if (event.pointerCount < 2) event.x else (event.getX(0) + event.getX(1)) / 2f
-
-    private fun focusY(event: MotionEvent): Float =
-        if (event.pointerCount < 2) event.y else (event.getY(0) + event.getY(1)) / 2f
-
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val socket = socket ?: return false
+        if (socket == null) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            beginTouch(event)
+            return true
+        }
+        if (maxFingers == 0) return true
 
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                // A finger landing takes the picture back from any slide still in
-                // flight: two things moving it at once is the flick the reader sees.
-                gliding = false
-                removeCallbacks(glideStep)
-                downAt = System.currentTimeMillis()
-                downX = event.x
-                downY = event.y
-                lastX = event.x
-                lastY = event.y
-                dragged = false
-                pinched = false
-                movedEnough = false
-                // How many fingers started the touch decides the click, and it is
-                // remembered here because the count at the end is already one
-                // fewer by the time the last finger lifts.
-                fingersDown = 1
-                fingersAtStart = 1
-                maxFingers = 1
-                touchPressed = false
-                // The arrow keeps the position it had. The machine's opinion of
-                // where it is arrives with the picture, and the picture only
-                // repaints when pixels change — a moving pointer changes none —
-                // so that opinion is often a whole drag out of date. It is
-                // believed once, when there is nothing better.
-                if (pointerX < 0 || pointerY < 0) {
-                    surface?.cursor?.let { (x, y) ->
-                        pointerX = x
-                        pointerY = y
-                    }
-                }
-                owedMoveX = 0f
-                owedMoveY = 0f
-                moveSpeed = 0f
-                speedWindow.reset()
-                lastMoveAt = event.eventTime
-                // A second tap that lands soon after the first is the start of a
-                // double tap, which in this viewer is click-and-hold.
-                secondTap = downAt - lastTapAt <= DOUBLE_TAP_MS
-                lastTapAt = downAt
-                // Touch mode is the screen itself: the press happens where the
-                // finger lands, and it stays pressed until the finger leaves, so
-                // a slow movement is a drag and a quick one is a click.
-                if (inputMode == InputMode.DIRECT) {
-                    pressDirect(event)
-                }
-                // The pad does not move the arrow to the finger. It used to: a
-                // touch was nudged a fingertip away from the pointer "so the
-                // arrow stays visible", which read as the arrow jumping across
-                // the desktop the moment a finger landed, and a tap measured on
-                // the phone moved the pointer 145 pixels without anyone asking
-                // it to. The arrow is where the reader left it, and the pad's
-                // gain is what keeps it away from the thumb.
-                // A tap is remembered so a second one can turn it into a double.
-                return true
-            }
-
             MotionEvent.ACTION_POINTER_DOWN -> {
-                fingersDown = event.pointerCount
                 maxFingers = maxOf(maxFingers, event.pointerCount)
-                dragged = false
-                // A second finger means the picture, not the machine: a press
-                // touch mode had already put down is let go rather than left held
-                // through a pinch.
-                cancelTouchPress()
-                                if (fingersDown >= 2) {
-                    // Two fingers own the picture; the movement done with one is
-                    // over, and it never pressed anything — a drag that begins
-                    // with a tap is the double-tap-and-drag gesture, not a move.
-                    pinchStartDistance = distance(event)
-                    pinchFocusX = focusX(event)
-                    pinchFocusY = focusY(event)
-                    viewport.beginPinch(pinchFocusX, pinchFocusY)
-                    twoFingerX = focusX(event)
-                    twoFingerY = focusY(event)
-                    scrollFromY = focusY(event)
-                    scrollFromX = focusX(event)
-                    owedScrollX = 0f
-                    owedScrollY = 0f
-                    scrolled = false
+                if (event.pointerCount == 2) {
+                    flushMove()
+                    releaseFinger()
+                    beginTwoFingers(event, 0, 1)
                 }
-                return true
             }
 
-            MotionEvent.ACTION_MOVE -> {
-                // What this event carries, not how many fingers the gesture
-                // began with. `fingersDown` is left at its old value when one
-                // finger of a pinch lifts, on purpose, so the lift is not
-                // mistaken for a tap — and a batched move after that lift
-                // carries one pointer, which the two-finger path then read at
-                // index one and crashed with "pointer index out of range".
-                if (PointerPlan.carriesTwo(event.pointerCount)) {
-                    moveTwoFingers(event)
-                    return true
-                }
-                if (touchPressed) {
-                    moveDirect(event)
-                    return true
-                }
-                moveOneFinger(event)
-                return true
+            MotionEvent.ACTION_MOVE -> when {
+                PointerPlan.carriesTwo(event.pointerCount) -> moveTwoFingers(event)
+                maxFingers == 1 -> moveOneFinger(event)
+                // After a pinch or scroll, the remaining finger can finish the
+                // gesture but must not steer the arrow with the old coordinates.
+                hypot(event.x - lastX, event.y - lastY) > touchSlop -> movedEnough = true
             }
 
-            MotionEvent.ACTION_POINTER_UP -> {
-                // One finger of a several-finger touch left. The count is left as
-                // it was on purpose: lowering it would let the ACTION_UP that
-                // follows look like a one-finger tap, which turned a two-finger
-                // click into a left click and a three-finger click into nothing.
-                //
-                // A pinch that ends here still has to put the arrow back in the
-                // middle: the zoom is anchored under the fingers, which leaves
-                // the arrow wherever the pinch happened.
-                if (pinched) pullArrowToCentre()
-                dragged = false
-                movedEnough = true
-                return true
-            }
-
-            MotionEvent.ACTION_UP -> {
-                // The lift carries the last part of the movement: a drag whose
-                // final points were batched into the up event would otherwise
-                // stop short of where the finger ended.
-                if (!touchPressed && !pinched && fingersDown < 2) moveOneFinger(event)
-                // And the throttle does not get to keep the last position: a move
-                // still waiting for its sixteen milliseconds is sent now, or the
-                // machine is left believing the arrow is short of where the reader
-                // put it — measured, half a drag short.
-                flushMove()
-                if (touchPressed) releaseTouchPress(event) else endOneFinger(event)
-                if (pinched) pullArrowToCentre()
-                fingersDown = 0
-                return true
-            }
-
-            MotionEvent.ACTION_CANCEL -> {
-                if (held) {
-                    surface?.cursor?.let { (x, y) -> socket.up(x, y, "left") }
-                    held = false
-                }
-                cancelTouchPress()
-                dragged = false
-                pinched = false
-                fingersDown = 0
-                return true
-            }
+            MotionEvent.ACTION_POINTER_UP -> liftPointer(event)
+            MotionEvent.ACTION_UP -> finishTouch(event)
+            MotionEvent.ACTION_CANCEL -> cancelTouch()
         }
         return true
     }
 
-    /**
-     * The press that starts a touch-mode gesture.
-     *
-     * Placed under the finger, not at the arrow: in this mode the picture is the
-     * screen, so the touch is the position. The button is the one chosen in the
-     * bar, because a second finger here is a pinch rather than a right-click.
-     */
-    private fun pressDirect(event: MotionEvent) {
-        val socket = socket ?: return
-        val at = pointerFor(event) ?: return
-        touchPressed = true
-        pointerX = at.first
-        pointerY = at.second
-        markCursor(at.first, at.second)
-        socket.down(at.first, at.second, "left")
-    }
+    private fun beginTouch(event: MotionEvent) {
+        if (maxFingers != 0) cancelTouch()
+        val picture = surface?.size ?: return
+        if (width == 0 || height == 0) return
+        // Take over from any viewport slide still in flight.
+        gliding = false
+        removeCallbacks(glideStep)
+        downAt = event.eventTime
+        lastX = event.x
+        lastY = event.y
+        movedEnough = false
+        maxFingers = 1
+        pictureMoved = false
+        panelPressDuringTouch = heldButton != null
+        owedMoveX = 0f
+        owedMoveY = 0f
+        speedWindow.reset()
+        secondTap = lastTap?.let {
+            downAt - it.time <= ViewConfiguration.getDoubleTapTimeout() &&
+                hypot(lastX - it.x, lastY - it.y) <= viewConfiguration.scaledDoubleTapSlop
+        } == true
+        lastTap = null
 
-    /** A touch-mode drag: the pointer follows the finger exactly. */
-    private fun moveDirect(event: MotionEvent) {
-        val socket = socket ?: return
-        val at = pointerFor(event) ?: return
-        if (abs(event.x - downX) > TOUCH_SLOP || abs(event.y - downY) > TOUCH_SLOP) {
-            movedEnough = true
+        if (inputMode == InputMode.DIRECT) {
+            val at = toScreen(lastX, lastY) ?: return
+            markCursor(at.first, at.second)
+            if (panelPressDuringTouch) sendMove(at.first, at.second) else pressFinger(at)
+        } else if (pointerX < 0 || pointerY < 0) {
+            // A frame's cursor can be behind the local arrow. Seed once.
+            val (x, y) = surface?.cursor ?: (picture.width / 2 to picture.height / 2)
+            markCursor(x, y)
         }
-        pointerX = at.first
-        pointerY = at.second
-        markCursor(at.first, at.second)
-        sendMove(socket, at.first, at.second)
     }
 
-    /** Ends a touch-mode press where the finger left, not where it began. */
-    private fun releaseTouchPress(event: MotionEvent) {
-        val socket = socket ?: return
-        touchPressed = false
-        pointerSettled = true
-        removeCallbacks(settleRun)
-        val at = pointerFor(event) ?: surface?.cursor ?: return
-        socket.up(at.first, at.second, "left")
-        // A touch that never moved is a click, and a click is what decides
-        // whether the keyboard belongs on screen.
-        if (!movedEnough) onClick?.invoke()
-    }
+    private fun finishTouch(event: MotionEvent) {
+        val count = maxFingers
+        if (count == 1) moveOneFinger(event, lifting = true)
+        flushMove()
+        val clicked = !movedEnough && !panelPressDuringTouch
+        val wasPressed = fingerPressed
+        releaseFinger()
+        maxFingers = 0
+        if (!clicked) return
 
-    /** Lets go of a press that a pinch or a mode change interrupted. */
-    private fun cancelTouchPress() {
-        if (!touchPressed) return
-        touchPressed = false
-        pointerSettled = true
-        removeCallbacks(settleRun)
-        val socket = socket ?: return
-        surface?.cursor?.let { (x, y) -> socket.up(x, y, "left") }
-    }
-
-    /**
-     * Sends the pointer's position now, whatever the throttle was waiting for.
-     */
-    private fun flushMove() {
-        val socket = socket ?: return
-        val at = arrow() ?: return
-        removeCallbacks(settleRun)
-        socket.move(at.first, at.second)
-        lastMoveSent = System.currentTimeMillis()
-        pointerSettled = true
-    }
-
-    /**
-     * Sends a pointer move, at most once a frame.
-     *
-     * A held drag reports motion at the touch panel's rate, not the machine's,
-     * and a queue of positions the pointer has already left only adds lag to the
-     * window being dragged. The newest position is always the one sent.
-     */
-    private fun sendMove(socket: ScreenSocket, x: Int, y: Int) {
-        val now = System.currentTimeMillis()
-        if (now - lastMoveSent >= MOVE_INTERVAL_MS) {
-            socket.move(x, y)
-            lastMoveSent = now
-            pointerSettled = true
+        if (inputMode == InputMode.DIRECT) {
+            if (wasPressed) onClick?.invoke()
         } else {
-            pointerSettled = false
-            settleMove = { socket.move(x, y) }
-            postDelayed(settleRun, MOVE_INTERVAL_MS)
+            val (x, y) = arrow() ?: return
+            val button = PointerPlan.tapButton(count)
+            socket?.down(x, y, button)
+            socket?.up(x, y, button)
+            if (count == 1 && event.eventTime - downAt < ViewConfiguration.getLongPressTimeout()) {
+                lastTap = Tap(lastX, lastY, event.eventTime)
+            }
+            onClick?.invoke()
         }
     }
 
-    /**
-     * One finger drags: the pointer moves by part of how far the finger moved.
-     *
-     * The picture is used as a drag pad, not as a touch screen. That is what the
-     * viewer's own code does, and it is worth being exact about where it shows:
-     * its pointer arithmetic is `new f(from, to, scale)` whose body is
-     * `from / scale - to / scale` — a difference of two positions, i.e. a
-     * movement — and that movement is then turned into a screen point by adding
-     * it to the current view offset and clamping it to the desktop. Placing the
-     * pointer at the touch instead would make it jump under the finger and would
-     * lose the whole desktop the moment the finger leaves the picture.
-     *
-     * How much of the movement is taken is [PointerSpeed]'s question, and the
-     * answer grows with how fast the finger is going: slow for aiming, fast for
-     * crossing the screen. The remainder is carried, so a crawl still creeps.
-     */
-    /**
-     * Every point the panel reported, not just the newest.
-     *
-     * A touch panel samples faster than the framework delivers: one `ACTION_MOVE`
-     * carries the newest point in `event.x` and the ones before it in the event's
-     * history. Spending only the newest throws the rest of the movement away, and
-     * how much is thrown away depends on nothing the reader can see — measured on
-     * the phone with injected drags of a fixed 200 pixels, the arrow moved 0, 47,
-     * 155 or 195 pixels depending on how the events happened to be batched. That
-     * is what "the mouse is slow" was: the drag was there, and most of it was
-     * being dropped. Oldest first, so the speed the gain reads is the hand's.
-     */
-    private fun moveOneFinger(event: MotionEvent) {
+    private fun cancelTouch() {
+        flushMove()
+        releaseFinger()
+        maxFingers = 0
+        lastTap = null
+    }
+
+    private fun pressFinger(at: Pair<Int, Int>) {
+        flushMove()
+        fingerPressed = true
+        socket?.down(at.first, at.second)
+    }
+
+    private fun releaseFinger() {
+        if (!fingerPressed) return
+        fingerPressed = false
+        if (heldButton != "left") arrow()?.let { (x, y) -> socket?.up(x, y) }
+    }
+
+    private fun flushMove() {
+        val (x, y) = pendingMove ?: return
+        pendingMove = null
+        removeCallbacks(settleRun)
+        socket?.move(x, y)
+        lastMoveSent = SystemClock.uptimeMillis()
+    }
+
+    /** Send the newest move at the next available frame interval. */
+    private fun sendMove(x: Int, y: Int) {
+        if (socket == null) return
+        val alreadyQueued = pendingMove != null
+        pendingMove = x to y
+        val wait = lastMoveSent + MOVE_INTERVAL_MS - SystemClock.uptimeMillis()
+        when {
+            wait <= 0L -> flushMove()
+            !alreadyQueued -> postDelayed(settleRun, wait)
+        }
+    }
+
+    /** Use sample times, including batched moves that began before the hold expired. */
+    private fun moveOneFinger(event: MotionEvent, lifting: Boolean = false) {
         for (i in 0 until event.historySize) {
-            moveBy(
+            oneFingerSample(
                 event.getHistoricalX(i),
                 event.getHistoricalY(i),
                 event.getHistoricalEventTime(i),
             )
         }
-        moveBy(event.x, event.y, event.eventTime)
+        oneFingerSample(event.x, event.y, event.eventTime, lifting)
     }
 
-    /** One sample of a one-finger drag: move the arrow by its share of it. */
-    private fun moveBy(x: Float, y: Float, time: Long) {
-        val socket = socket ?: return
-        val picture = surface?.size ?: return
-        val box = pictureRect(picture.width, picture.height)
-        if (box.width() <= 0f || box.height() <= 0f) return
-        // How much of the machine one pixel of view covers, so a movement of the
-        // finger becomes an equal-looking movement of the arrow.
-        val scaleX = picture.width / box.width()
-        val scaleY = picture.height / box.height()
-
-        if (abs(x - downX) > TOUCH_SLOP || abs(y - downY) > TOUCH_SLOP) {
-            movedEnough = true
+    private fun oneFingerSample(x: Float, y: Float, time: Long, lifting: Boolean = false) {
+        val dx = x - lastX
+        val dy = y - lastY
+        val distance = hypot(dx, dy)
+        val wasMoving = movedEnough
+        val slop = if (wasMoving) moveSlop else touchSlop
+        if (distance <= slop) {
+            if (wasMoving) speedWindow.measure(time, lastX, lastY)
+            return
+        }
+        movedEnough = true
+        if (!wasMoving) {
+            // Lifting can finish a drag but cannot start a new one.
+            if (lifting) return
+            val heldStill = time - downAt >= ViewConfiguration.getLongPressTimeout()
+            if (inputMode == InputMode.TRACKPAD && !panelPressDuringTouch && (heldStill || secondTap)) {
+                arrow()?.let(::pressFinger)
+            }
         }
 
-        val dxView = x - lastX
-        val dyView = y - lastY
-        lastX = x
-        lastY = y
-        if (movedEnough) dragged = true
+        // Spend only the distance outside the dead zone. Once moving, keep the
+        // filtered position so many small movements still add up.
+        val share = 1f - slop / distance
+        val moveX = dx * share
+        val moveY = dy * share
+        lastX = if (wasMoving) lastX + moveX else x
+        lastY = if (wasMoving) lastY + moveY else y
+        if (inputMode == InputMode.DIRECT) {
+            val (px, py) = toScreen(lastX, lastY) ?: return
+            if (px == pointerX && py == pointerY) return
+            markCursor(px, py)
+            sendMove(px, py)
+        } else {
+            val speed = speedWindow.measure(time, lastX, lastY)
+            moveRelative(moveX, moveY, PointerSpeed.gain(speed))
+        }
+    }
 
-        // The finger's speed over a window, not between two samples: see
-        // [PointerSpeed.SpeedWindow] for what the sample gap did to a drag.
-        moveSpeed = speedWindow.measure(time, x, y)
-
-        val gain = PointerSpeed.gain(moveSpeed)
-        owedMoveX += dxView * scaleX * gain
-        owedMoveY += dyView * scaleY * gain
+    private fun moveRelative(dx: Float, dy: Float, gain: Float) {
+        val picture = surface?.size ?: return
+        val box = viewport.box(width, height, picture.width, picture.height)
+        if (box.width <= 0f || box.height <= 0f) return
+        owedMoveX += dx * (picture.width / box.width) * gain
+        owedMoveY += dy * (picture.height / box.height) * gain
         val (stepX, leftX) = PointerSpeed.spend(owedMoveX)
         val (stepY, leftY) = PointerSpeed.spend(owedMoveY)
         owedMoveX = leftX
         owedMoveY = leftY
-        if (stepX == 0 && stepY == 0) return
-
-        // Added to where the arrow already is — not used as an absolute position.
-        val fromX = if (pointerX >= 0) pointerX else picture.width / 2
-        val fromY = if (pointerY >= 0) pointerY else picture.height / 2
-        val wantX = (fromX + stepX).coerceIn(0, picture.width - 1)
-        val wantY = (fromY + stepY).coerceIn(0, picture.height - 1)
-        pointerX = wantX
-        pointerY = wantY
+        val wantX = (pointerX + stepX).coerceIn(0, picture.width - 1)
+        val wantY = (pointerY + stepY).coerceIn(0, picture.height - 1)
+        if (wantX == pointerX && wantY == pointerY) return
         markCursor(wantX, wantY)
-        // The picture slides under the arrow rather than the arrow sliding over
-        // the picture: the arrow stays in the middle of the pane while there is
-        // anywhere for the picture to go, and takes the movement itself once the
-        // picture is at its edge. That is the viewer this pane copies, measured
-        // on the phone — see [Viewport.followPointer].
         viewport.followPointer(
             wantX.toFloat(),
             wantY.toFloat(),
@@ -938,153 +746,88 @@ class ScreenView(context: Context) : View(context) {
             picture.width,
             picture.height,
         )
-
-        // Held down for a double-tap-and-drag: the button stays pressed and the
-        // object follows the pointer.
-        sendMove(socket, wantX, wantY)
+        sendMove(wantX, wantY)
     }
 
-    /**
-     * A tap clicks where the arrow is, never where the finger is.
-     *
-     * This is the viewer this pane copies, measured on the phone: in the mode
-     * that keeps the arrow away from the thumb, the arrow is what a press acts
-     * on. Touch mode is the one that acts where the finger lands, and the two
-     * modes differ in exactly this — otherwise the pad would be a screen with
-     * a slower finger.
-     */
-    private fun endOneFinger(event: MotionEvent) {
-        val socket = socket ?: return
-        val at = arrow()
-        val now = System.currentTimeMillis()
-
-        if (held) {
-            // The press that a double tap started is let go here. A move that
-            // was still owed is dropped rather than left to fire after the
-            // release: the button goes up at the newest position below, and a
-            // move arriving later would drag an object nothing is holding.
-            pointerSettled = true
-            removeCallbacks(settleRun)
-            at?.let { (x, y) -> socket.up(x, y, "left") }
-            held = false
-            return
-        }
-        if (dragged || movedEnough) return
-        if (at == null) return
-
-        val isDouble = secondTap && now - lastTapAt <= DOUBLE_TAP_MS
-        if (isDouble) {
-            // The viewer's click-and-hold: press and keep it pressed, so a drag
-            // that follows moves the object rather than the pointer.
-            val button = "left"
-            socket.down(at.first, at.second, button)
-            held = true
-            secondTap = false
-            return
-        }
-        // Which button a tap clicks is decided by how many fingers made it, not
-        // by how many are left at the end — by then the others have lifted — and
-        // a button the reader chose in the bar wins over the count.
-        val button = PointerPlan.tapButton(maxFingers)
-        socket.down(at.first, at.second, button)
-        socket.up(at.first, at.second, button)
-        onClick?.invoke()
+    private fun beginTwoFingers(event: MotionEvent, first: Int, second: Int) {
+        firstPinchId = event.getPointerId(first)
+        secondPinchId = event.getPointerId(second)
+        val x0 = event.getX(first)
+        val y0 = event.getY(first)
+        val x1 = event.getX(second)
+        val y1 = event.getY(second)
+        pinchStartDistance = hypot(x0 - x1, y0 - y1)
+        pinchFocusX = (x0 + x1) / 2f
+        pinchFocusY = (y0 + y1) / 2f
+        viewport.beginPinch(pinchFocusX, pinchFocusY)
+        scrollFromX = pinchFocusX
+        scrollFromY = pinchFocusY
+        scaling = false
     }
 
-    /**
-     * Two fingers: pinch to zoom, move together to scroll the machine, or both.
-     *
-     * RealVNC spells these out — "pinch with two fingers to zoom", and "place
-     * two fingers and drag up or down to scroll" — and doing them from one
-     * gesture is what makes the picture feel attached to the hand rather than
-     * switching between modes.
-     */
-    /**
-     * Every sample of a two-finger movement, oldest first.
-     *
-     * The same batching that hid a one-finger drag hides a pinch: the spread and
-     * the slide only exist on the samples between deliveries. Each sample is
-     * spent, so a scroll notch is not lost to whichever points the framework
-     * happened to hand over together.
-     */
+    private fun liftPointer(event: MotionEvent) {
+        val leaving = event.actionIndex
+        val firstRemaining = if (leaving == 0) 1 else 0
+        if (event.pointerCount == 2) {
+            lastX = event.getX(firstRemaining)
+            lastY = event.getY(firstRemaining)
+            if (pictureMoved) pullArrowToCentre()
+            pictureMoved = false
+        } else {
+            val leavingId = event.getPointerId(leaving)
+            if (leavingId == firstPinchId || leavingId == secondPinchId) {
+                val secondRemaining = if (leaving <= 1) 2 else 1
+                beginTwoFingers(event, firstRemaining, secondRemaining)
+            }
+        }
+    }
+
     private fun moveTwoFingers(event: MotionEvent) {
-        // The lift of one finger of a pinch lands here with a single pointer:
-        // nothing to pinch with, and index one would throw.
-        if (!PointerPlan.carriesTwo(event.pointerCount)) return
+        val first = event.findPointerIndex(firstPinchId)
+        val second = event.findPointerIndex(secondPinchId)
+        if (first < 0 || second < 0) return
         for (i in 0 until event.historySize) {
             twoFingerSample(
-                event.getHistoricalX(0, i), event.getHistoricalY(0, i),
-                event.getHistoricalX(1, i), event.getHistoricalY(1, i),
+                event.getHistoricalX(first, i), event.getHistoricalY(first, i),
+                event.getHistoricalX(second, i), event.getHistoricalY(second, i),
             )
         }
-        twoFingerSample(event.getX(0), event.getY(0), event.getX(1), event.getY(1))
+        twoFingerSample(event.getX(first), event.getY(first), event.getX(second), event.getY(second))
     }
 
     private fun twoFingerSample(x0: Float, y0: Float, x1: Float, y1: Float) {
         val socket = socket ?: return
-        val apart = kotlin.math.hypot(x0 - x1, y0 - y1)
-        val ratio = if (pinchStartDistance > 0f) apart / pinchStartDistance else 1f
-        val wanted = (viewport.pinchBase * ratio).coerceIn(Viewport.MIN_ZOOM, Viewport.MAX_ZOOM)
         val focusNowX = (x0 + x1) / 2f
         val focusNowY = (y0 + y1) / 2f
-        val dx = focusNowX - twoFingerX
-        val dy = focusNowY - twoFingerY
-        val zoomed = abs(wanted - viewport.pinchBase) > ZOOM_SLOP
-        if (zoomed || abs(dx) > 0.5f || abs(dy) > 0.5f) pinched = true
-
-        // A picture that fits the screen has nowhere to be panned to, so two
-        // fingers there are the application's, not the picture's: the movement is
-        // spent on scroll notches and the picture stays where it is. Sliding it as
-        // well pushed the desktop off-centre under a drag that was meant for the
-        // page — reported as "scroll does not work", because the page did move and
-        // the hand's own picture moved against it at the same time. A magnified
-        // picture is panned, because there is somewhere to go.
-        val canPan = zoom > 1.001f
-        if (zoomed || canPan) applyZoom(wanted, dx, dy) else applyZoom(wanted, 0f, 0f)
-
-        // Scrolling the machine is a separate thing from moving the picture, and
-        // RealVNC offers it with the same two fingers, both ways: "drag up or
-        // down to scroll the current application vertically, or drag left or
-        // right to scroll horizontally". The two axes are counted apart and
-        // spent apart, so a sideways drag never moves the page and a diagonal
-        // one does both; the remainder stays with the touch, so a slow drag
-        // scrolls slowly instead of dying under the first threshold.
-        //
-        // A zoomed picture is panned, not scrolled: two fingers on a magnified
-        // desktop are how you move around it, and sending wheel notches at the
-        // same time would scroll whatever is under them — the picture would move
-        // one way and the application the other.
-        if (!zoomed && !canPan) {
-            owedScrollX += focusNowX - scrollFromX
-            owedScrollY += focusNowY - scrollFromY
-            scrollFromX = focusNowX
-            scrollFromY = focusNowY
-            val (px, py) = arrow() ?: (0 to 0)
-            val across = PointerPlan.spend(owedScrollX, SCROLL_STEP_PX)
-            if (across != 0) {
-                owedScrollX -= across * SCROLL_STEP_PX
-                socket.wheel(px, py, across, axis = ScrollAxis.HORIZONTAL)
-                scrolled = true
+        val dx = focusNowX - pinchFocusX
+        val dy = focusNowY - pinchFocusY
+        val shift = hypot(dx, dy)
+        val spread = hypot(x0 - x1, y0 - y1) - pinchStartDistance
+        val zoomTravel = (abs(spread) - touchSlop).coerceAtLeast(0f).withSign(spread)
+        // Small changes in finger spacing used to zoom the picture a fraction
+        // and switch off scrolling. A real pinch owns the pair until it ends.
+        if (pinchStartDistance > 0f && zoomTravel != 0f) scaling = true
+        if (shift > touchSlop || scaling) movedEnough = true
+        if (scaling || viewport.isZoomed) {
+            if (scaling || pictureMoved || shift > touchSlop) {
+                val ratio = if (scaling) 1f + zoomTravel / pinchStartDistance else 1f
+                val slide = if (shift > touchSlop) 1f - touchSlop / shift else 0f
+                applyZoom(viewport.pinchBase * ratio, dx * slide, dy * slide)
             }
-            val down = PointerPlan.spend(owedScrollY, SCROLL_STEP_PX)
-            if (down != 0) {
-                owedScrollY -= down * SCROLL_STEP_PX
-                socket.wheel(px, py, down, axis = ScrollAxis.VERTICAL)
-                scrolled = true
-            }
+            return
         }
+
+        val across = PointerPlan.spend(focusNowX - scrollFromX, SCROLL_STEP_PX)
+        val down = PointerPlan.spend(focusNowY - scrollFromY, SCROLL_STEP_PX)
+        if (across == 0 && down == 0) return
+        movedEnough = true
+        val (px, py) = arrow() ?: return
+        scrollFromX += across * SCROLL_STEP_PX
+        scrollFromY += down * SCROLL_STEP_PX
+        if (across != 0) socket.wheel(px, py, across, axis = ScrollAxis.HORIZONTAL)
+        if (down != 0) socket.wheel(px, py, down, axis = ScrollAxis.VERTICAL)
     }
 
-    /**
-     * Moves the arrow out from under a touch that landed on top of it.
-     *
-     * Only in the pad mode: in touch mode the press belongs where the finger is
-     * and moving the pointer would move the click. The arrow is nudged to the
-     * nearest visible place — along the line from the finger through itself —
-     * and the machine is told, because a cursor that only looks moved is a
-     * cursor that clicks where the picture no longer shows it.
-     */
-    /** Keeps the drawn arrow where the local finger just put it. */
     /**
      * Puts the arrow in the middle of the desktop, and says so to the machine.
      *
@@ -1095,31 +838,23 @@ class ScreenView(context: Context) : View(context) {
      * does this: one known place to start aiming from.
      */
     fun centreArrow(): Boolean {
-        val socket = socket ?: return false
+        if (socket == null) return false
         val picture = surface?.size ?: return false
         val x = picture.width / 2
         val y = picture.height / 2
-        pointerX = x
-        pointerY = y
         markCursor(x, y)
-        sendMove(socket, x, y)
+        sendMove(x, y)
         return true
     }
 
     private fun markCursor(x: Int, y: Int) {
+        pointerX = x
+        pointerY = y
         surface?.cursorTo(x to y)
         postInvalidateOnAnimation()
     }
 
-    /**
-     * Where the arrow is as far as the finger is concerned.
-     *
-     * While a finger owns it that is the local copy, because the machine's echo
-     * is a frame behind and adding movements to a stale position is what made a
-     * drag travel further the faster it went. With no finger down the machine's
-     * word is the only one, and it also catches a pointer moved by another
-     * viewer.
-     */
+    /** The local arrow takes precedence over a cursor echoed in an older frame. */
     private fun arrow(): Pair<Int, Int>? {
         if (pointerX >= 0 && pointerY >= 0) return pointerX to pointerY
         return surface?.cursor
@@ -1134,23 +869,20 @@ class ScreenView(context: Context) : View(context) {
      */
     private fun applyZoom(wanted: Float, slideX: Float, slideY: Float) {
         val picture = surface?.size ?: return
+        val oldZoom = viewport.zoom
+        val oldX = viewport.panX
+        val oldY = viewport.panY
         viewport.pinch(wanted, slideX, slideY, width, height, picture.width, picture.height)
+        if (viewport.zoom == oldZoom && viewport.panX == oldX && viewport.panY == oldY) return
+        pictureMoved = true
         // On the next frame, not now: touch events arrive faster than the screen
         // refreshes, and drawing per event is the other half of the stutter.
         postInvalidateOnAnimation()
     }
 
     companion object {
-        /** Movement in view pixels before a press becomes a drag. */
-        private const val TOUCH_SLOP = 12f
-
-        /** How much the pinch has to spread before it counts as a zoom. */
-        private const val ZOOM_SLOP = 0.01f
-
         /** Movement before a two-finger drag becomes a scroll notch. */
         private const val SCROLL_STEP_PX = 24f
-
-        /** How much the picture may grow; below 1 it would be a keyhole. */
 
         /**
          * The shortest gap between two pointer moves, in milliseconds.
@@ -1160,13 +892,7 @@ class ScreenView(context: Context) : View(context) {
          */
         private const val MOVE_INTERVAL_MS = 16L
 
-        /** How soon a second tap counts as a double tap. */
-        private const val DOUBLE_TAP_MS = 300L
-
         /** How far above the keyboard the arrow is kept while typing. */
         private const val TYPING_MARGIN_DP = 56f
-
-        /** The arrow's size at 1:1, and the largest it is allowed to grow. */
-
     }
 }

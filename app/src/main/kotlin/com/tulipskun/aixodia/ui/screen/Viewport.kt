@@ -78,18 +78,18 @@ class Viewport {
             anchor = anchorX,
             centre = viewWidth / 2f,
             drawnAtBase = pictureWidth * fit * baseZoom,
-            basePan = basePanX + slideX,
+            basePan = basePanX,
             baseZoom = baseZoom,
             zoom = zoom,
-        )
+        ) + slideX
         panY = Pinch.pan(
             anchor = anchorY,
             centre = viewHeight / 2f,
             drawnAtBase = pictureHeight * fit * baseZoom,
-            basePan = basePanY + slideY,
+            basePan = basePanY,
             baseZoom = baseZoom,
             zoom = zoom,
-        )
+        ) + slideY
         clamp(viewWidth, viewHeight, pictureWidth, pictureHeight)
     }
 
