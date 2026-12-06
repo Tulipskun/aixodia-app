@@ -346,13 +346,17 @@ class TerminalScrollTest {
      * whether the page may scroll — that is what kept a plain prompt frozen.
      */
     @Test
-    fun theFullScreenGuessDoesNotFreezeAPlainPrompt() {
+    fun theFullScreenGuessPagesTheProgramRatherThanDoingNothing() {
         val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
         assertTrue(tty.emulator.fullScreenDetected)
         assertFalse(tty.emulator.mouseReporting())
         assertFalse(tty.emulator.alternateScreen)
         tty.view.drag(fromY = 600f, toY = 1200f)
-        assertTrue("a plain prompt still scrolls", tty.pan > 0f)
+        assertEquals("the drag is not spent on our own history", 0f, tty.pan, 0.01f)
+        assertTrue(
+            "a page turn reaches the program that paints the screen",
+            tty.sink.sent.contains("\u001b[5~"),
+        )
     }
 
     @Test
