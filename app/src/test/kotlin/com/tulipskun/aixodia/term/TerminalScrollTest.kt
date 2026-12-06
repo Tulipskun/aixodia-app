@@ -341,9 +341,11 @@ class TerminalScrollTest {
     }
 
     /**
-     * The guess that a cursor-parking program is full-screen is set by tuis that
-     * paint inline and is never cleared after they exit, so it must not decide
-     * whether the page may scroll — that is what kept a plain prompt frozen.
+     * A session attached mid-stream has no mode sequences left in its replay, so
+     * the only witness that a full-screen program is up is the output itself: a
+     * program that keeps parking the cursor to paint a UI. A drag over such a
+     * session must reach the program as a page turn — before this it was spent
+     * on a scrollback the program never left, and the view did not move at all.
      */
     @Test
     fun theFullScreenGuessPagesTheProgramRatherThanDoingNothing() {
@@ -351,8 +353,8 @@ class TerminalScrollTest {
         assertTrue(tty.emulator.fullScreenDetected)
         assertFalse(tty.emulator.mouseReporting())
         assertFalse(tty.emulator.alternateScreen)
+        assertFalse("a painting program is not panned by the reader", tty.emulator.pansLocalHistory())
         tty.view.drag(fromY = 600f, toY = 1200f)
-        assertEquals("the drag is not spent on our own history", 0f, tty.pan, 0.01f)
         assertTrue(
             "a page turn reaches the program that paints the screen",
             tty.sink.sent.contains("\u001b[5~"),
