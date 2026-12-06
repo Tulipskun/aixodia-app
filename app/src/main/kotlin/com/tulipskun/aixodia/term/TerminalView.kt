@@ -1476,7 +1476,13 @@ class TerminalView @JvmOverloads constructor(
 
     private fun wheelRow(y: Float = lastTouchY): Int {
         val em = emulator ?: return 0
-        return (y / cellHeight).toInt().coerceIn(0, em.rows - 1)
+        // The row in the report decides which surface the program routes the
+        // wheel to, and a full-screen program parks its input box where a thumb
+        // naturally drags: pi's editor eats the wheel on the bottom rows and
+        // the page never moves, while the same drag over the transcript works.
+        // Scrolling cares about the direction, not the point, so the report
+        // names the middle row of the screen.
+        return (em.rows / 2).coerceIn(0, em.rows - 1)
     }
 
     /**
