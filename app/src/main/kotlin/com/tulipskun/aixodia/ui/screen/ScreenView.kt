@@ -5,9 +5,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.util.Size
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import com.tulipskun.aixodia.data.remote.ScreenSocket
 import com.tulipskun.aixodia.data.remote.ScrollAxis
@@ -17,50 +20,43 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * The picture, kept as the last bitmap that arrived.
+ * The picture's geometry and the bitmap used for JPEG tiles.
  *
  * Tiles are painted straight onto one bitmap the size of the captured screen, so
  * a repaint is one draw call and a tile costs one `drawBitmap` at its offset. The
  * mosaic is never rebuilt from scratch: the engine only sends what changed, and
  * what did not change is still here.
  *
- * [blank] is the case the engine cannot help with: no frame has arrived yet, or
- * the link dropped before one did. Drawing black and drawing "no picture" look
- * identical on a phone, so the view is told which it is and says so.
+ * H.264 uses the same geometry for the pointer and gestures, with its pixels
+ * drawn by a separate video texture.
  */
 class ScreenSurface {
-    @Volatile
     private var frame: Bitmap? = null
     private val paint = Paint().apply { isFilterBitmap = true }
 
-    /** True until a frame has painted something. */
-    @Volatile
-    var blank: Boolean = true
+    var size: Size? = null
         private set
 
     fun sizeTo(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-        val current = frame
+        val current = size
         if (current != null && current.width == width && current.height == height) return
-        frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-            // A new size has nothing to keep: the whole screen is coming.
-            it.eraseColor(Color.BLACK)
-        }
-        blank = true
+        size = Size(width, height)
+        frame = null
     }
 
     /** Paints one frame's changed tiles into the picture. */
     fun paint(patch: ScreenSocket.Event.Patch) {
-        val target = frame ?: run {
-            sizeTo(patch.width, patch.height)
-            frame
-        } ?: return
+        sizeTo(patch.width, patch.height)
+        val size = size ?: return
+        if (patch.patches.isEmpty()) return
+        val target = frame ?: Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(target)
         for (tile in patch.patches) {
             val destination = tileRect(tile.col, tile.row, tile.cell, tile.bitmap.width, tile.bitmap.height)
             canvas.drawBitmap(tile.bitmap, null, destination, paint)
         }
-        if (patch.patches.isNotEmpty()) blank = false
+        frame = target
     }
 
     companion object Place {
@@ -98,8 +94,9 @@ class ScreenSurface {
 
     /** Forgets the picture, for a link that has gone away. */
     fun clear() {
+        size = null
         frame = null
-        blank = true
+        cursor = null
     }
 
     fun bitmap(): Bitmap? = frame
@@ -134,7 +131,8 @@ class ScreenView(context: Context) : View(context) {
         // the phone shows a smaller picture than the engine captured.
         isFilterBitmap = false
     }
-    private val background = Paint().apply { color = Color.BLACK }
+    private val videoTransform = Matrix()
+    private val appliedTransform = Matrix()
     private val cursorEdge = Paint().apply {
         isAntiAlias = true
         style = Paint.Style.STROKE
@@ -211,14 +209,13 @@ class ScreenView(context: Context) : View(context) {
     private val speedWindow = PointerSpeed.SpeedWindow()
     private var lastMoveAt = 0L
 
-    /**
-     * True when the picture is a decoded video underneath this view rather than
-     * a bitmap drawn by it.
-     *
-     * The view still owns the fingers and still draws the arrow; it only stops
-     * painting a picture it does not have.
-     */
-    var videoMode: Boolean = false
+    /** The texture beneath this view, when the picture is video. */
+    var videoTexture: TextureView? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            postInvalidateOnAnimation()
+        }
 
     /**
      * Told when a tap lands on the picture as a click.
@@ -307,8 +304,7 @@ class ScreenView(context: Context) : View(context) {
 
     /** Whether the picture is shown one pixel per pixel already. */
     fun isActualSize(): Boolean {
-        val picture = surface?.bitmap() ?: return false
-        if (picture.width <= 0 || picture.height <= 0 || width == 0 || height == 0) return false
+        val picture = surface?.size ?: return false
         return viewport.isActualSize(width, height, picture.width, picture.height)
     }
 
@@ -325,8 +321,8 @@ class ScreenView(context: Context) : View(context) {
      * pointer really has moved.
      */
     private fun pullArrowToCentre() {
-        val picture = surface?.bitmap() ?: return
-        if (picture.width <= 0 || picture.height <= 0 || width == 0 || height == 0) return
+        val picture = surface?.size ?: return
+        if (width == 0 || height == 0) return
         val (midX, midY) = viewport.pictureAt(
             width / 2f,
             height / 2f,
@@ -355,8 +351,9 @@ class ScreenView(context: Context) : View(context) {
     }
 
     /** Scale the picture to fit the view: the whole desktop, small. */
-    fun fitScreen() {        viewport.fit()
-        pullArrowToCentre()
+    fun fitScreen(centrePointer: Boolean = true) {
+        viewport.fit()
+        if (centrePointer) pullArrowToCentre()
         postInvalidateOnAnimation()
     }
 
@@ -367,7 +364,7 @@ class ScreenView(context: Context) : View(context) {
      * is unreadable; this is the reader saying "show it real" and panning around.
      */
     fun actualSize() {
-        val picture = surface?.bitmap() ?: return
+        val picture = surface?.size ?: return
         viewport.actualSize(width, height, picture.width, picture.height)
         pullArrowToCentre()
         postInvalidateOnAnimation()
@@ -402,8 +399,8 @@ class ScreenView(context: Context) : View(context) {
      * rule the viewer this copies follows.
      */
     fun settlePointer() {
-        val picture = surface?.bitmap() ?: return
-        if (picture.width <= 0 || picture.height <= 0 || width == 0 || height == 0) return
+        val picture = surface?.size ?: return
+        if (width == 0 || height == 0) return
         val at = arrow() ?: return
         val centreX = width / 2f
         val centreY = if (typing) height - TYPING_MARGIN_DP * resources.displayMetrics.density else height / 2f
@@ -429,7 +426,7 @@ class ScreenView(context: Context) : View(context) {
     private var gliding = false
     private val glideStep = object : Runnable {
         override fun run() {
-            val picture = surface?.bitmap() ?: return
+            val picture = surface?.size ?: return
             val elapsed = (System.currentTimeMillis() - glideStart).toFloat()
             val t = if (Glide.MS <= 0L) 1f else elapsed / Glide.MS
             viewport.slideTo(
@@ -485,26 +482,37 @@ class ScreenView(context: Context) : View(context) {
      * the picture comes back a different size.
      */
     fun cleared() {
+        pointerX = -1
+        pointerY = -1
+        pointerSettled = true
+        removeCallbacks(settleRun)
+        gliding = false
+        removeCallbacks(glideStep)
         postInvalidateOnAnimation()
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), background)
-        if (videoMode) {
-            // The picture is on the video surface beneath; only the arrow and
-            // the gestures belong to this view.
-            val picture = surface?.bitmap()
-            if (picture != null) {
-                drawCursor(canvas, picture.width, picture.height, pictureRect(picture.width, picture.height))
-            }
-            return
-        }
-        if (surface?.blank != false) return
-        val picture = surface?.bitmap() ?: return
-        if (picture.width == 0 || picture.height == 0) return
+        val picture = surface?.size ?: return
         val box = pictureRect(picture.width, picture.height)
-        canvas.drawBitmap(picture, null, box, draw)
+        val texture = videoTexture
+        if (texture != null) {
+            // The overlay stays transparent. The video, cursor and touch mapping
+            // all use this rectangle, including when the user zooms or pans.
+            positionVideo(texture, box)
+        } else {
+            val bitmap = surface?.bitmap() ?: return
+            canvas.drawBitmap(bitmap, null, box, draw)
+        }
         drawCursor(canvas, picture.width, picture.height, box)
+    }
+
+    private fun positionVideo(texture: TextureView, box: RectF) {
+        if (texture.width == 0 || texture.height == 0) return
+        videoTransform.setScale(box.width() / texture.width, box.height() / texture.height)
+        videoTransform.postTranslate(box.left, box.top)
+        if (texture.getTransform(appliedTransform) != videoTransform) {
+            texture.setTransform(videoTransform)
+        }
     }
 
     /**
@@ -564,8 +572,7 @@ class ScreenView(context: Context) : View(context) {
         // The picture's size comes from the frame, not from the view: turning a
         // touch into a pointer position means undoing exactly what drawing did
         // — the fit, the zoom and the pan — so the two must share one rectangle.
-        val picture = surface?.bitmap() ?: return null
-        if (picture.width <= 0 || picture.height <= 0) return null
+        val picture = surface?.size ?: return null
         val box = pictureRect(picture.width, picture.height)
         if (box.width() <= 0f || box.height() <= 0f) return null
         val scaleX = picture.width / box.width()
@@ -879,8 +886,7 @@ class ScreenView(context: Context) : View(context) {
     /** One sample of a one-finger drag: move the arrow by its share of it. */
     private fun moveBy(x: Float, y: Float, time: Long) {
         val socket = socket ?: return
-        val picture = surface?.bitmap() ?: return
-        if (picture.width <= 0 || picture.height <= 0) return
+        val picture = surface?.size ?: return
         val box = pictureRect(picture.width, picture.height)
         if (box.width() <= 0f || box.height() <= 0f) return
         // How much of the machine one pixel of view covers, so a movement of the
@@ -1090,8 +1096,7 @@ class ScreenView(context: Context) : View(context) {
      */
     fun centreArrow(): Boolean {
         val socket = socket ?: return false
-        val picture = surface?.bitmap()
-        if (picture == null || picture.width <= 0 || picture.height <= 0) return false
+        val picture = surface?.size ?: return false
         val x = picture.width / 2
         val y = picture.height / 2
         pointerX = x
@@ -1128,7 +1133,7 @@ class ScreenView(context: Context) : View(context) {
      * what makes a pinch feel anchored rather than skating.
      */
     private fun applyZoom(wanted: Float, slideX: Float, slideY: Float) {
-        val picture = surface?.bitmap() ?: return
+        val picture = surface?.size ?: return
         viewport.pinch(wanted, slideX, slideY, width, height, picture.width, picture.height)
         // On the next frame, not now: touch events arrive faster than the screen
         // refreshes, and drawing per event is the other half of the stutter.

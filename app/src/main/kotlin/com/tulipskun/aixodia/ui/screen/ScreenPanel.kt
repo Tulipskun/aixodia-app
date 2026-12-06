@@ -1,19 +1,14 @@
 package com.tulipskun.aixodia.ui.screen
 
-import android.graphics.SurfaceTexture
-import android.view.Surface
+import android.util.Size
 import android.view.TextureView
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -27,19 +22,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tulipskun.aixodia.data.remote.ScreenSocket
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,12 +45,11 @@ import kotlinx.coroutines.launch
 /**
  * The engine's screen, on the phone, under a finger.
  *
- * This is the VNC-shaped part without the VNC: the engine streams tiles of the
- * display and this view paints them, then turns touches into pointer events the
+ * The engine streams JPEG tiles or H.264, and the view turns touches into pointer events the
  * same way a remote-desktop viewer does — tap is a click, a held drag is a drag,
  * two fingers scroll, and a long press is the right button.
  *
- * All the picture state lives in [ScreenSurface] rather than in Compose: a frame
+ * The picture is painted outside Compose: a frame
  * arrives tens of times a second, and rebuilding a composable that often would
  * spend more time in the framework than in drawing. Compose is only told about
  * the things a person reads — the connection state and the error.
@@ -65,8 +61,7 @@ fun ScreenPanel(
     onLeave: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val state by socket.state.collectAsStateWithLifecycle()
-    var hello by remember { mutableStateOf<ScreenSocket.Hello?>(null) }
+    var connected by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var quality by remember { mutableIntStateOf(62) }
     // The engine answers with the rate it is actually using, so this is a
@@ -74,7 +69,7 @@ fun ScreenPanel(
     // asked for again below.
     var fps by remember { mutableIntStateOf(15) }
     var mode by remember { mutableStateOf(InputMode.TRACKPAD) }
-    var codec by remember { mutableStateOf("jpeg") }
+    var preferredCodec by remember { mutableStateOf<String?>(null) }
     var keyboardShown by remember { mutableStateOf(false) }
     // How many times the keyboard has been asked for. The bar is composed once
     // and stays composed while it is shown, so "show it again" cannot be an
@@ -94,13 +89,11 @@ fun ScreenPanel(
     var mouseOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     val surface = remember { ScreenSurface() }
+    val currentSocket by rememberUpdatedState(socket)
     var view by remember { mutableStateOf<ScreenView?>(null) }
-    // The video decoder, created only when the engine says it is sending video.
-    // Building one for a JPEG stream would take a decoder from another app for
-    // nothing.
-    val video = remember { VideoSurface(onFirstFrame = {}, onNeedKeyframe = { socket.requestKeyframe() }) }
+    var videoTexture by remember { mutableStateOf<TextureView?>(null) }
     var videoMode by remember { mutableStateOf(false) }
-    var videoHasPicture by remember { mutableStateOf(false) }
+    var hasPicture by remember { mutableStateOf(false) }
     // Whether this link has parked the arrow in the middle yet. Per link, not
     // per pane: a redial is a new session on a desktop whose pointer the last
     // one left somewhere.
@@ -108,9 +101,38 @@ fun ScreenPanel(
     // The size of the picture being shown. A redial keeps the reader's zoom; only
     // a picture that comes back a different shape resets it, because a zoom
     // chosen for one desktop means nothing on a bigger one.
-    var pictureSize by remember { mutableStateOf(0 to 0) }
-    val centreOnce = {
+    var pictureSize by remember { mutableStateOf<Size?>(null) }
+    fun centreOnce() {
         if (!centredArrow && view?.centreArrow() == true) centredArrow = true
+    }
+
+    fun fitPictureIfResized() {
+        val size = surface.size ?: return
+        if (pictureSize == size) return
+        pictureSize = size
+        view?.fitScreen(centrePointer = centredArrow)
+    }
+
+    val video = remember {
+        VideoSurface(
+            onPictureChanged = { shown ->
+                if (videoMode) {
+                    hasPicture = shown
+                    view?.invalidateFrame()
+                }
+            },
+            onNeedKeyframe = { currentSocket.requestKeyframe() },
+        )
+    }
+
+    fun clearPicture() {
+        connected = false
+        videoMode = false
+        hasPicture = false
+        centredArrow = false
+        video.stop()
+        surface.clear()
+        view?.cleared()
     }
 
     // The reader's choices for this pane: the way a finger becomes a pointer, a
@@ -164,10 +186,6 @@ fun ScreenPanel(
             if (imeNow.intValue == 0) keyboardShown = false
         }
     }
-    DisposableEffect(Unit) {
-        onDispose { video.stop() }
-    }
-
     // The picture is only worth its bandwidth while someone is looking at it, so
     // the link follows the app rather than the pane: leaving the app closes it
     // and the engine stops encoding, and coming back dials again for a whole
@@ -175,7 +193,7 @@ fun ScreenPanel(
     // for a minute still believes its socket is open, because nothing in it ran
     // to notice the tunnel was gone.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, baseUrl) {
+    DisposableEffect(lifecycle, baseUrl, socket) {
         // Dial before the observer is added: addObserver hands an already STARTED
         // lifecycle its ON_START at once, and a socket that has not dialled yet
         // would answer with reconnect() to an empty target first. The link is
@@ -187,7 +205,10 @@ fun ScreenPanel(
                 Lifecycle.Event.ON_START -> {
                     if (socket.state.value == ScreenSocket.State.CLOSED) socket.reconnect()
                 }
-                Lifecycle.Event.ON_STOP -> socket.close()
+                Lifecycle.Event.ON_STOP -> {
+                    socket.close()
+                    clearPicture()
+                }
                 else -> Unit
             }
         }
@@ -195,6 +216,7 @@ fun ScreenPanel(
         onDispose {
             lifecycle.removeObserver(observer)
             socket.close()
+            clearPicture()
         }
     }
 
@@ -202,85 +224,68 @@ fun ScreenPanel(
         socket.stream.collect { event ->
             when (event) {
                 is ScreenSocket.Event.Ready -> {
-                    hello = event.hello
-                    // A reopened pane starts from a blank bitmap, and a video
-                    // decoder starts from no picture at all. The engine sends a
-                    // full JPEG frame when a link opens, but a keyframe can be
-                    // lost between hello and the TextureView attaching. Asking
-                    // here is cheap and makes the first picture certain in both
-                    // codecs, so a fresh pane is never left looking black.
+                    clearPicture()
+                    val greeting = event.hello
+                    connected = true
+                    failure = null
                     socket.requestKeyframe()
                     // The engine reports the quality it is encoding at, which is
                     // its own default until this phone says otherwise. A reader
                     // who chose a sharpness expects it back on the next visit, so
                     // it is asked for again when it differs.
                     val saved = socket.savedQuality()
-                    quality = event.hello.quality
-                    if (saved != null && saved != event.hello.quality) {
+                    quality = greeting.quality
+                    if (saved != null && saved != greeting.quality) {
                         quality = saved
                         socket.settings(quality = saved)
                     }
-                    // Same for the codec: the engine answers with the one it is
-                    // encoding, and a phone that chose video wants video back.
-                    codec = event.hello.codec
-                    val wantedCodec = socket.savedCodec()
-                    if (wantedCodec != null && wantedCodec != event.hello.codec) {
-                        codec = wantedCodec
+                    // The setting is the reader's preference. Incoming frames
+                    // decide which renderer to use while the engine switches.
+                    val savedCodec = socket.savedCodec()
+                    val wantedCodec = preferredCodec ?: savedCodec
+                    preferredCodec = wantedCodec
+                    if (wantedCodec != null && wantedCodec != greeting.codec) {
                         socket.settings(codec = wantedCodec)
                     }
                     // The rate the engine reports is its own default until this
                     // phone says otherwise. Asking for the saved one again is
                     // what carries a choice across an engine restart.
-                    fps = event.hello.fps
+                    fps = greeting.fps
                     val savedFps = socket.savedFps()
-                    if (savedFps != null && savedFps != event.hello.fps) {
+                    if (savedFps != null && savedFps != greeting.fps) {
                         fps = savedFps
                         socket.settings(fps = savedFps)
                     }
-                    failure = null
-                    // A codec change is a new picture: the surface is resized and
-                    // the decoder rebuilt, because frames from the old one cannot
-                    // be painted into the new.
-                    if (pictureSize != (event.hello.width to event.hello.height)) {
-                        pictureSize = event.hello.width to event.hello.height
-                        view?.fitScreen()
-                    }
-                    surface.sizeTo(event.hello.width, event.hello.height)
-                    // The engine decides; the client does not ask for video it
-                    // cannot be given.
-                    videoMode = event.hello.codec == "h264"
-                    if (videoMode) video.sizeTo(event.hello.width, event.hello.height)
                 }
                 is ScreenSocket.Event.Video -> {
-                    // A video frame goes straight to the decoder; there are no
-                    // tiles to paint into a bitmap.
-                    videoMode = true
-                    codec = "h264"
-                    video.submit(event.accessUnit, event.keyframe)
+                    if (!connected || event.width <= 0 || event.height <= 0) return@collect
+                    if (!videoMode) {
+                        videoMode = true
+                        hasPicture = false
+                        surface.clear()
+                    }
+                    // A settings change can switch codec or resize the stream
+                    // without another greeting. The frame carries its own size.
+                    surface.sizeTo(event.width, event.height)
+                    fitPictureIfResized()
+                    video.sizeTo(event.width, event.height)
+                    video.submit(event.accessUnit, event.keyframe, event.seq)
                     surface.cursorTo(event.cursor)
-                    centreOnce()
                     view?.invalidateFrame()
-                    if (video.hasPicture) videoHasPicture = true
                 }
                 is ScreenSocket.Event.Patch -> {
-                    // Tiles mean the engine went back to JPEG while this socket was
-                    // open. The video decoder is given up rather than left holding
-                    // a surface for a picture that is no longer video, and the
-                    // bitmap path takes over again.
+                    if (!connected || event.width <= 0 || event.height <= 0) return@collect
                     if (videoMode) {
                         videoMode = false
-                        videoHasPicture = false
                         video.stop()
+                        // The first JPEG frame may have been dropped while the
+                        // stream was switching. Refresh the whole tile bitmap.
+                        socket.requestKeyframe()
                     }
                     surface.cursorTo(event.cursor)
                     surface.paint(event)
-                    // The first picture of a link parks the arrow in the middle of
-                    // the desktop, the way a viewer does on connecting: the
-                    // machine's pointer is wherever the last session left it, and
-                    // a pad with no arrow in sight has nothing to aim from.
-                    centreOnce()
-                    // The frame is one bitmap, so a repaint is a single draw; no
-                    // composable re-runs for it.
+                    fitPictureIfResized()
+                    hasPicture = surface.bitmap() != null
                     view?.invalidateFrame()
                 }
                 is ScreenSocket.Event.Cursor -> {
@@ -291,22 +296,12 @@ fun ScreenPanel(
                     view?.invalidateFrame()
                 }
                 is ScreenSocket.Event.Failed -> {
-                    videoHasPicture = false
                     failure = event.reason
-                    // The picture on screen is now a photograph of the past: say
-                    // so rather than leaving it looking live.
-                    centredArrow = false
-                    surface.clear()
-                    view?.cleared()
+                    clearPicture()
                 }
                 ScreenSocket.Event.Closed -> {
-                    // The redial loop is already running. Dropping the greeting
-                    // puts the spinner back, which is honest: there is no picture
-                    // behind this black rectangle until the next hello.
-                    hello = null
-                    centredArrow = false
-                    surface.clear()
-                    view?.cleared()
+                    failure = null
+                    clearPicture()
                 }
             }
         }
@@ -316,7 +311,7 @@ fun ScreenPanel(
     // laid out inside them: without this the rail sits under the navigation bar
     // and cannot be reached.
     Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(Color.Black)) {
             // The decoded video sits under the touch view, which is transparent
             // and owns the gestures: one view reads the fingers whether the
             // picture beneath it is a bitmap or a video surface.
@@ -324,38 +319,18 @@ fun ScreenPanel(
                 AndroidView(
                     factory = { context ->
                         TextureView(context).also { textured ->
-                            textured.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    texture: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    video.attach(Surface(texture))
-                                }
-
-                                override fun onSurfaceTextureSizeChanged(
-                                    texture: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) = Unit
-
-                                override fun onSurfaceTextureDestroyed(texture: SurfaceTexture) = true
-
-                                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-                            }
+                            textured.isOpaque = false
+                            textured.surfaceTextureListener = video.textureListener()
+                            videoTexture = textured
                         }
                     },
+                    onRelease = { if (videoTexture === it) videoTexture = null },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
             AndroidView(
                 factory = { context ->
                     ScreenView(context).also {
-                        it.attach(socket, surface)
-                        // In video mode the arrow is drawn over the video rather
-                        // than into a bitmap, and the picture itself is not drawn
-                        // here at all.
-                        it.videoMode = videoMode
                         // A tap decides whether the keyboard belongs on screen:
                         // on the picture it is the machine that says so, by
                         // putting an I-beam under the pointer.
@@ -366,7 +341,7 @@ fun ScreenPanel(
                                 // machine has to move its pointer before its
                                 // cursor means anything about what was clicked.
                                 delay(KEYBOARD_SETTLE_MS)
-                                val wantsTyping = socket.cursorRole == ScreenSocket.ROLE_TEXT
+                                val wantsTyping = currentSocket.cursorRole == ScreenSocket.ROLE_TEXT
                                 keyboardShown = wantsTyping
                                 if (wantsTyping) keyboardAsk++
                             }
@@ -374,16 +349,18 @@ fun ScreenPanel(
                         view = it
                     }
                 },
+                update = {
+                    it.attach(socket, surface)
+                    it.videoTexture = if (videoMode) videoTexture else null
+                    if (hasPicture) centreOnce()
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             val problem = failure
             when {
                 problem != null -> Centered(problem)
-                // Before the first frame there is nothing to look at. A spinner
-                // says the picture is coming; a black rectangle says the feature
-                // is broken, and both are the same black rectangle otherwise.
-                hello == null -> Box(
-                    Modifier.fillMaxSize(),
+                !hasPicture -> Box(
+                    Modifier.fillMaxSize().background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator() }
             }
@@ -403,7 +380,7 @@ fun ScreenPanel(
                 quality = quality,
                 fps = fps,
                 mode = mode,
-                codec = codec,
+                codec = preferredCodec ?: if (videoMode) "h264" else "jpeg",
                 onOpen = { railOpen = it },
                 onMouse = { mouseOpen = it },
                 onSettings = { settingsOpen = it },
@@ -414,7 +391,7 @@ fun ScreenPanel(
                 onLeave = onLeave,
                 onScroll = { notches ->
                     val (x, y) = surface.cursor
-                        ?: hello?.let { it.width / 2 to it.height / 2 }
+                        ?: surface.size?.let { it.width / 2 to it.height / 2 }
                         ?: (0 to 0)
                     socket.wheel(x, y, notches)
                 },
@@ -423,7 +400,7 @@ fun ScreenPanel(
                     socket.keepInputMode(wanted.stored)
                 },
                 onCodec = { wanted ->
-                    codec = wanted
+                    preferredCodec = wanted
                     socket.settings(codec = wanted)
                     socket.keepCodec(wanted)
                 },
