@@ -3,6 +3,7 @@ package com.tulipskun.aixodia.term
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -198,6 +199,16 @@ class TerminalView @JvmOverloads constructor(
     // began it has ended, so the notches come from the scroller's own physics.
     private var wheelFlinging = false
     private var wheelFlingLast = 0
+    // The grid is expensive to paint cell by cell, and a resize asks for it
+    // again on every frame of the keyboard's own animation. The painted grid is
+    // kept as a bitmap and reused until the content, the size or the scroll
+    // changes; the cursor and the selection draw on top of it.
+    private var contentVersion = 0L
+    private var gridCache: Bitmap? = null
+    private var cacheVersion = -1L
+    private var cacheWidth = 0
+    private var cacheHeight = 0
+    private var cachePan = Float.NaN
     // What the IME has composed and not committed, exactly as the shell's line
     // holds it. An update rewrites the end of it, and the only way to rewrite a
     // line that is not ours is to take back the characters it no longer has.
@@ -285,6 +296,7 @@ class TerminalView @JvmOverloads constructor(
 
     fun setEmulator(emulator: TerminalEmulator) {
         if (this.emulator !== emulator) clearSelection()
+        contentVersion++
         this.emulator = emulator
         resetScroll()
         resizeToView()
@@ -493,6 +505,7 @@ class TerminalView @JvmOverloads constructor(
 
     /** Called by the panel whenever the emulator produced output. */
     fun onContentChanged() {
+        contentVersion++
         val em = emulator
         val rows = em?.buffer?.scrollback?.size ?: 0
         val page = pageRows()
@@ -642,6 +655,38 @@ class TerminalView @JvmOverloads constructor(
         canvas.drawColor(TerminalColors.DEFAULT_BG)
         val buffer = em.buffer
         val pan = scrollTopPx
+        val cache = gridCache
+        if (cache != null && cacheVersion == contentVersion &&
+            cacheWidth == width && cacheHeight == height && cachePan == pan
+        ) {
+            canvas.drawBitmap(cache, 0f, 0f, null)
+        } else {
+            val w = width.coerceAtLeast(1)
+            val h = height.coerceAtLeast(1)
+            var fresh = cache
+            if (fresh == null || fresh.width != w || fresh.height != h) {
+                fresh?.recycle()
+                fresh = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            }
+            fresh!!.eraseColor(TerminalColors.DEFAULT_BG)
+            drawGrid(Canvas(fresh), buffer, pan)
+            gridCache = fresh
+            cacheVersion = contentVersion
+            cacheWidth = w
+            cacheHeight = h
+            cachePan = pan
+            canvas.drawBitmap(fresh, 0f, 0f, null)
+        }
+
+        if (selecting) drawSelection(canvas, buffer)
+
+        if (em.cursorVisible && hasFocus()) {
+            drawCursor(canvas, em, buffer, buffer.cursorRow * cellHeight + pan)
+        }
+    }
+
+    /** The history above the page and the live screen, painted into one bitmap. */
+    private fun drawGrid(canvas: Canvas, buffer: TerminalBuffer, pan: Float) {
         // The page is the history the normal buffer keeps, with the live screen
         // under it. At rest the screen starts at the top of the view; pulling the
         // page down slides the newest history rows in above it.
@@ -659,12 +704,6 @@ class TerminalView @JvmOverloads constructor(
             val top = v * cellHeight + pan
             if (top >= height) break
             drawRow(canvas, buffer.lines[v], top, v)
-        }
-
-        if (selecting) drawSelection(canvas, buffer)
-
-        if (em.cursorVisible && hasFocus()) {
-            drawCursor(canvas, em, buffer, buffer.cursorRow * cellHeight + pan)
         }
     }
 
