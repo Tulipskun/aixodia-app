@@ -254,6 +254,18 @@ class TerminalEmulatorTest {
     }
 
     @Test
+    fun aProgramThatPaintsTheScreenKeepsTheDragOffOurHistory() {
+        val (term, _) = emulator(cols = 10, rows = 3)
+        term.send("a\r\nb\r\nc\r\nd\r\ne")
+        assertTrue(term.pansLocalHistory())
+        // The mode sequences are gone with a rotated-out replay, but the painting
+        // is still on the wire: a program that keeps placing the cursor is a TUI,
+        // and a drag over it must page the program, not our stale rows.
+        term.send("\u001b[5;1H\u001b[5;2H\u001b[5;3H")
+        assertFalse(term.pansLocalHistory())
+    }
+
+    @Test
     fun aProgramThatTakesTheMouseOrTheScreenKeepsTheDragOffOurHistory() {
         val (term, _) = emulator(cols = 10, rows = 3)
         term.send("a\r\nb\r\nc\r\nd\r\ne\r\nf")

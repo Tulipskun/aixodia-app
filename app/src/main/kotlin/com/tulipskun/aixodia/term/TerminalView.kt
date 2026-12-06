@@ -1241,11 +1241,11 @@ class TerminalView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val em = emulator ?: return false
         // A drag moves the page only when the page is actually ours: no explicit
-        // mouse mode, no alternate screen, and a scrollback of at least a screenful.
-        // The full-screen *guess* deliberately does not count — it is set by any
-        // program that parks the cursor a few times and is never cleared while an
-        // inline TUI runs, so trusting it here left a plain prompt unable to scroll
-        // for the rest of the session.
+        // mouse mode, no alternate screen, a scrollback of at least a screenful,
+        // and no sign that a program is painting the screen. That last one is the
+        // full-screen *guess*, and it is believed here: a session attached
+        // mid-stream has no mode sequences left to say it is a TUI, and the one
+        // thing that must not happen on a TUI is a drag that does nothing.
         val panMode = em.pansLocalHistory()
         val wheelMode = !panMode
         when (event.actionMasked) {
@@ -1447,15 +1447,16 @@ class TerminalView @JvmOverloads constructor(
         // A program that owns the screen and did not ask for the mouse pages
         // with PgUp/PgDn, so a notch there is a page turn and one notch per row
         // would turn a page for every line the finger crosses: a notch costs a
-        // screenful of drag instead. A session whose modes the replay never
-        // carried is unknown territory, and a pan of it shows nothing when it
-        // kept no history here — a thumb's drag has to reach it too, so it
-        // pages a third of a screen at a time rather than a whole one.
-        val pagesUnknown = !em.mouseReporting() && em.buffer.scrollback.isEmpty()
+        // screenful of drag instead. A session that *looks* full-screen — the
+        // modes are gone from the replay, but the output keeps parking the
+        // cursor to paint a UI — is believed the same way, only a third of a
+        // screenful to a notch, so a thumb's drag still turns a page.
+        val guessed = !em.mouseReporting() &&
+            (em.fullScreenDetected || em.buffer.scrollback.isEmpty())
         val step = when {
             em.alternateScreen && !em.mouseReporting() ->
                 (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
-            pagesUnknown ->
+            guessed ->
                 (cellHeight * (em.rows / 3).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
             else -> cellHeight.coerceAtLeast(1f)
         }
@@ -1513,12 +1514,11 @@ class TerminalView @JvmOverloads constructor(
             }
         }
         // A session whose modes the attach replay never carried is unknown
-        // territory: the tracker lost the sequences to a rotated-out ring, so
-        // this emulator cannot tell a prompt from a TUI. Panning is only worth
-        // anything when there is history to pan, and a full-screen program
-        // leaves none of itself here — page the program instead. Both kinds of
-        // full-screen program answer a page turn, and a plain prompt ignores it.
-        if (em.buffer.scrollback.isEmpty()) {
+        // territory, and its output is the only witness left: a program that
+        // keeps parking the cursor to paint a UI is a full-screen program, and
+        // a drag over it must page it rather than do nothing. Both kinds of
+        // full-screen program answer a page turn; a plain prompt ignores it.
+        if (em.fullScreenDetected || em.buffer.scrollback.isEmpty()) {
             return if (button == 65) {
                 "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {
