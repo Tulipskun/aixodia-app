@@ -610,6 +610,11 @@ class ScreenSocket(
             gone.complete(Unit)
         }
 
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            // OkHttp waits for our reply before it calls onClosed and the dial loop can retry.
+            webSocket.close(1000, null)
+        }
+
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (stale()) return
             _state.value = State.CLOSED
