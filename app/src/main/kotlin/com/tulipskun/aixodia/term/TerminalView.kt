@@ -1447,11 +1447,17 @@ class TerminalView @JvmOverloads constructor(
         // A program that owns the screen and did not ask for the mouse pages
         // with PgUp/PgDn, so a notch there is a page turn and one notch per row
         // would turn a page for every line the finger crosses: a notch costs a
-        // screenful of drag instead.
-        val step = if (em.alternateScreen && !em.mouseReporting()) {
-            (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
-        } else {
-            cellHeight.coerceAtLeast(1f)
+        // screenful of drag instead. A session whose modes the replay never
+        // carried is unknown territory, and a pan of it shows nothing when it
+        // kept no history here — a thumb's drag has to reach it too, so it
+        // pages a third of a screen at a time rather than a whole one.
+        val pagesUnknown = !em.mouseReporting() && em.buffer.scrollback.isEmpty()
+        val step = when {
+            em.alternateScreen && !em.mouseReporting() ->
+                (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
+            pagesUnknown ->
+                (cellHeight * (em.rows / 3).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
+            else -> cellHeight.coerceAtLeast(1f)
         }
         // Dragging up (dy > 0) means "show me later content", which is wheel
         // down; dragging down is wheel up. Truncation towards zero keeps the
@@ -1500,6 +1506,19 @@ class TerminalView @JvmOverloads constructor(
         // and the bar's own page buttons already page this way. The wheel
         // arrives as a page turn.
         if (em.alternateScreen) {
+            return if (button == 65) {
+                "\u001b[6~".toByteArray(Charsets.US_ASCII)
+            } else {
+                "\u001b[5~".toByteArray(Charsets.US_ASCII)
+            }
+        }
+        // A session whose modes the attach replay never carried is unknown
+        // territory: the tracker lost the sequences to a rotated-out ring, so
+        // this emulator cannot tell a prompt from a TUI. Panning is only worth
+        // anything when there is history to pan, and a full-screen program
+        // leaves none of itself here — page the program instead. Both kinds of
+        // full-screen program answer a page turn, and a plain prompt ignores it.
+        if (em.buffer.scrollback.isEmpty()) {
             return if (button == 65) {
                 "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {
