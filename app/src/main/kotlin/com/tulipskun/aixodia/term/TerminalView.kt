@@ -1449,7 +1449,7 @@ class TerminalView @JvmOverloads constructor(
         // would turn a page for every line the finger crosses: a notch costs a
         // screenful of drag instead. A session that *looks* full-screen — the
         // modes are gone from the replay, but the output keeps parking the
-        // cursor to paint a UI — is believed the same way, only a third of a
+        // cursor to paint a UI — is believed the same way, only a quarter of a
         // screenful to a notch, so a thumb's drag still turns a page.
         val guessed = !em.mouseReporting() &&
             (em.fullScreenDetected || em.buffer.scrollback.isEmpty())
@@ -1457,7 +1457,7 @@ class TerminalView @JvmOverloads constructor(
             em.alternateScreen && !em.mouseReporting() ->
                 (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
             guessed ->
-                (cellHeight * (em.rows / 3).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
+                (cellHeight * (em.rows / 4).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
             else -> cellHeight.coerceAtLeast(1f)
         }
         // Dragging up (dy > 0) means "show me later content", which is wheel
