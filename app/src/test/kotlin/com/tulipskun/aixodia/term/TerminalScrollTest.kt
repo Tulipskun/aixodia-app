@@ -22,11 +22,15 @@ class TerminalScrollTest {
     private class Sink : TerminalOutput {
         val sent = StringBuilder()
 
+        /** How many messages the view handed over, not how many bytes. */
+        var writes = 0
+
         /** Wired to the view by the tests that care about a repaint, the way
          *  the panel wires it in the app. */
         var onChanged: (() -> Unit)? = null
 
         override fun write(bytes: ByteArray) {
+            writes++
             sent.append(String(bytes, Charsets.ISO_8859_1))
         }
 
@@ -382,9 +386,9 @@ class TerminalScrollTest {
             )
         }
         val rows = 800f / tty.cellHeight
-        val during = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
+        val during = tty.sink.writes
         assertTrue("the page moves while the finger is down", during >= 1)
-        assertTrue("and no faster than the tunnel can paint it ($during sends)", during <= 4)
+        assertTrue("and no faster than the tunnel can paint it ($during sends)", during <= 3)
         tty.view.dispatchTouchEvent(
             MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
         )
