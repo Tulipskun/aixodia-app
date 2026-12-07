@@ -344,11 +344,11 @@ class TerminalScrollTest {
      * A session attached mid-stream has no mode sequences left in its replay, so
      * the only witness that a full-screen program is up is the output itself: a
      * program that keeps parking the cursor to paint a UI. A drag over such a
-     * session must reach the program as a page turn — before this it was spent
-     * on a scrollback the program never left, and the view did not move at all.
+     * session must reach the program as a wheel — before this it was spent on a
+     * scrollback the program never left, and the view did not move at all.
      */
     @Test
-    fun theFullScreenGuessPagesTheProgramRatherThanDoingNothing() {
+    fun theFullScreenGuessSendsTheWheelItCannotPan() {
         val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
         assertTrue(tty.emulator.fullScreenDetected)
         assertFalse(tty.emulator.mouseReporting())
@@ -356,19 +356,18 @@ class TerminalScrollTest {
         assertFalse("a painting program is not panned by the reader", tty.emulator.pansLocalHistory())
         tty.view.drag(fromY = 600f, toY = 1200f)
         assertTrue(
-            "a page turn reaches the program that paints the screen",
-            tty.sink.sent.contains("\u001b[5~"),
+            "the wheel reaches the program that paints the screen",
+            tty.sink.sent.contains("\u001b[<64;"),
         )
     }
 
     /**
-     * A page turn repaints the program's whole screen, so a turn that lands while
-     * the finger is still down is painted onto a page that is moving under it and
-     * reads as a flicker. The gesture buys one page, and the page leaves when the
-     * finger does.
+     * A wheel that only turns when the finger leaves is a page that jumps: the
+     * content has to follow the thumb, so the notches go out while it moves, one
+     * for every couple of rows it covers.
      */
     @Test
-    fun thePageLeavesWhenTheFingerDoesAndOnlyOnce() {
+    fun theWheelTurnsWhileTheFingerMoves() {
         val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
         val down = 1_000L
         tty.view.dispatchTouchEvent(
@@ -381,11 +380,14 @@ class TerminalScrollTest {
                 ),
             )
         }
-        assertEquals("nothing is repainted under a moving finger", 0, tty.sink.sent.length)
-        tty.view.dispatchTouchEvent(
-            MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
+        val notches = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
+        val rows = 800f / tty.cellHeight
+        assertEquals(
+            "a notch per couple of rows, while the finger is still down",
+            (rows / 2).toInt(),
+            notches,
         )
-        assertEquals("one page for the whole gesture", "\u001b[5~", tty.sink.sent.toString())
+        assertFalse("a drag is not a page turn", tty.sink.sent.contains("\u001b[5~"))
     }
 
     @Test

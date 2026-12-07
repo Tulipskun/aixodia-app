@@ -63,13 +63,14 @@ private const val HANDLE_START = 1
 private const val HANDLE_END = 2
 
 /**
- * How much of the platform's maximum fling speed a flick must reach before it
- * turns a page instead of streaming arrow keys. A full-screen program repaints
- * once per message it reads, so the arrow fling costs a tunnel round trip per
- * frame; a flick this fast is a deliberate page turn, and one PgUp/PgDn buys a
- * whole screenful in a single round trip. Gentler flicks keep the arrow fling.
+ * Rows of finger travel that buy one wheel notch on a TUI that never asked for
+ * the mouse. One notch a row floods a session that repaints its whole screen for
+ * each of them; much coarser and the page stops following the finger.
  */
-private const val PAGE_FLING_FRACTION = 0.6f
+private const val TUI_ROWS_PER_NOTCH = 2f
+
+/** A wheel's worth of notches in a single frame, so a fling cannot flood a pty. */
+private const val MAX_NOTCHES_PER_FRAME = 6
 
 /**
  * Draws a [TerminalEmulator] and turns fingers and keys into bytes. Everything
@@ -1431,33 +1432,28 @@ class TerminalView @JvmOverloads constructor(
     }
 
     /**
-     * One notch per row the finger covers, sent as one message.
+     * A notch per couple of rows the finger covers, sent as one message.
      *
-     * Two rows bought a notch felt like dragging through treacle in a pager,
-     * and the notch is the unit a program actually understands — sending fewer
-     * of them is the only thing that makes a full-screen program feel slow.
-     *
-     * The notches a single frame produces leave together on purpose. Each one
-     * used to be its own WebSocket message and its own write into the pty, so
-     * the program was woken once per notch and answered once per notch, and the
-     * reader waited a full round trip for every line of movement. Batched, the
-     * program reads the whole move at once and repaints once.
+     * The notch is the unit a program understands: it moves the page by a line or
+     * two, so the page follows the thumb instead of jumping a screenful when it
+     * lifts. A single frame can produce several notches and they leave together on
+     * purpose — each one used to be its own WebSocket message and its own write
+     * into the pty, so the program woke once per notch and repainted once per
+     * notch. Batched, it reads the whole move and paints once.
      */
     private fun dispatchWheelAt(em: TerminalEmulator, col: Int, row: Int) {
-        // A program that owns the screen and did not ask for the mouse pages
-        // with PgUp/PgDn: a notch there is a whole repaint of its screen, and a
-        // repaint that lands under a finger that is still moving reads as a
-        // flicker. So the drag only accumulates, and the one page it bought
-        // leaves when the finger does (see [releaseWheelFling]).
-        if (pagesWithPageKeys(em)) return
         // Dragging up (dy > 0) means "show me later content", which is wheel
         // down; dragging down is wheel up. Truncation towards zero keeps the
         // fraction that is not a notch yet.
-        val notches = (wheelAccum / wheelStep(em)).toInt()
+        val step = wheelStep(em)
+        val notches = (wheelAccum / step).toInt()
         if (notches == 0) return
-        wheelAccum -= notches * wheelStep(em)
-        val button = if (notches > 0) 65 else 64
-        val repeated = kotlin.math.abs(notches)
+        wheelAccum -= notches * step
+        // A fling can cover a screen in one frame; past a wheel's worth the
+        // program only repaints what the last notch left it at.
+        val capped = notches.coerceIn(-MAX_NOTCHES_PER_FRAME, MAX_NOTCHES_PER_FRAME)
+        val button = if (capped > 0) 65 else 64
+        val repeated = kotlin.math.abs(capped)
         val bytes = wheelBytes(em, button, col, row) ?: return
         val many = ByteArray(bytes.size * repeated)
         for (i in 0 until repeated) {
@@ -1466,28 +1462,17 @@ class TerminalView @JvmOverloads constructor(
         inputSink?.invoke(many)
     }
 
-    /** True when the program owns the screen and pages with PgUp/PgDn. */
-    private fun pagesWithPageKeys(em: TerminalEmulator): Boolean =
-        !em.mouseReporting() && (em.alternateScreen || em.fullScreenDetected || !em.cursorVisible)
-
     /**
-     * How far a finger travels for one unit the program understands.
+     * How far a finger travels for one notch.
      *
-     * A mouse report moves one line, so a line of drag is a line there. A page
-     * turn is a screenful of content, and charging a screenful of drag for it
-     * would cross a page for every line the finger covered — a hovering thumb
-     * would scroll for what felt like a single gesture. A session whose modes
-     * the replay never carried is believed on its paint alone ([fullScreenDetected]
-     * or a hidden cursor) and only asked a quarter of a screenful, so a thumb's
-     * drag still turns a page.
+     * A mouse report moves one line, so a line of drag buys a line there. A TUI
+     * that never asked for the mouse repaints its whole screen for every notch it
+     * reads, so it is asked one notch per couple of rows: finer floods the tunnel,
+     * coarser and the page stops following the finger.
      */
-    private fun wheelStep(em: TerminalEmulator): Float = when {
-        em.alternateScreen && !em.mouseReporting() ->
-            (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
-        !em.mouseReporting() && (em.fullScreenDetected || !em.cursorVisible) ->
-            (cellHeight * (em.rows / 4).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
-        else -> cellHeight.coerceAtLeast(1f)
-    }
+    private fun wheelStep(em: TerminalEmulator): Float =
+        if (em.mouseReporting()) cellHeight.coerceAtLeast(1f)
+        else (cellHeight * TUI_ROWS_PER_NOTCH).coerceAtLeast(1f)
 
     private fun wheelCol(x: Float = downX): Int {
         val em = emulator ?: return 0
@@ -1514,30 +1499,14 @@ class TerminalView @JvmOverloads constructor(
      */
     private fun wheelBytes(em: TerminalEmulator, button: Int, col: Int, row: Int): ByteArray? {
         if (em.mouseReporting()) return em.mouseReport(button, col, row, release = false)
-        // No mouse mode but a full-screen program: the convention used to be
-        // that the wheel arrives as an arrow key, but a pager that pages with
-        // PgUp/PgDn — less, vim, opencode — does not scroll on arrows at all,
-        // and the bar's own page buttons already page this way. The wheel
-        // arrives as a page turn.
-        if (em.alternateScreen) {
-            return if (button == 65) {
-                "\u001b[6~".toByteArray(Charsets.US_ASCII)
-            } else {
-                "\u001b[5~".toByteArray(Charsets.US_ASCII)
-            }
-        }
-        // A session whose modes the attach replay never carried is unknown
-        // territory, and its output is the only witness left. A program that
-        // keeps parking the cursor to paint a UI, or that hid the cursor so it
-        // could draw its own, is a full-screen program, and a drag over it must
-        // page it rather than do nothing. Both kinds answer a page turn; a
-        // prompt that never paints keeps its bytes to itself.
-        if (em.fullScreenDetected || !em.cursorVisible) {
-            return if (button == 65) {
-                "\u001b[6~".toByteArray(Charsets.US_ASCII)
-            } else {
-                "\u001b[5~".toByteArray(Charsets.US_ASCII)
-            }
+        // A TUI that owns the screen wants the wheel even when it never asked for
+        // mouse tracking: pi and opencode both answer an SGR wheel report without
+        // enabling a mouse mode, and it moves them a line or two instead of a
+        // screenful. It is SGR on purpose — that is the encoding they parse
+        // without being told which one to expect. Only a prompt that never paints
+        // (and so has nothing to scroll) keeps its bytes to itself.
+        if (em.alternateScreen || em.fullScreenDetected || !em.cursorVisible) {
+            return em.sgrReport(button, col, row, release = false)
         }
         return null
     }
@@ -1560,27 +1529,10 @@ class TerminalView @JvmOverloads constructor(
      * way the finger would have.
      */
     private fun releaseWheelFling() {
-        val em = emulator ?: return
         velocityTracker.computeCurrentVelocity(1000)
         val vy = velocityTracker.yVelocity
-        // A program that pages with PgUp/PgDn gets exactly one page turn for the
-        // gesture, and it goes out here rather than under the finger: the whole
-        // screen repaints, so a turn that lands mid-drag flickers. A thumb that
-        // crossed the step asked for a page; a flick that barely moved but let go
-        // fast asked for one too, which is what a flick has always meant.
-        if (pagesWithPageKeys(em)) {
-            val step = wheelStep(em)
-            val travelled = kotlin.math.abs(wheelAccum)
-            val flick = kotlin.math.abs(vy) >= maxFlingVelocity * PAGE_FLING_FRACTION &&
-                travelled >= cellHeight * 2f
-            if (travelled < step && !flick) return
-            // A finger going up (accumulating positively) asks for later content,
-            // which is a page down; going down pulls earlier content in.
-            val down = if (travelled > 0f) wheelAccum > 0f else vy < 0f
-            wheelAccum = 0f
-            if (down) pageDown() else pageUp()
-            return
-        }
+        // A flick keeps turning the wheel after the finger is gone, through the
+        // same scroller the page uses, so a throw coasts the way a real wheel does.
         if (kotlin.math.abs(vy) < minFlingVelocity) return
         // The accumulator runs opposite to the scroller's axis: a flick downwards
         // is negative y and pulls earlier content into view, exactly as the drag
