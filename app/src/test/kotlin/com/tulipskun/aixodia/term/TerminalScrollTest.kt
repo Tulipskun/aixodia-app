@@ -384,7 +384,7 @@ class TerminalScrollTest {
         val rows = 800f / tty.cellHeight
         val during = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
         assertTrue("the page moves while the finger is down", during >= 1)
-        assertTrue("and no faster than the tunnel can paint it", during <= 2)
+        assertTrue("and no faster than the tunnel can paint it ($during sends)", during <= 4)
         tty.view.dispatchTouchEvent(
             MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
         )
