@@ -195,6 +195,10 @@ class TerminalView @JvmOverloads constructor(
     private var downTime = 0L
     private var dragging = false
     private var wheelAccum = 0f
+    // Page turns already sent for the drag in progress. A page turn repaints the
+    // whole screen, so two of them from one thumb's drag read as a flicker; one
+    // drag turns one page, and the next drag is the next page.
+    private var wheelPagesThisDrag = 0
     // Set while a flick is still handing the program wheel notches; the drag that
     // began it has ended, so the notches come from the scroller's own physics.
     private var wheelFlinging = false
@@ -1274,6 +1278,7 @@ class TerminalView @JvmOverloads constructor(
                 dragging = false
                 endDragAxis()
                 wheelAccum = 0f
+                wheelPagesThisDrag = 0
                 velocityTracker.clear()
                 velocityTracker.addMovement(event)
                 // A press that holds still becomes a selection instead of a
@@ -1466,6 +1471,10 @@ class TerminalView @JvmOverloads constructor(
         val notches = (wheelAccum / step).toInt()
         if (notches == 0) return
         wheelAccum -= notches * step
+        // A page turn is a full repaint of the program's screen, and two lands as
+        // a flicker under the finger: a single drag asks for one page.
+        if (notches != 0 && wheelPagesThisDrag >= 1 && !em.mouseReporting()) return
+        wheelPagesThisDrag += 1
         val button = if (notches > 0) 65 else 64
         val repeated = kotlin.math.abs(notches)
         val bytes = wheelBytes(em, button, col, row) ?: return
