@@ -1449,9 +1449,10 @@ class TerminalView @JvmOverloads constructor(
         // would turn a page for every line the finger crosses: a notch costs a
         // screenful of drag instead. A session that *looks* full-screen — the
         // modes are gone from the replay, but the output keeps parking the
-        // cursor to paint a UI — is believed the same way, only a quarter of a
-        // screenful to a notch, so a thumb's drag still turns a page.
-        val guessed = !em.mouseReporting() && em.fullScreenDetected
+        // cursor to paint a UI, or the program has hidden it — is believed the
+        // same way, only a quarter of a screenful to a notch, so a thumb's drag
+        // still turns a page.
+        val guessed = !em.mouseReporting() && (em.fullScreenDetected || !em.cursorVisible)
         val step = when {
             em.alternateScreen && !em.mouseReporting() ->
                 (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
@@ -1513,12 +1514,12 @@ class TerminalView @JvmOverloads constructor(
             }
         }
         // A session whose modes the attach replay never carried is unknown
-        // territory, and its output is the only witness left: a program that
-        // keeps parking the cursor to paint a UI is a full-screen program, and
-        // a drag over it must page it rather than do nothing. Both kinds of
-        // full-screen program answer a page turn; a prompt that never paints
-        // keeps its bytes to itself.
-        if (em.fullScreenDetected) {
+        // territory, and its output is the only witness left. A program that
+        // keeps parking the cursor to paint a UI, or that hid the cursor so it
+        // could draw its own, is a full-screen program, and a drag over it must
+        // page it rather than do nothing. Both kinds answer a page turn; a
+        // prompt that never paints keeps its bytes to itself.
+        if (em.fullScreenDetected || !em.cursorVisible) {
             return if (button == 65) {
                 "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {

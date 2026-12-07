@@ -709,7 +709,8 @@ class TerminalEmulator(
      * *is* the pane's, and paging it costs no round trip.
      */
     fun pansLocalHistory(): Boolean =
-        !mouseReporting() && !alternateScreen && !fullScreenDetected && buffer.scrollback.isNotEmpty()
+        !mouseReporting() && !alternateScreen && !fullScreenDetected && cursorVisible &&
+            buffer.scrollback.isNotEmpty()
 
     /** The modes to restore if this session is reattached (see [TerminalModes]). */
     fun snapshotModes(): TerminalModes = TerminalModes(
