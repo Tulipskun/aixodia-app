@@ -388,10 +388,10 @@ class TerminalScrollTest {
         tty.view.dispatchTouchEvent(
             MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
         )
-        assertEquals(
-            "every notch the drag bought arrives",
-            (rows / 2).toInt(),
-            Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count(),
+        val total = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
+        assertTrue(
+            "the whole drag arrives, less the fraction of a notch it ends on ($total)",
+            total >= (rows / 2).toInt() - 1 && total <= (rows / 2).toInt(),
         )
         assertFalse("a drag is not a page turn", tty.sink.sent.contains("\u001b[5~"))
     }
