@@ -1451,8 +1451,7 @@ class TerminalView @JvmOverloads constructor(
         // modes are gone from the replay, but the output keeps parking the
         // cursor to paint a UI — is believed the same way, only a quarter of a
         // screenful to a notch, so a thumb's drag still turns a page.
-        val guessed = !em.mouseReporting() &&
-            (em.fullScreenDetected || em.buffer.scrollback.isEmpty())
+        val guessed = !em.mouseReporting() && em.fullScreenDetected
         val step = when {
             em.alternateScreen && !em.mouseReporting() ->
                 (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
@@ -1517,8 +1516,9 @@ class TerminalView @JvmOverloads constructor(
         // territory, and its output is the only witness left: a program that
         // keeps parking the cursor to paint a UI is a full-screen program, and
         // a drag over it must page it rather than do nothing. Both kinds of
-        // full-screen program answer a page turn; a plain prompt ignores it.
-        if (em.fullScreenDetected || em.buffer.scrollback.isEmpty()) {
+        // full-screen program answer a page turn; a prompt that never paints
+        // keeps its bytes to itself.
+        if (em.fullScreenDetected) {
             return if (button == 65) {
                 "\u001b[6~".toByteArray(Charsets.US_ASCII)
             } else {
