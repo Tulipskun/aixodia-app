@@ -195,10 +195,6 @@ class TerminalView @JvmOverloads constructor(
     private var downTime = 0L
     private var dragging = false
     private var wheelAccum = 0f
-    // Page turns already sent for the drag in progress. A page turn repaints the
-    // whole screen, so two of them from one thumb's drag read as a flicker; one
-    // drag turns one page, and the next drag is the next page.
-    private var wheelPagesThisDrag = 0
     // Set while a flick is still handing the program wheel notches; the drag that
     // began it has ended, so the notches come from the scroller's own physics.
     private var wheelFlinging = false
@@ -1278,7 +1274,6 @@ class TerminalView @JvmOverloads constructor(
                 dragging = false
                 endDragAxis()
                 wheelAccum = 0f
-                wheelPagesThisDrag = 0
                 velocityTracker.clear()
                 velocityTracker.addMovement(event)
                 // A press that holds still becomes a selection instead of a
@@ -1450,31 +1445,17 @@ class TerminalView @JvmOverloads constructor(
      */
     private fun dispatchWheelAt(em: TerminalEmulator, col: Int, row: Int) {
         // A program that owns the screen and did not ask for the mouse pages
-        // with PgUp/PgDn, so a notch there is a page turn and one notch per row
-        // would turn a page for every line the finger crosses: a notch costs a
-        // screenful of drag instead. A session that *looks* full-screen — the
-        // modes are gone from the replay, but the output keeps parking the
-        // cursor to paint a UI, or the program has hidden it — is believed the
-        // same way, only a quarter of a screenful to a notch, so a thumb's drag
-        // still turns a page.
-        val guessed = !em.mouseReporting() && (em.fullScreenDetected || !em.cursorVisible)
-        val step = when {
-            em.alternateScreen && !em.mouseReporting() ->
-                (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
-            guessed ->
-                (cellHeight * (em.rows / 4).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
-            else -> cellHeight.coerceAtLeast(1f)
-        }
+        // with PgUp/PgDn: a notch there is a whole repaint of its screen, and a
+        // repaint that lands under a finger that is still moving reads as a
+        // flicker. So the drag only accumulates, and the one page it bought
+        // leaves when the finger does (see [releaseWheelFling]).
+        if (pagesWithPageKeys(em)) return
         // Dragging up (dy > 0) means "show me later content", which is wheel
         // down; dragging down is wheel up. Truncation towards zero keeps the
         // fraction that is not a notch yet.
-        val notches = (wheelAccum / step).toInt()
+        val notches = (wheelAccum / wheelStep(em)).toInt()
         if (notches == 0) return
-        wheelAccum -= notches * step
-        // A page turn is a full repaint of the program's screen, and two lands as
-        // a flicker under the finger: a single drag asks for one page.
-        if (notches != 0 && wheelPagesThisDrag >= 1 && !em.mouseReporting()) return
-        wheelPagesThisDrag += 1
+        wheelAccum -= notches * wheelStep(em)
         val button = if (notches > 0) 65 else 64
         val repeated = kotlin.math.abs(notches)
         val bytes = wheelBytes(em, button, col, row) ?: return
@@ -1483,6 +1464,29 @@ class TerminalView @JvmOverloads constructor(
             bytes.copyInto(many, i * bytes.size)
         }
         inputSink?.invoke(many)
+    }
+
+    /** True when the program owns the screen and pages with PgUp/PgDn. */
+    private fun pagesWithPageKeys(em: TerminalEmulator): Boolean =
+        !em.mouseReporting() && (em.alternateScreen || em.fullScreenDetected || !em.cursorVisible)
+
+    /**
+     * How far a finger travels for one unit the program understands.
+     *
+     * A mouse report moves one line, so a line of drag is a line there. A page
+     * turn is a screenful of content, and charging a screenful of drag for it
+     * would cross a page for every line the finger covered — a hovering thumb
+     * would scroll for what felt like a single gesture. A session whose modes
+     * the replay never carried is believed on its paint alone ([fullScreenDetected]
+     * or a hidden cursor) and only asked a quarter of a screenful, so a thumb's
+     * drag still turns a page.
+     */
+    private fun wheelStep(em: TerminalEmulator): Float = when {
+        em.alternateScreen && !em.mouseReporting() ->
+            (cellHeight * em.rows.toFloat()).coerceAtLeast(cellHeight)
+        !em.mouseReporting() && (em.fullScreenDetected || !em.cursorVisible) ->
+            (cellHeight * (em.rows / 4).coerceAtLeast(1).toFloat()).coerceAtLeast(cellHeight)
+        else -> cellHeight.coerceAtLeast(1f)
     }
 
     private fun wheelCol(x: Float = downX): Int {
@@ -1559,18 +1563,25 @@ class TerminalView @JvmOverloads constructor(
         val em = emulator ?: return
         velocityTracker.computeCurrentVelocity(1000)
         val vy = velocityTracker.yVelocity
-        if (kotlin.math.abs(vy) < minFlingVelocity) return
-        // A strong flick at a full-screen program that takes the wheel as arrows
-        // is a page turn: one PgUp/PgDn repaints a whole screenful in a single
-        // round trip, where the arrow fling below would cost one per frame. A
-        // flick downwards (vy > 0) pulls earlier content into view, so it pages up.
-        if (em.alternateScreen && !em.mouseReporting() &&
-            kotlin.math.abs(vy) >= maxFlingVelocity * PAGE_FLING_FRACTION
-        ) {
+        // A program that pages with PgUp/PgDn gets exactly one page turn for the
+        // gesture, and it goes out here rather than under the finger: the whole
+        // screen repaints, so a turn that lands mid-drag flickers. A thumb that
+        // crossed the step asked for a page; a flick that barely moved but let go
+        // fast asked for one too, which is what a flick has always meant.
+        if (pagesWithPageKeys(em)) {
+            val step = wheelStep(em)
+            val travelled = kotlin.math.abs(wheelAccum)
+            val flick = kotlin.math.abs(vy) >= maxFlingVelocity * PAGE_FLING_FRACTION &&
+                travelled >= cellHeight * 2f
+            if (travelled < step && !flick) return
+            // A finger going up (accumulating positively) asks for later content,
+            // which is a page down; going down pulls earlier content in.
+            val down = if (travelled > 0f) wheelAccum > 0f else vy < 0f
             wheelAccum = 0f
-            if (vy > 0) pageUp() else pageDown()
+            if (down) pageDown() else pageUp()
             return
         }
+        if (kotlin.math.abs(vy) < minFlingVelocity) return
         // The accumulator runs opposite to the scroller's axis: a flick downwards
         // is negative y and pulls earlier content into view, exactly as the drag
         // that started it did.

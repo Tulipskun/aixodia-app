@@ -361,6 +361,33 @@ class TerminalScrollTest {
         )
     }
 
+    /**
+     * A page turn repaints the program's whole screen, so a turn that lands while
+     * the finger is still down is painted onto a page that is moving under it and
+     * reads as a flicker. The gesture buys one page, and the page leaves when the
+     * finger does.
+     */
+    @Test
+    fun thePageLeavesWhenTheFingerDoesAndOnlyOnce() {
+        val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
+        val down = 1_000L
+        tty.view.dispatchTouchEvent(
+            MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, 540f, 600f, 0),
+        )
+        for (i in 1..10) {
+            tty.view.dispatchTouchEvent(
+                MotionEvent.obtain(
+                    down, down + i * 16L, MotionEvent.ACTION_MOVE, 540f, 600f + i * 80f, 0,
+                ),
+            )
+        }
+        assertEquals("nothing is repainted under a moving finger", 0, tty.sink.sent.length)
+        tty.view.dispatchTouchEvent(
+            MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
+        )
+        assertEquals("one page for the whole gesture", "\u001b[5~", tty.sink.sent.toString())
+    }
+
     @Test
     fun aTapIsStillAClickForAGuessedMouseProgram() {
         val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
