@@ -1448,7 +1448,7 @@ class TerminalView @JvmOverloads constructor(
 
     /** Hands accumulated vertical motion to the program as wheel notches. */
     private fun dispatchWheel(em: TerminalEmulator, event: MotionEvent) {
-        dispatchWheelAt(em, wheelCol(event.x), wheelRow(event.y))
+        dispatchWheelAt(em, wheelCol(event.x), wheelRow(event.y), event.eventTime)
     }
 
     /**
@@ -1461,7 +1461,7 @@ class TerminalView @JvmOverloads constructor(
      * into the pty, so the program woke once per notch and repainted once per
      * notch. Batched, it reads the whole move and paints once.
      */
-    private fun dispatchWheelAt(em: TerminalEmulator, col: Int, row: Int) {
+    private fun dispatchWheelAt(em: TerminalEmulator, col: Int, row: Int, at: Long) {
         // Dragging up (dy > 0) means "show me later content", which is wheel
         // down; dragging down is wheel up. Truncation towards zero keeps the
         // fraction that is not a notch yet.
@@ -1470,10 +1470,10 @@ class TerminalView @JvmOverloads constructor(
         if (notches == 0) return
         // Let the notches pile up until the previous message has had time to land
         // and paint; sending each frame's worth only builds a queue the page then
-        // has to work through after the finger is gone.
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastWheelAt < WHEEL_MIN_INTERVAL_MS) return
-        lastWheelAt = now
+        // has to work through after the finger is gone. The clock is the event's,
+        // which is the same uptime the fling passes in.
+        if (at - lastWheelAt < WHEEL_MIN_INTERVAL_MS) return
+        lastWheelAt = at
         wheelAccum = 0f
         // A fling can cover a screen in one frame; past a wheel's worth the
         // program only repaints what the last notch left it at.
@@ -1578,7 +1578,7 @@ class TerminalView @JvmOverloads constructor(
             }
             wheelAccum -= (scroller.currY - wheelFlingLast).toFloat()
             wheelFlingLast = scroller.currY
-            dispatchWheelAt(em, wheelCol(), wheelRow())
+            dispatchWheelAt(em, wheelCol(), wheelRow(), android.os.SystemClock.uptimeMillis())
             postInvalidateOnAnimation()
             return
         }
