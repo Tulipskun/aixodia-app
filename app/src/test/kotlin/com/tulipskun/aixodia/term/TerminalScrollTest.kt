@@ -362,12 +362,13 @@ class TerminalScrollTest {
     }
 
     /**
-     * A wheel that only turns when the finger leaves is a page that jumps: the
-     * content has to follow the thumb, so the notches go out while it moves, one
-     * for every couple of rows it covers.
+     * A wheel that only turns when the finger leaves is a page that jumps, and a
+     * message per frame is a queue the page works through long after the finger
+     * has stopped. The notches therefore ride out a few messages, and whatever is
+     * still held when the finger leaves goes out with it.
      */
     @Test
-    fun theWheelTurnsWhileTheFingerMoves() {
+    fun theWheelTurnsWhileTheFingerMovesAndFlushesOnRelease() {
         val tty = tty(lines = 100, tail = "\u001b[5;10H\u001b[10;20H\u001b[15;5H")
         val down = 1_000L
         tty.view.dispatchTouchEvent(
@@ -380,12 +381,17 @@ class TerminalScrollTest {
                 ),
             )
         }
-        val notches = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
         val rows = 800f / tty.cellHeight
+        val during = Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count()
+        assertTrue("the page moves while the finger is down", during >= 1)
+        assertTrue("and no faster than the tunnel can paint it", during <= 2)
+        tty.view.dispatchTouchEvent(
+            MotionEvent.obtain(down, down + 200L, MotionEvent.ACTION_UP, 540f, 1400f, 0),
+        )
         assertEquals(
-            "a notch per couple of rows, while the finger is still down",
+            "every notch the drag bought arrives",
             (rows / 2).toInt(),
-            notches,
+            Regex("\\u001b\\[<64;").findAll(tty.sink.sent).count(),
         )
         assertFalse("a drag is not a page turn", tty.sink.sent.contains("\u001b[5~"))
     }

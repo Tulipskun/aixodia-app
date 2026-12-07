@@ -73,6 +73,13 @@ private const val TUI_ROWS_PER_NOTCH = 2f
 private const val MAX_NOTCHES_PER_FRAME = 6
 
 /**
+ * Floor on the gap between wheel messages to a program on the far side of a
+ * tunnel, in milliseconds. Under it the replies arrive faster than they can be
+ * painted and the page lags behind the finger by a queue.
+ */
+private const val WHEEL_MIN_INTERVAL_MS = 110L
+
+/**
  * Draws a [TerminalEmulator] and turns fingers and keys into bytes. Everything
  * here is the app's own: the grid is painted with a [Paint], the keyboard is a
  * plain [InputConnection], and a tap becomes a mouse click only when the
@@ -196,6 +203,12 @@ class TerminalView @JvmOverloads constructor(
     private var downTime = 0L
     private var dragging = false
     private var wheelAccum = 0f
+    // When the last wheel message left, in uptime. A trip to the engine and back
+    // costs a couple of hundred milliseconds on a tunnelled session, so a message
+    // per frame only queues up: the page kept moving long after the finger had
+    // stopped. One message this often keeps the page as close behind the thumb as
+    // the tunnel allows and drops the rest.
+    private var lastWheelAt = 0L
     // Set while a flick is still handing the program wheel notches; the drag that
     // began it has ended, so the notches come from the scroller's own physics.
     private var wheelFlinging = false
@@ -1275,6 +1288,7 @@ class TerminalView @JvmOverloads constructor(
                 dragging = false
                 endDragAxis()
                 wheelAccum = 0f
+                lastWheelAt = 0L
                 velocityTracker.clear()
                 velocityTracker.addMovement(event)
                 // A press that holds still becomes a selection instead of a
@@ -1357,8 +1371,14 @@ class TerminalView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
                 velocityTracker.addMovement(event)
+                // Whatever the last frame held back goes out with the finger: the
+                // gate is there to stop a queue, not to eat a drag.
                 if (verticalDrag && !wheelMode) releaseFling()
-                if (verticalDrag && wheelMode) releaseWheelFling()
+                if (verticalDrag && wheelMode) {
+                    lastWheelAt = 0L
+                    dispatchWheel(em, event)
+                    releaseWheelFling()
+                }
                 endDragAxis()
                 if (selecting) {
                     // The finger has left the screen; the selection stays put
@@ -1448,7 +1468,13 @@ class TerminalView @JvmOverloads constructor(
         val step = wheelStep(em)
         val notches = (wheelAccum / step).toInt()
         if (notches == 0) return
-        wheelAccum -= notches * step
+        // Let the notches pile up until the previous message has had time to land
+        // and paint; sending each frame's worth only builds a queue the page then
+        // has to work through after the finger is gone.
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastWheelAt < WHEEL_MIN_INTERVAL_MS) return
+        lastWheelAt = now
+        wheelAccum = 0f
         // A fling can cover a screen in one frame; past a wheel's worth the
         // program only repaints what the last notch left it at.
         val capped = notches.coerceIn(-MAX_NOTCHES_PER_FRAME, MAX_NOTCHES_PER_FRAME)
