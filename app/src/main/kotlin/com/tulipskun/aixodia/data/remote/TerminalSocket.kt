@@ -64,6 +64,11 @@ private const val READY_TIMEOUT = 10_000L
  */
 private const val DAEMON_RECHECK_MS = 30_000L
 
+/** How long one WebRTC dial may take before the tunnel WebSocket takes over.
+ *  Signaling, ICE gathering and the channel opening all fit inside it; a pair
+ *  ICE cannot connect must not tax every redial with a long wait. */
+private const val P2P_ATTEMPT_TIMEOUT_MS = 15_000L
+
 /**
  * How long the app may be off screen before its terminal sockets are re-dialed on
  * the way back. Android freezes a backgrounded process, socket included: the
@@ -126,6 +131,7 @@ class TerminalSocket(
     private val settings: SettingsStore,
     private val history: HistoryApi,
     private val clientToken: ClientToken = ClientToken.passThrough,
+    private val appContext: android.content.Context? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = OkHttpClient.Builder()
@@ -198,6 +204,11 @@ class TerminalSocket(
     // starting a new one, so a stream that is being replaced can never race its
     // successor back to life.
     private var dialJob: Job? = null
+
+    /** Set once an engine answers signaling with 404/405: it predates the P2P
+     *  route, so asking again on every dial would only slow the fallback. */
+    @Volatile
+    private var p2pUnsupported = false
 
     // The periodic tab refresh, so a slow list call cannot queue one per tick.
     private var refreshJob: Job? = null
@@ -783,7 +794,7 @@ class TerminalSocket(
         @Volatile
         var wanted = false
         @Volatile
-        var socket: WebSocket? = null
+        var transport: TabTransport? = null
 
         private var job: Job? = null
         val connection = AtomicInteger(0)
@@ -834,25 +845,25 @@ class TerminalSocket(
             // it is closed; a late onClosed must not finish the next attempt's
             // deferreds.
             connection.incrementAndGet()
-            val old = socket
-            socket = null
-            old?.close(1000, "client closed")
+            val old = transport
+            transport = null
+            old?.close()
         }
 
         fun send(bytes: ByteArray): Boolean {
             if (_state.value != TermState.OPEN) return false
-            val ws = socket ?: return false
-            return ws.send(bytes.toByteString())
+            val link = transport ?: return false
+            return link.sendBytes(bytes)
         }
 
         fun resize(cols: Int, rows: Int): Boolean {
             if (_state.value != TermState.OPEN) return false
-            val ws = socket ?: return false
-            return ws.send(resizeFrame(cols, rows))
+            val link = transport ?: return false
+            return link.sendText(resizeFrame(cols, rows))
         }
 
         fun sendClose() {
-            socket?.send("""{"type":"close"}""")
+            transport?.sendText("""{"type":"close"}""")
         }
     }
 
@@ -907,141 +918,176 @@ class TerminalSocket(
                 "dial: id='${wantedId.ifBlank { "<new>" }}' state=${link.state.value} " +
                     "${cols}x${rows} backoff=${backoff}ms",
             )
-            val ticket = try {
-                // The ticket request authenticates with the Engine session, like
-                // every other transport.
-                val auth = clientToken.get(c, settings)
-                withTimeoutOrNull(8_000) { history.terminalTicket(auth) }
-            } catch (t: Throwable) {
-                Log.w(TAG, "terminal ticket failed", t)
-                null
-            }
-            if (ticket.isNullOrBlank()) {
-                link.updateDetail("could not get a terminal ticket")
-                delay(jitteredBackoff(backoff, Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
-                continue
-            }
 
             val opened = CompletableDeferred<Boolean>()
             val ended = CompletableDeferred<Boolean>()
             val readySeen = AtomicBoolean(false)
+            // Invalidate every callback from the attempt being replaced before
+            // it is closed; a late callback must not finish the next attempt's
+            // deferreds.
             val token = link.connection.incrementAndGet()
-            val listener = object : WebSocketListener() {
-                private fun stale(): Boolean = token != link.connection.get()
 
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    Log.i(TAG, "socket open: id='${link.id}' stale=${stale()}")
-                    if (stale()) return
-                    link.updateDetail("connected; waiting for the shell")
+            var activeTransport: TabTransport? = null
+
+            // First choice: a peer-to-peer data channel, signalled over the
+            // same authenticated HTTPS surface as the ticket fetch. Any
+            // failure — no route on an older engine, ICE that cannot pair
+            // the two sides — falls through to the tunnel WebSocket below
+            // in the same dial iteration.
+            val appCtx = appContext
+            if (appCtx != null && !p2pUnsupported) {
+                val auth = try {
+                    clientToken.get(c, settings)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "p2p auth token failed", t)
+                    ""
                 }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (stale()) return
-                    when (val ev = parseEvent(text)) {
-                        is TermEvent.Ready -> {
-                            readySeen.set(true)
-                            opened.complete(true)
-                            onReady(link, ev)
+                if (auth.isNotBlank()) {
+                    val callbacks = object : P2pCallbacks {
+                        override fun onBytes(bytes: ByteArray) {
+                            if (token != link.connection.get()) return
+                            link.output.trySend(bytes)
                         }
 
-                        is TermEvent.Exit -> {
-                            link.lastEvent = ev
-                            link.setState(TermState.ENDED)
-                            Log.i(TAG, "shell ended on its own: id=${link.id} code=${ev.code}")
-                            _events.trySend(TabEvent(link.id, ev))
-                            opened.complete(true)
-                            ended.complete(true)
+                        override fun onText(text: String) {
+                            if (token != link.connection.get()) return
+                            handleControlText(link, text, opened, ended, readySeen)
                         }
 
-                        is TermEvent.Failed -> {
-                            link.lastEvent = ev
-                            link.setState(TermState.ENDED)
-                            Log.w(TAG, "engine refused the shell: id=${link.id} ${ev.message}")
-                            _events.trySend(TabEvent(link.id, ev))
-                            opened.complete(true)
-                            ended.complete(true)
+                        override fun onClosed() {
+                            if (token != link.connection.get()) return
+                            if (readySeen.get()) ended.complete(false) else opened.complete(false)
                         }
-
-                        // An unreadable control frame is not worth ending a
-                        // working shell over; the bytes keep flowing either way.
-                        null -> Log.w(TAG, "unreadable control frame: ${text.take(120)}")
                     }
-                }
-
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    if (stale()) return
-                    link.output.trySend(bytes.toByteArray())
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(1000, null)
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    Log.i(TAG, "socket closed: code=$code reason='$reason' stale=${stale()} ready=${readySeen.get()} id='${link.id}'")
-                    if (stale()) return
-                    Log.i(TAG, "socket closed (live): code=$code reason='$reason' ready=${readySeen.get()} id='${link.id}'")
-                    if (readySeen.get()) {
-                        ended.complete(false)
-                    } else {
-                        opened.complete(false)
+                    val result = try {
+                        withTimeoutOrNull(P2P_ATTEMPT_TIMEOUT_MS) {
+                            P2pDialer(client).dial(appCtx, c.daemonUrl, auth, wantedId, cols, rows, callbacks)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "p2p dial threw", t)
+                        null
                     }
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    Log.w(TAG, "socket failed: ${t.javaClass.simpleName}: ${t.message} stale=${stale()} ready=${readySeen.get()}")
-                    if (stale()) return
-                    Log.w(TAG, "socket failed", t)
-                    link.updateDetail("connection failed: ${t.message.orEmpty()}")
-                    if (readySeen.get()) {
-                        ended.complete(false)
-                    } else {
-                        opened.complete(false)
+                    when (result) {
+                        is P2pDialResult.Connected -> {
+                            activeTransport = result.transport
+                            link.updateDetail("opening terminal stream (p2p)")
+                        }
+                        is P2pDialResult.Failed -> {
+                            if (result.unsupported) p2pUnsupported = true
+                            Log.i(TAG, "p2p dial fell back to tunnel (unsupported=${result.unsupported})")
+                        }
+                        null -> Log.i(TAG, "p2p dial timed out; falling back to tunnel")
                     }
                 }
             }
 
-            val url = buildString {
-                append(base)
-                append("?ticket=")
-                append(URLEncoder.encode(ticket, "UTF-8"))
-                if (wantedId.isNotBlank()) {
-                    append("&id=")
-                    append(URLEncoder.encode(wantedId, "UTF-8"))
+            if (activeTransport == null) {
+                val ticket = try {
+                    // The ticket request authenticates with the Engine session, like
+                    // every other transport.
+                    val auth = clientToken.get(c, settings)
+                    withTimeoutOrNull(8_000) { history.terminalTicket(auth) }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "terminal ticket failed", t)
+                    null
                 }
-                append("&cols=").append(cols)
-                append("&rows=").append(rows)
+                if (ticket.isNullOrBlank()) {
+                    link.updateDetail("could not get a terminal ticket")
+                    delay(jitteredBackoff(backoff, Random.nextDouble()))
+                    backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
+                    continue
+                }
+
+                val listener = object : WebSocketListener() {
+                    private fun stale(): Boolean = token != link.connection.get()
+
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        Log.i(TAG, "socket open: id='${link.id}' stale=${stale()}")
+                        if (stale()) return
+                        link.updateDetail("connected; waiting for the shell")
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (stale()) return
+                        handleControlText(link, text, opened, ended, readySeen)
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        if (stale()) return
+                        link.output.trySend(bytes.toByteArray())
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        Log.i(TAG, "socket closed: code=$code reason='$reason' stale=${stale()} ready=${readySeen.get()} id='${link.id}'")
+                        if (stale()) return
+                        Log.i(TAG, "socket closed (live): code=$code reason='$reason' ready=${readySeen.get()} id='${link.id}'")
+                        if (readySeen.get()) {
+                            ended.complete(false)
+                        } else {
+                            opened.complete(false)
+                        }
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        Log.w(TAG, "socket failed: ${t.javaClass.simpleName}: ${t.message} stale=${stale()} ready=${readySeen.get()}")
+                        if (stale()) return
+                        Log.w(TAG, "socket failed", t)
+                        link.updateDetail("connection failed: ${t.message.orEmpty()}")
+                        if (readySeen.get()) {
+                            ended.complete(false)
+                        } else {
+                            opened.complete(false)
+                        }
+                    }
+                }
+
+                val url = buildString {
+                    append(base)
+                    append("?ticket=")
+                    append(URLEncoder.encode(ticket, "UTF-8"))
+                    if (wantedId.isNotBlank()) {
+                        append("&id=")
+                        append(URLEncoder.encode(wantedId, "UTF-8"))
+                    }
+                    append("&cols=").append(cols)
+                    append("&rows=").append(rows)
+                }
+                val ws = try {
+                    client.newWebSocket(Request.Builder().url(url).build(), listener)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "could not open terminal socket", t)
+                    link.updateDetail("invalid terminal address")
+                    delay(jitteredBackoff(backoff, Random.nextDouble()))
+                    backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
+                    continue
+                }
+                activeTransport = WsTabTransport(ws)
             }
-            val ws = try {
-                client.newWebSocket(Request.Builder().url(url).build(), listener)
-            } catch (t: Throwable) {
-                Log.w(TAG, "could not open terminal socket", t)
-                link.updateDetail("invalid terminal address")
-                delay(jitteredBackoff(backoff, Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
-                continue
-            }
-            link.socket = ws
+            val transport = activeTransport ?: continue
+            link.transport = transport
 
             // The engine answers an upgrade with ready (or an error frame) at
             // once. A silent socket is a dead tunnel, not a slow shell.
             val answered = withTimeoutOrNull(READY_TIMEOUT) { opened.await() }
             if (answered == null) {
                 link.updateDetail("no answer from the engine; redialing")
-                if (link.socket === ws) {
+                if (link.transport === transport) {
                     link.connection.incrementAndGet()
-                    link.socket = null
+                    link.transport = null
                 }
-                ws.cancel()
+                transport.close()
                 delay(RETRY_MS)
                 continue
             }
             if (!answered) {
                 // The handshake failed or the socket closed before ready. It
                 // has already reported why; wait a little longer each time.
-                if (link.socket === ws) link.socket = null
-                ws.cancel()
+                if (link.transport === transport) link.transport = null
+                transport.close()
                 delay(jitteredBackoff(backoff, Random.nextDouble()))
                 backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
                 continue
@@ -1055,16 +1101,16 @@ class TerminalSocket(
             // flight. Its resize was stored but could not be sent before the
             // ready frame; now that the shell exists, send the latest size.
             sizeToResend(pendingSize, cols, rows)?.let { (latestCols, latestRows) ->
-                ws.send(resizeFrame(latestCols, latestRows))
+                transport.sendText(resizeFrame(latestCols, latestRows))
             }
             val shellEnded = ended.await()
-            if (link.socket === ws) {
-                // The shell's exit frame does not itself close the WebSocket.
+            if (link.transport === transport) {
+                // The shell's exit frame does not itself close the stream.
                 // Drop it here instead of leaving an idle socket behind the
                 // "session ended" screen.
                 link.connection.incrementAndGet()
-                link.socket = null
-                ws.close(1000, "shell ended")
+                link.transport = null
+                transport.close()
             }
             if (wanted.not() || !link.wanted || link.closing) return
             if (shellEnded) return
@@ -1078,6 +1124,47 @@ class TerminalSocket(
             link.updateError(0)
             link.updateDetail("disconnected; reconnecting")
             delay(jitteredBackoff(wait, Random.nextDouble()))
+        }
+    }
+
+    /**
+     * One control frame, from whichever transport carried it: ready opens the
+     * session, exit/error end it, anything else is logged and ignored — an
+     * unreadable frame is not worth ending a working shell over.
+     */
+    private fun handleControlText(
+        link: TabLink,
+        text: String,
+        opened: CompletableDeferred<Boolean>,
+        ended: CompletableDeferred<Boolean>,
+        readySeen: AtomicBoolean,
+    ) {
+        when (val ev = parseEvent(text)) {
+            is TermEvent.Ready -> {
+                readySeen.set(true)
+                opened.complete(true)
+                onReady(link, ev)
+            }
+
+            is TermEvent.Exit -> {
+                link.lastEvent = ev
+                link.setState(TermState.ENDED)
+                Log.i(TAG, "shell ended on its own: id=${link.id} code=${ev.code}")
+                _events.trySend(TabEvent(link.id, ev))
+                opened.complete(true)
+                ended.complete(true)
+            }
+
+            is TermEvent.Failed -> {
+                link.lastEvent = ev
+                link.setState(TermState.ENDED)
+                Log.w(TAG, "engine refused the shell: id=${link.id} ${ev.message}")
+                _events.trySend(TabEvent(link.id, ev))
+                opened.complete(true)
+                ended.complete(true)
+            }
+
+            null -> Log.w(TAG, "unreadable control frame: ${text.take(120)}")
         }
     }
 

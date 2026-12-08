@@ -104,6 +104,9 @@ dependencies {
     testImplementation("org.json:json:20240303")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Peer-to-peer terminal transport (WebRTC data channels); signaling
+    // rides the engine's authenticated HTTPS surface.
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
     implementation("com.squareup.retrofit2:retrofit:2.11.0")
     implementation("com.squareup.retrofit2:converter-moshi:2.11.0")
     implementation("com.squareup.moshi:moshi-kotlin:1.15.2")

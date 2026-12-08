@@ -74,10 +74,12 @@ fun EngineScreen(
     // the visible window. Leaving the terminal only hides it; a shell is
     // ended from its drawer, one tab at a time, by holding the row that
     // names it.
-    val terminalSocket = remember(settings, history, clientToken) { TerminalSocket(settings, history, clientToken) }
+    val terminalContext = LocalContext.current
+    val terminalSocket = remember(settings, history, clientToken) {
+        TerminalSocket(settings, history, clientToken, appContext = terminalContext.applicationContext)
+    }
     val terminalUi = remember(terminalSocket) { TerminalUiState(terminalSocket) }
     val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val terminalContext = LocalContext.current
     DisposableEffect(terminalSocket) {
         TerminalConnections.attach(terminalSocket)
         onDispose {
