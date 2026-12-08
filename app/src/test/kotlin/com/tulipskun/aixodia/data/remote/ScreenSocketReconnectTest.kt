@@ -26,7 +26,7 @@ class ScreenSocketReconnectTest {
             server.soTimeout = 5_000
             val base = "http://127.0.0.1:${server.localPort}"
             val settings: SettingsStore = mock()
-            whenever(settings.current()).thenReturn(ConnConfig("", base, "", "", "", "s", sessionToken = "test"))
+            whenever(settings.current()).thenReturn(ConnConfig("", base, "", "", "", sessionToken = "test"))
             val socket = ScreenSocket(settings, client = OkHttpClient())
             socket.connect(base)
             try {

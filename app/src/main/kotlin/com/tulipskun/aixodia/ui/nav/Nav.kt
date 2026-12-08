@@ -8,8 +8,7 @@ import androidx.compose.runtime.setValue
 /**
  * Everything the app can be showing.
  *
- * The list of engines is the home, and every other place is opened from it or
- * from the chat on top of it.
+ * The list of engines is the home, and every other place is opened from it.
  */
 enum class Place {
     /** The home screen: the engines the gateway knows about. */
@@ -26,9 +25,6 @@ enum class Place {
      */
     Droidime,
 
-    /** One engine's chat: the pane a card's AI action opens. */
-    Chat,
-
     /** One engine's shells. */
     Terminal,
 
@@ -38,7 +34,6 @@ enum class Place {
     Settings,
     Backup,
     Files,
-    Providers,
     ;
 
     companion object {
@@ -53,8 +48,8 @@ enum class Place {
  * One list rather than a flag per screen. A flag can say "settings is up" but
  * not where settings was opened from, and that is the whole of what back needs
  * to know: settings opened from the list returns to the list, settings opened
- * from the chat's drawer returns to the chat. Two booleans cannot say that, and
- * the app had six of them.
+ * from a pane returns to that pane. Two booleans cannot say that, and the app
+ * had six of them.
  *
  * The home is the first entry and is never popped: when the history holds only
  * the home, [back] answers false and the app is allowed to leave.

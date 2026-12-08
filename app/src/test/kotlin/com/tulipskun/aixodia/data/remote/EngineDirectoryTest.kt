@@ -31,7 +31,7 @@ class EngineDirectoryTest {
         val settings: SettingsStore = mock()
         whenever(settings.engineSnapshot()).thenReturn(SettingsStore.EngineSnapshot(json, activeId, 1_700_000_000))
         whenever(settings.current()).thenReturn(
-            ConnConfig("", daemon, "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", daemon, "", "", "", sessionToken = "A"),
         )
         return settings
     }

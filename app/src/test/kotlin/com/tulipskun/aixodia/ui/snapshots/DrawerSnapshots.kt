@@ -6,9 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.tulipskun.aixodia.data.model.ChatSession
 import com.tulipskun.aixodia.data.remote.TermState
-import com.tulipskun.aixodia.ui.sessions.SessionDrawerContent
 import com.tulipskun.aixodia.ui.terminal.TerminalSidebar
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import org.junit.Rule
@@ -27,41 +25,6 @@ class DrawerSnapshots {
     val paparazzi = Paparazzi(
         deviceConfig = DeviceConfig.PIXEL_5,
     )
-
-    private val sessions = listOf(
-        ChatSession("a", "Fix the drag on the screen pane", lastAt = 1_700_000_000_000),
-        ChatSession("b", "Chrome opens as a normal browser", lastAt = 1_699_999_000_000),
-        ChatSession("c", "Explain the 503 from the provider", lastAt = 1_699_998_000_000),
-        ChatSession("d", "Old notes", lastAt = 1_600_000_000_000),
-    )
-
-    @Test
-    fun chatDrawer() = paparazzi.snapshot {
-        AIxodiaTheme {
-            SessionDrawerContent(
-                sessions = sessions,
-                activeId = "b",
-                onNewChat = {},
-                onOpen = {},
-                onLongPress = {},
-                onDismiss = {},
-            )
-        }
-    }
-
-    @Test
-    fun chatDrawerWithNoSessions() = paparazzi.snapshot {
-        AIxodiaTheme {
-            SessionDrawerContent(
-                sessions = emptyList(),
-                activeId = "",
-                onNewChat = {},
-                onOpen = {},
-                onLongPress = {},
-                onDismiss = {},
-            )
-        }
-    }
 
     @Composable
     private fun Sidebar(shells: List<String>) {

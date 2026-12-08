@@ -28,7 +28,6 @@ import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Mouse
@@ -102,7 +101,6 @@ fun DroidimeScreen(
     devices: DeviceDirectory,
     onOpenEngines: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenProviders: () -> Unit,
     onOpenBackup: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -211,12 +209,6 @@ fun DroidimeScreen(
                         label = "Backup & restore",
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenBackup() },
-                    )
-                    DrawerNavRow(
-                        icon = Icons.Default.Key,
-                        label = "Providers",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenProviders() },
                     )
                     Spacer(Modifier.weight(1f))
                     DrawerNavRow(

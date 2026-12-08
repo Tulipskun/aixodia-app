@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.tulipskun.aixodia.AixodiaApp
 import com.tulipskun.aixodia.MainActivity
 import com.tulipskun.aixodia.R
 
@@ -48,11 +47,10 @@ class TerminalLiveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // The task is gone from recents. Close the terminal WebSockets and the
-        // chat stream now instead of leaving them to a process that may keep
-        // running for a while.
+        // The task is gone from recents. Close the terminal sockets now
+        // instead of leaving them to a process that may keep running for a
+        // while.
         TerminalConnections.closeAll()
-        (application as? AixodiaApp)?.container?.chat?.close()
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }

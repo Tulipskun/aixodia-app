@@ -27,7 +27,7 @@ class EngineProbeTest {
     private suspend fun settings(): SettingsStore {
         val s: SettingsStore = mock()
         whenever(s.current()).thenReturn(
-            ConnConfig("", "https://engine.aixodia.dpdns.org", "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", "https://engine.aixodia.dpdns.org", "", "", "", sessionToken = "A"),
         )
         return s
     }

@@ -2,7 +2,6 @@ package com.tulipskun.aixodia
 
 import android.content.Intent
 import android.os.Bundle
-import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -14,19 +13,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
-import com.tulipskun.aixodia.ui.chat.ChatScreen
 import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
+import com.tulipskun.aixodia.ui.engine.EngineScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
-import com.tulipskun.aixodia.ui.providers.ProvidersScreen
 import com.tulipskun.aixodia.ui.settings.BackupScreen
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    /** When the activity left the foreground; 0 before the first pause. */
-    private var backgroundedAt = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,20 +62,11 @@ class MainActivity : ComponentActivity() {
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
                             onOpenDroidime = { nav.open(Place.Droidime) },
-                            onOpenProviders = { nav.open(Place.Providers) },
                             onOpenBackup = { nav.open(Place.Backup) },
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
                         // the two is showing — the console's own two menu entries.
-                        // The machine's own controls are places at this level, not
-                        // corners of one chat: providers and settings were reachable
-                        // from two different drawers at two different depths, and the
-                        // list a reader lands on first had no way to the keys at all.
-                        Place.Providers -> ProvidersScreen(
-                            history = c.historyApi,
-                            onBack = { nav.back() },
-                        )
                         // A backup is a control over the machine, not a corner of
                         // one engine's settings: it was the only screen reachable
                         // from Settings alone, one level deeper than the drawers
@@ -92,16 +79,14 @@ class MainActivity : ComponentActivity() {
                             devices = c.devices,
                             onOpenEngines = { nav.backTo(Place.Engines) },
                             onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenProviders = { nav.open(Place.Providers) },
                             onOpenBackup = { nav.open(Place.Backup) },
                         )
-                        // Every other place is a pane of one engine, and the
-                        // chat screen is the host of them: it owns the sockets
-                        // and the view model that the panes beside it share.
-                        else -> ChatScreen(
-                            repo = c.repo, settings = c.settings, history = c.historyApi,
-                            socket = c.chat, discovery = c.discovery, engines = c.engines,
-                            nav = nav,
+                        // Every other place is a pane of one engine, hosted by
+                        // EngineScreen: it owns the terminal socket the panes
+                        // beside the visible one keep sharing.
+                        else -> EngineScreen(
+                            settings = c.settings, history = c.historyApi,
+                            engines = c.engines, nav = nav,
                         )
                     }
                 }
@@ -110,41 +95,11 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * A stream that died while the app was in the background must not have to
-     * wait for a timeout to be noticed: coming back to the foreground is
-     * exactly when the connection is likely stale, so an offline one is
-     * re-established at once.
-     */
-    override fun onPause() {
-        backgroundedAt = SystemClock.elapsedRealtime()
-        super.onPause()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        val c = (application as AixodiaApp).container
-        val away = if (backgroundedAt > 0L) {
-            SystemClock.elapsedRealtime() - backgroundedAt
-        } else {
-            0L
-        }
-        backgroundedAt = 0L
-        // The SSE stream is not replayed by a connection Android froze while
-        // the app was away, and a long background trip may also mean the
-        // daemon was replaced. Reconnect deliberately; the transport resumes at
-        // its last sequence number.
-        if (c.chat.state.value != com.tulipskun.aixodia.data.remote.ConnState.ONLINE || away >= 30_000L) {
-            c.chat.reconnect()
-        }
-    }
-
-    /**
      * Debug-only seeding so a device (or emulator) can be configured for a test
      * without hand-typing on a phone:
      *
      *   adb shell am start -n com.tulipskun.aixodia/.MainActivity \
-     *     --es aixodia.address https://engine.aixodia.dpdns.org \
-     *     --es aixodia.session work-1
+     *     --es aixodia.address https://engine.aixodia.dpdns.org
      *
      * It is compiled out of release builds: BuildConfig.DEBUG is false there,
      * so a shipped APK has no way to receive connection values this way, and
@@ -153,15 +108,12 @@ class MainActivity : ComponentActivity() {
     private fun applyDebugSeed(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent == null) return
         val address = intent.getStringExtra("aixodia.address").orEmpty()
-        val session = intent.getStringExtra("aixodia.session").orEmpty()
         if (address.isBlank()) return
         val settings = (application as AixodiaApp).container.settings
         lifecycleScope.launch {
-            if (address.isNotBlank()) settings.saveDaemon(address)
-            if (session.isNotBlank()) settings.saveSession(session)
-            // Clear the extras so a configuration change does not re-apply them.
+            settings.saveDaemon(address)
+            // Clear the extra so a configuration change does not re-apply it.
             intent.removeExtra("aixodia.address")
-            intent.removeExtra("aixodia.session")
         }
     }
 }

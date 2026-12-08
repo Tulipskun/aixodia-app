@@ -28,11 +28,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -126,7 +124,7 @@ private const val ALIAS_MAX = 40
  * It is a screen of the same console the web draws. The bar is [ConsoleBar], the
  * heading is [ScreenHead], and a card has the console's three bands — who, what
  * it reports, what you can do — separated by hairlines rather than shadows. The
- * phone only has three panes behind a card (chat, terminal, screen), so it draws
+ * phone only has two panes behind a card (terminal, screen), so it draws
  * those three as equal peers the way the console draws its actions; the web's
  * fourth, unwired verb is not drawn here because the phone has nothing behind it.
  *
@@ -142,7 +140,6 @@ fun EnginesScreen(
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDroidime: () -> Unit,
-    onOpenProviders: () -> Unit,
     onOpenBackup: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -314,14 +311,6 @@ fun EnginesScreen(
                     )
                     Spacer(Modifier.height(Space.s2))
                     DrawerSectionLabel("Machine")
-                    // The same controls the chat's drawer carries, at the same
-                    // depth: a key that ran out is repaired from either screen.
-                    DrawerNavRow(
-                        icon = Icons.Default.Key,
-                        label = "Providers",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenProviders() },
-                    )
                     DrawerNavRow(
                         icon = Icons.Default.CloudUpload,
                         label = "Backup & restore",
@@ -641,7 +630,7 @@ internal fun DrawerNavRow(
     }
 }
 
-/** A drawer's section heading: the same label the chat list uses over its groups. */
+/** A drawer's section heading over its groups. */
 @Composable
 internal fun DrawerSectionLabel(label: String) {
     Text(
@@ -772,8 +761,8 @@ internal fun EngineCard(
         // the list is still fetched only when somebody asks.
         Spacer(Modifier.height(Space.s2))
 
-        // Band three — what you can do. Four peers, none filled: the same
-        // icon-above-label action the console draws. Three open a pane; More
+        // Band three — what you can do. Three peers, none filled: the same
+        // icon-above-label action the console draws. Two open a pane; More
         // opens the sheet of everything a card has no room for.
         Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.aixodia.line))
         Row(
@@ -781,11 +770,10 @@ internal fun EngineCard(
             horizontalArrangement = Arrangement.spacedBy(Space.s2),
         ) {
             EngineAction(Icons.Default.Terminal, "Terminal", offline || busy) { onOpen(Place.Terminal) }
-            EngineAction(Icons.Default.AutoAwesome, "Chat", offline || busy) { onOpen(Place.Chat) }
             EngineAction(Icons.Default.Monitor, "Screen", offline || busy) { onOpen(Place.Screen) }
             // More stays reachable when the machine is not: a dead engine is the
             // one a person most needs to rename or to delete, and both of those
-            // are the gateway's writes, not the machine's. The three panes above
+            // are the gateway's writes, not the machine's. The two panes above
             // do need it, so they keep the ordinary rule.
             EngineAction(Icons.Default.MoreHoriz, "More", busy, onClick = onMore)
         }

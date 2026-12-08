@@ -71,7 +71,6 @@ class SettingsStore(private val ctx: Context) {
     private val refreshToken = stringPreferencesKey("refresh_token")
     private val refreshExpiresAt = stringPreferencesKey("refresh_expires_at")
     private val legacyGithubToken = stringPreferencesKey("github_token")
-    private val sessionId = stringPreferencesKey("session_id")
     private val terminalSessionId = stringPreferencesKey("terminal_session_id")
     private val terminalSessionIds = stringPreferencesKey("terminal_session_ids")
     // id -> pid of each live shell, so a tab can say which process it is and a
@@ -89,17 +88,6 @@ class SettingsStore(private val ctx: Context) {
     // than the process start, because an engine update restarts the process and
     // the box has stayed up through it.
     private val daemonBootAt = stringPreferencesKey("daemon_boot_at")
-    // Which counts the footer shows, in order. A stored comma-separated list of
-    // TokenField names, because providers differ: Anthropic reports no
-    // reasoning count, so a reasoning field there would print a zero that means
-    // "this provider does not say" rather than "the model did not think".
-    private val tokenFields = stringPreferencesKey("token_fields")
-    private val tokenFieldsByProvider =
-        stringPreferencesKey("token_fields_by_provider")
-    private val providersCache = stringPreferencesKey("providers_cache")
-    // The tunnel that produced providers_cache. A new engine (or a different
-    // account behind the same app) must not inherit the old provider list.
-    private val providersCacheUrl = stringPreferencesKey("providers_cache_url")
     // The engines the gateway last listed, the one the user picked, and when that
     // list was read. Kept so a phone that opens without a network still has a
     // switcher, and so the pick survives a restart.
@@ -130,34 +118,8 @@ class SettingsStore(private val ctx: Context) {
     private val screenInputMode = stringPreferencesKey("screen_input_mode")
     private val screenCodec = stringPreferencesKey("screen_codec")
 
-    /** The footer format for a provider, falling back to the shared default. */
-    fun tokenFieldsFlow(provider: String) = ctx.ds.data.map { prefs ->
-        val byProvider = prefs[tokenFieldsByProvider].orEmpty()
-            .split(';')
-            .firstOrNull { it.substringBefore('=') == provider }
-            ?.substringAfter('=')
-        val spec = byProvider?.takeIf { it.isNotBlank() } ?: prefs[tokenFields]
-        com.tulipskun.aixodia.ui.display.TokenField.parse(spec.orEmpty())
-    }
-
-    suspend fun setTokenFields(spec: String) {
-        ctx.ds.edit { it[tokenFields] = spec }
-    }
-
-    /** Pins a field list to one provider, leaving the shared one untouched. */
-    suspend fun setTokenFieldsForProvider(provider: String, spec: String) {
-        ctx.ds.edit { prefs ->
-            val kept = prefs[tokenFieldsByProvider].orEmpty()
-                .split(';')
-                .filter { it.isNotBlank() && it.substringBefore('=') != provider }
-            val entry = "$provider=$spec"
-            prefs[tokenFieldsByProvider] = (kept + entry).joinToString(";")
-        }
-    }
-
     val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
     val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
-    val sessionFlow: Flow<String> = ctx.ds.data.map { it[sessionId] ?: "" }
     /** The folder the file manager opens on: where the reader last was. */
     val filesPathFlow: Flow<String> = ctx.ds.data.map { it[filesPath]?.takeIf(String::isNotBlank) ?: "/" }
 
@@ -263,19 +225,13 @@ class SettingsStore(private val ctx: Context) {
      * The address selection, written together with the address it names.
      *
      * Both keys land in one `edit`: a reader must never see a new id next to
-     * the old address (or the reverse). `writeDaemon` also clears the provider
-     * cache when the address changes, so fold its work into this same edit
-     * instead of calling it and writing the id in a second transaction.
+     * the old address (or the reverse).
      */
     suspend fun selectEngine(id: String, url: String) {
         val cleanId = id.trim()
         if (cleanId.isEmpty()) return
         val clean = url.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
         ctx.ds.edit {
-            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != clean) {
-                it.remove(providersCache)
-                it.remove(providersCacheUrl)
-            }
             it[endpoint] = clean
             it[daemonUrl] = clean
             it[activeEngineId] = cleanId
@@ -331,7 +287,6 @@ class SettingsStore(private val ctx: Context) {
             daemonUrl = prefs[daemonUrl]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL,
             token = "",
             sessionToken = accessToken,
-            sessionId = prefs[sessionId].orEmpty(),
             sessionExpiresAt = accessExpires,
             refreshToken = storedRefresh,
             refreshExpiresAt = if (refreshInDate) refreshExpires else 0L,
@@ -406,23 +361,7 @@ class SettingsStore(private val ctx: Context) {
         TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank()
     }
 
-    suspend fun saveProvidersCache(daemonUrl: String, json: String) {
-        ctx.ds.edit {
-            it[providersCache] = json
-            it[providersCacheUrl] = daemonUrl.trim().trimEnd('/')
-        }
-    }
-
-    /** The cached provider JSON and the daemon URL that produced it. */
-    suspend fun providersCacheSnapshot(): Pair<String, String> {
-        val prefs = ctx.ds.data.first()
-        return (prefs[providersCache] ?: "") to (prefs[providersCacheUrl] ?: "")
-    }
-
-    /**
-     * The daemon address: one https tunnel URL. Both legs follow from it — the
-     * live socket and the provider/model API the running router owns.
-     */
+    /** The daemon address: one https tunnel URL, which every socket dials. */
     suspend fun saveDaemon(address: String) {
         writeDaemon(address)
     }
@@ -430,36 +369,9 @@ class SettingsStore(private val ctx: Context) {
     private suspend fun writeDaemon(address: String) {
         val clean = address.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
         ctx.ds.edit {
-            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != clean) {
-                // The provider list belongs to the engine at that address.
-                it.remove(providersCache)
-                it.remove(providersCacheUrl)
-            }
             it[endpoint] = clean
             it[daemonUrl] = clean
         }
-    }
-
-    /**
-     * Resets a stored address that is not an engine back to the selected engine.
-     *
-     * A phone that saved the dashboard host (an app built before the engine got
-     * its own hostname) keeps dialling it forever: the host answers /healthz
-     * with a page, so discovery had something to call healthy and never adopted
-     * the default. Called only when the address failed to answer as an engine.
-     * The reset goes to the engine the user picked, never to the built-in one:
-     * that would silently move them off the machine they chose.
-     */
-    suspend fun healDaemon(): Boolean {
-        val prefs = ctx.ds.data.first()
-        val stored = prefs[daemonUrl]?.trim()?.trimEnd('/').orEmpty()
-        val wanted = EngineCatalog.selectedUrl(
-            prefs[enginesJson].orEmpty(),
-            prefs[activeEngineId].orEmpty(),
-        ) ?: DEFAULT_DAEMON_URL.trimEnd('/')
-        if (stored == wanted) return false
-        saveDaemon(wanted)
-        return true
     }
 
     /** The engine the pick names, or the first one listed, or null. */
@@ -468,15 +380,6 @@ class SettingsStore(private val ctx: Context) {
         return EngineCatalog.selectedUrl(prefs[enginesJson].orEmpty(), prefs[activeEngineId].orEmpty())
     }
 
-    /** Switch session only — never touches connection settings. */
-    suspend fun saveSession(sess: String) {
-        ctx.ds.edit { it[sessionId] = sess.trim() }
-    }
-
-    /**
-     * Remembers when the daemon started, for the next open to count from. A
-     * non-positive time is the daemon not saying, and is not worth a write.
-     */
     suspend fun currentTerminalSessionId(): String = terminalSessionIdFlow.first()
     suspend fun currentTerminalSessionIds(): List<String> =
         terminalSessionIdsFlow.first().split(",").map { it.trim() }.filter { it.isNotBlank() }
@@ -602,7 +505,6 @@ data class ConnConfig(
     val token: String,
     val accountId: String = "",
     val databaseId: String = "",
-    val sessionId: String,
     /** Opaque Engine-issued session token; blank until the user signs in. */
     val sessionToken: String = "",
     val sessionExpiresAt: Long = 0L,

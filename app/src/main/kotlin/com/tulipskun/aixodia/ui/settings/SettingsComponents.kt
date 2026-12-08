@@ -25,11 +25,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.tulipskun.aixodia.data.model.AgentRoute
-
 /**
- * Shared building blocks for the settings screen — keeps connection /
- * provider / agent sections visually consistent like a typical app settings page.
+ * Shared building blocks for the settings screens.
  */
 /**
  * A one-line outcome above the settings list.
@@ -89,26 +86,6 @@ fun SectionCard(
             }
             content()
         }
-    }
-}
-
-@Composable
-fun RouteCard(
-    title: String,
-    route: AgentRoute,
-    modelCount: Int,
-    onPickProvider: () -> Unit,
-    onPickModel: () -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, style = MaterialTheme.typography.titleSmall)
-        PickerRow("provider", route.provider.ifBlank { "Select provider" }, onPick = onPickProvider)
-        PickerRow(
-            label = "model",
-            value = route.model.ifBlank { "Select model" },
-            hint = if (route.provider.isBlank()) "Select a provider first" else "$modelCount models in this provider",
-            onPick = onPickModel,
-        )
     }
 }
 

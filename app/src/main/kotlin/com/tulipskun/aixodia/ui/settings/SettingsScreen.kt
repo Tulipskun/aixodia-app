@@ -6,7 +6,6 @@
 package com.tulipskun.aixodia.ui.settings
 
 import android.content.Intent
-import android.util.Log
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,16 +31,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,7 +48,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
@@ -78,31 +71,16 @@ import com.tulipskun.aixodia.CrashLog
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.R
-import com.tulipskun.aixodia.ui.display.TokenField
-import com.tulipskun.aixodia.data.model.AgentRoute
-import com.tulipskun.aixodia.data.model.AgentSettings
-import com.tulipskun.aixodia.data.model.GenerationSettings
-import com.tulipskun.aixodia.data.model.ModelView
-import com.tulipskun.aixodia.data.model.SettingsView
-import com.tulipskun.aixodia.data.model.ProviderStatus
-import com.tulipskun.aixodia.data.model.ProviderView
-import com.tulipskun.aixodia.data.remote.ChatTransport
-import com.tulipskun.aixodia.data.runCatchingCancellable
-import com.tulipskun.aixodia.data.remote.ConnState
-import com.tulipskun.aixodia.data.remote.DaemonDiscovery
-import com.tulipskun.aixodia.data.remote.DiscoveryPhase
-import com.tulipskun.aixodia.data.remote.DiscoveryState
 import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.data.remote.HistoryApi
 import com.tulipskun.aixodia.data.remote.NodeInfo
 import com.tulipskun.aixodia.update.UpdateManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The Settings screen is split: the main page, and a page only for providers and keys. */
-private enum class SettingsPage { Main, Connection, Agent, About }
+/** The Settings screen is split into pages opened from the main list. */
+private enum class SettingsPage { Main, Connection, About }
 
 /**
  * Connection settings: GitHub account state and the Engine endpoint. The app
@@ -114,43 +92,21 @@ private enum class SettingsPage { Main, Connection, Agent, About }
 fun SettingsScreen(
     settings: SettingsStore,
     history: HistoryApi,
-    socket: ChatTransport,
-    sessionId: String,
     onBack: () -> Unit,
-    discovery: DaemonDiscovery? = null,
     engines: EngineDirectory? = null,
 ) {
     val scope = rememberCoroutineScope()
     val curEndpoint by settings.endpointFlow.collectAsStateWithLifecycle(initialValue = "")
     val curDaemon by settings.daemonUrlFlow.collectAsStateWithLifecycle(initialValue = "")
-    val curSession by settings.sessionFlow.collectAsStateWithLifecycle(initialValue = "default")
-    val conn by socket.state.collectAsStateWithLifecycle(initialValue = ConnState.OFFLINE)
-    val tokenFields by settings.tokenFieldsFlow(curEndpoint).collectAsStateWithLifecycle(initialValue = emptyList<TokenField>())
 
     var address by rememberSaveable(curEndpoint) { mutableStateOf(curEndpoint) }
     var msg by remember { mutableStateOf("") }
     // Set where the outcome is known, never inferred from the wording later.
     var msgIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var loading by remember { mutableStateOf(true) }
-    var providers by remember { mutableStateOf<List<ProviderStatus>>(emptyList()) }
-    var providerQuery by rememberSaveable { mutableStateOf("") }
-    var providerFilter by rememberSaveable { mutableStateOf(ProviderFilter.ALL) }
-    var providerLimit by rememberSaveable { mutableStateOf(PROVIDER_PAGE) }
     var page by rememberSaveable { mutableStateOf(SettingsPage.Main) }
     // Each row of the main list opens its own page; back returns to the list first.
     BackHandler(enabled = page != SettingsPage.Main) { page = SettingsPage.Main }
-    var probedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var catalogue by remember { mutableStateOf<List<ProviderView>>(emptyList()) }
-    // Per provider, why its catalogue could not be read: the model list says it
-    // rather than reading as "this provider has no models".
-    var catalogueErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var mainRoute by remember { mutableStateOf(AgentRoute()) }
-    var mainGeneration by remember { mutableStateOf(GenerationSettings()) }
-    // Names the reader cleared, sent once with the save so the daemon removes
-    // exactly those and leaves the rest of the stored values where they are.
-    var clearedMain by remember { mutableStateOf<List<String>>(emptyList()) }
-    var showAgentDialog by remember { mutableStateOf(false) }
     // The engine picker reads the gateway's catalog and shows it as a sheet.
     // `snapshot` is state so a refresh or a switch can update the rows in place.
     var showEngineSheet by remember { mutableStateOf(false) }
@@ -164,63 +120,6 @@ fun SettingsScreen(
         if (engines != null) engineSnapshot = engines.snapshot()
     }
 
-    // load reports whether the daemon answered. A failed read keeps the list it
-    // already had and says so in a sentence a person can act on: a screen that
-    // empties itself and then says "ทุก provider ใช้งานได้" is worse than no
-    // answer at all, and an exception's own wording is not an answer either.
-    //
-    // The read runs through [runCatchingCancellable] because leaving the screen
-    // cancels the effect, and a cancellation is not a failed load: swallowing it
-    // printed "The coroutine scope left the composition" on the settings page as
-    // if the engine had refused something.
-    val load: suspend (probe: Boolean) -> Boolean = { probe ->
-        loading = true
-        val loaded = runCatchingCancellable {
-            if (probe) history.refreshProviders() else history.providers()
-        }
-        val rows = loaded.getOrNull()
-        if (rows != null) {
-            providers = rows
-            // A daemon that answers the probe knows the verdict, and says so. One
-            // that does not report it is still believed about the providers it
-            // just tested.
-            if (probe) {
-                probedIds = rows.filter { it.probed || it.lastError.isNotBlank() }.map { it.id }.toSet()
-            }
-        } else {
-            Log.w("Settings", "providers: ${loaded.exceptionOrNull()}")
-            msg = "Couldn't load providers. Check the connection and try again."
-            msgIsError = true
-        }
-        runCatchingCancellable { history.models() }.getOrNull()?.let {
-            catalogue = it.providers
-            catalogueErrors = it.errors
-        }
-        runCatchingCancellable { history.agentSettings() }.getOrNull()?.let {
-            mainRoute = AgentRoute(it.main.provider, it.main.model)
-            mainGeneration = it.main.generation
-        }
-        loading = false
-        rows != null
-    }
-
-    // The provider list, the model catalogue and the saved agent routes are
-    // loaded on entry, so the model picker is never empty just because nobody
-    // pressed a refresh button first.
-    // Keyed to the session, not to Unit: the screen is a branch of the chat and
-    // comes back in place on every settings toggle, so a Unit key would load
-    // once and never again.
-    LaunchedEffect(sessionId) { load(false) }
-
-    val modelsByProvider = remember(catalogue) { catalogue.associate { it.id to it.models } }
-    val routable = remember(providers) {
-        providers.sortedBy { when {
-            it.probed && it.reachable -> 0
-            !it.probed -> 1
-            else -> 2
-        } }
-    }
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -229,7 +128,6 @@ fun SettingsScreen(
                         when (page) {
                             SettingsPage.Main -> "Settings"
                             SettingsPage.Connection -> "Connection"
-                            SettingsPage.Agent -> "Agent defaults"
                             SettingsPage.About -> "About"
                         },
                     )
@@ -244,8 +142,7 @@ fun SettingsScreen(
     ) { pad ->
         // The IME is not part of contentWindowInsets, and the activity is
         // edge-to-edge, so adjustResize no longer shrinks this window: without
-        // this the token and provider fields sat under the keyboard with no way
-        // to scroll them clear.
+        // this the fields sat under the keyboard with no way to scroll them clear.
         Box(Modifier.fillMaxSize().imePadding()) {
             Column(
                 Modifier
@@ -261,7 +158,6 @@ fun SettingsScreen(
 
             if (page == SettingsPage.Main) {
                 SettingsNavRow("Connection", "") { page = SettingsPage.Connection }
-                SettingsNavRow("Agent defaults", "") { page = SettingsPage.Agent }
                 SettingsNavRow("About", "") { page = SettingsPage.About }
             }
 
@@ -304,7 +200,7 @@ fun SettingsScreen(
                                 scope.launch {
                                     settings.saveDaemon(address)
                                     val result = runCatching { history.ping() }
-                                    msg = result.fold({ "Connected — ${it} sessions" }, { "Connection failed: ${it.message}" })
+                                    msg = result.fold({ "Connected" }, { "Connection failed: ${it.message}" })
                                     msgIsError = result.isFailure
                                     busy = false
                                 }
@@ -331,7 +227,6 @@ fun SettingsScreen(
                     }
                     NodeCard(
                         history = history,
-                        discovery = discovery,
                         onUse = { engine ->
                             scope.launch {
                                 settings.saveDaemon(engine)
@@ -344,119 +239,10 @@ fun SettingsScreen(
                 }
             }
 
-            if (page == SettingsPage.Agent) {
-            SectionCard("Agent default models (global)", "") {
-                Button(onClick = { showAgentDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Open agent model settings")
-                }
-                Text(
-                    "main: ${mainRoute.provider}/${mainRoute.model}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                HorizontalDivider()
-                Text("Main agent response style", style = MaterialTheme.typography.titleMedium)
-                // The capabilities are the ones the daemon reported for the model
-                // actually selected, so a knob this model would refuse is never
-                // offered rather than being offered and then dropped.
-                key(mainRoute.provider, mainRoute.model, mainGeneration, clearedMain) {
-                    GenerationSettingsCard(
-                        model = selectedModel(mainRoute, modelsByProvider),
-                        settings = mainGeneration,
-                        onChange = { mainGeneration = it },
-                        onClear = { knob ->
-                            clearedMain = (clearedMain + knob).distinct()
-                            mainGeneration = withoutKnob(mainGeneration, knob)
-                        },
-                    )
-                }
-                Button(
-                    onClick = {
-                        busy = true
-                        scope.launch {
-                            msg = history.saveAgentSettings(
-                                SettingsView(
-                                    main = AgentSettings(mainRoute.provider, mainRoute.model, mainGeneration),
-                                ),
-                                clearMain = clearedMain,
-                            )
-                            clearedMain = emptyList()
-                            load(false)
-                            busy = false
-                        }
-                    },
-                    enabled = !busy && mainRoute.provider.isNotBlank() && mainRoute.model.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Save agent models") }
-            }
-
-            SectionCard(
-                stringResource(R.string.token_fields_label),
-                stringResource(R.string.token_fields_subtitle),
-            ) {
-                var fieldSpec by remember(curEndpoint, tokenFields) {
-                    mutableStateOf(
-                        if (tokenFields.isEmpty()) "" else TokenField.render(tokenFields),
-                    )
-                }
-                LabelledField(
-                    value = fieldSpec,
-                    onValueChange = { fieldSpec = it },
-                    label = stringResource(R.string.token_fields_label),
-                    hint = stringResource(R.string.token_fields_help),
-                    singleLine = false,
-                    minLines = 2,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        onClick = {
-                            val parsed = TokenField.parse(fieldSpec)
-                            if (parsed.isEmpty()) {
-                                msgIsError = true
-                                msg = "Unknown field name — allowed: " +
-                                    TokenField.entries.joinToString(", ") { it.name }
-                                return@Button
-                            }
-                            scope.launch { settings.setTokenFields(TokenField.render(parsed)) }
-                        },
-                    ) { Text("Save") }
-                    // A provider that reports no reasoning count should not show
-                    // a reasoning field, so each one gets its own list.
-                    TextButton(
-                        onClick = {
-                            scope.launch {
-                                settings.setTokenFieldsForProvider(
-                                    curEndpoint,
-                                    TokenField.render(TokenField.parse(fieldSpec)),
-                                )
-                            }
-                        },
-                        enabled = curEndpoint.isNotBlank(),
-                    ) { Text("Use with this provider only") }
-                }
-                if (curEndpoint.isNotBlank()) {
-                    Text(
-                        "provider: $curEndpoint",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            }
-
             if (page == SettingsPage.About) {
-            SectionCard("App", when (conn) {
-                ConnState.ONLINE -> "Online ($curDaemon)"
-                ConnState.CONNECTING -> "Connecting…"
-                ConnState.OFFLINE -> "Offline"
-                ConnState.AUTH_FAILED -> "Not authorised"
-            }) {
+            SectionCard("App", "") {
                 Text(
-                    "session: $curSession · App v${BuildConfig.VERSION_NAME}",
+                    "App v${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -483,22 +269,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showAgentDialog) {
-        AgentSettingsDialog(
-            providers = routable,
-            modelsByProvider = modelsByProvider,
-            errors = catalogueErrors,
-            mainRoute = mainRoute,
-            mainGen = mainGeneration,
-            onDismiss = { showAgentDialog = false },
-            onSave = { m, mg ->
-                mainRoute = m
-                mainGeneration = mg
-                showAgentDialog = false
-            },
-        )
-    }
-
     if (showEngineSheet && engines != null) {
         EnginePickerSheet(
             engines = engines,
@@ -517,201 +287,13 @@ fun SettingsScreen(
                     msgIsError = false
                     engineMsg = ""
                     engineSnapshot = engines.snapshot()
-                    // The sockets read daemonUrl from settings, so reconnect
-                    // them onto the new engine immediately.
-                    socket.reconnect()
-                    runCatching { history.refreshProviders() }
+                    // Sockets read daemonUrl from settings on their next dial.
                 }
             },
             onError = { err -> engineMsg = err },
             refresh = { engines.refresh().also { engineSnapshot = it } },
         )
     }
-}
-
-
-/** The pill text a provider row or picker row shows for a status. */
-private fun ProviderStatus.statusLine(tested: Boolean = false): String = when {
-    !probed && !tested -> "Untested"
-    reachable -> "OK"
-    else -> "Broken"
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ProviderSheet(
-    title: String,
-    providers: List<ProviderStatus>,
-    probedIds: Set<String>,
-    current: String,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var query by rememberSaveable { mutableStateOf("") }
-    val list = remember(providers, probedIds, query) {
-        filterProviders(providers, probedIds, query, ProviderFilter.ALL)
-    }
-    ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = { BottomSheetDefaults.DragHandle() }) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (providers.size > PROVIDER_PAGE) {
-                LabelledField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = "Search providers",
-                    leading = { Icon(Icons.Default.Search, contentDescription = null) },
-                )
-                Text(
-                    "${list.size} of ${providers.size} providers",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            LazyColumn(Modifier.heightIn(max = 420.dp)) { items(list) { p ->
-                val selected = p.id == current
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.medium)
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                        )
-                        .clickable { onPick(p.id) }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            p.id,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                        Text(
-                            p.statusLine(p.id in probedIds) + " · key ${p.keyCount} · model ${p.modelCount}" +
-                                if (p.workingModel.isNotBlank()) " · answers: ${p.workingModel}" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (selected) Icon(Icons.Default.Check, contentDescription = null)
-                }
-            } }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ModelSheet(
-    title: String,
-    provider: String,
-    models: List<ModelView>,
-    current: String,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var query by rememberSaveable { mutableStateOf("") }
-    val filtered = remember(models, query) {
-        if (query.isBlank()) models else models.filter { it.id.contains(query, true) || it.name.contains(query, true) }
-    }
-    ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = { BottomSheetDefaults.DragHandle() }) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            LabelledField(
-                value = query,
-                onValueChange = { query = it },
-                label = "Search models",
-                leading = { Icon(Icons.Default.Search, contentDescription = null) },
-            )
-            when {
-                provider.isBlank() -> Text(
-                    "Select a provider first",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                models.isEmpty() -> Text(
-                    "This provider has no models found by the daemon — press \"Test all\" to search again",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                filtered.isEmpty() -> Text(
-                    "No models match \"$query\"",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                items(filtered) { m ->
-                    val selected = m.id == current
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.small)
-                            .clickable { onPick(m.id) }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                m.id,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            val tags = buildList {
-                                if (m.supportsStreaming) add("stream")
-                                if (m.supportsTools) add("tools")
-                            }
-                            if (tags.isNotEmpty()) {
-                                Text(
-                                    tags.joinToString(" · "),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        if (selected) Icon(Icons.Default.Check, contentDescription = null)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * The model a route points at, or null when the catalogue has not been read yet.
- * Its capabilities are what decides which knobs are worth showing.
- */
-/**
- * What the reader sees after clearing a knob: the field goes back to saying it is
- * unset. The daemon is told to forget the stored value by name, because "send
- * nothing" would be read as "leave it alone".
- */
-internal fun withoutKnob(settings: GenerationSettings, knob: String): GenerationSettings =
-    when (knob) {
-        "thinking_level" -> settings.copy(thinkingLevel = "")
-        "temperature" -> settings.copy(temperature = null)
-        "top_p" -> settings.copy(topP = null)
-        "top_k" -> settings.copy(topK = null)
-        "stop_sequences" -> settings.copy(stopSequences = null)
-        "presence_penalty" -> settings.copy(presencePenalty = null)
-        "frequency_penalty" -> settings.copy(frequencyPenalty = null)
-        "seed" -> settings.copy(seed = null)
-        "max_output_tokens" -> settings.copy(maxOutputTokens = 0)
-        else -> settings
-    }
-
-private fun selectedModel(
-    route: AgentRoute,
-    modelsByProvider: Map<String, List<ModelView>>,
-): ModelView? {
-    if (route.provider.isBlank() || route.model.isBlank()) return null
-    return modelsByProvider[route.provider]?.firstOrNull { it.id == route.model }
 }
 
 
@@ -842,18 +424,12 @@ private fun EnginePickerSheet(
 @Composable
 private fun NodeCard(
     history: HistoryApi,
-    discovery: DaemonDiscovery?,
     onUse: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var node by remember { mutableStateOf<NodeInfo?>(null) }
     var checking by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
-
-    // The background health check and this button query the Engine directly.
-    // Both sides of the elvis are StateFlow so the delegate retains a concrete type.
-    val fallback = remember { MutableStateFlow(DiscoveryState()) }
-    val auto by (discovery?.state ?: fallback).collectAsStateWithLifecycle()
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         HorizontalDivider()
@@ -862,33 +438,6 @@ private fun NodeCard(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (discovery != null) {
-            val (label, colour) = when (auto.phase) {
-                DiscoveryPhase.NO_TOKEN ->
-                    "○ Sign in with GitHub to connect" to
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                DiscoveryPhase.ANNOUNCED ->
-                    // The row is a fact about the engine; this line is a fact
-                    // about this phone. Saying "found" here is what made a dead
-                    // chat look like a working one.
-                    "● Engine is online at ${auto.tunnelUrl}${if (auto.version.isNotBlank()) " (${auto.version})" else ""} — this phone cannot connect" to
-                        MaterialTheme.colorScheme.error
-                DiscoveryPhase.CONNECTED ->
-                    "● Endpoint found at ${auto.tunnelUrl}${if (auto.version.isNotBlank()) " (${auto.version})" else ""}" to
-                        MaterialTheme.colorScheme.primary
-                DiscoveryPhase.IDLE ->
-                    "○ Engine is not reachable yet — retrying" to
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                DiscoveryPhase.UNREACHABLE ->
-                    "○ Cannot reach Engine${if (auto.error.isNotBlank()) ": ${auto.error}" else ""}" to
-                        MaterialTheme.colorScheme.error
-            }
-            Text(
-                label,
-                style = MaterialTheme.typography.bodySmall,
-                color = colour,
-            )
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
@@ -904,14 +453,14 @@ private fun NodeCard(
                     }
                 },
                 enabled = !checking,
-            ) { Text(if (discovery != null) "Check now" else "Discover") }
+            ) { Text("Discover") }
             val usable = node?.takeIf { it.online }?.tunnelUrl
             if (usable != null) {
                 Button(onClick = { onUse(usable) }) { Text("Use this URL") }
             }
         }
         val n = node
-        if (n != null && discovery == null) {
+        if (n != null) {
             Text(
                 if (n.online) "● endpoint configured (${n.tunnelUrl}, ${n.version})"
                 else "○ no endpoint configured — start aixodia on the engine host",
