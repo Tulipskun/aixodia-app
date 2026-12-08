@@ -100,8 +100,11 @@ fun ProvidersScreen(history: HistoryApi, onBack: () -> Unit) {
     }
 
     val counts = remember(providers, tested) { countProviders(providers, tested) }
+    // The daemon/cache can return the same provider id more than once.
+    // LazyColumn requires unique item keys; duplicate ids otherwise crash the
+    // whole screen with "Key \"<id>\" was already used".
     val visible = remember(providers, tested, query, filter) {
-        filterProviders(providers, tested, query, filter)
+        filterProviders(providers.distinctBy { it.id }, tested, query, filter)
     }
     val selected = providers.firstOrNull { it.id == selectedId }
 
