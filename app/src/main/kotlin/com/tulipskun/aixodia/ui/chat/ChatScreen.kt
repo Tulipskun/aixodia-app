@@ -219,34 +219,31 @@ fun ChatScreen(
     // screen. A rotation in the terminal or in settings keeps it, because the
     // history is saved, and so does leaving a pane for the drawer beside it.
 
-    // The terminal's sockets, tabs and grids belong to this screen, not to the
-    // visible window. Back only hides the window: every tab stays
-    // attached and every emulator keeps its screen, so returning to the
-    // terminal lands on the same tab with the same scrollback instead of
-    // redialing or starting a new shell. A shell is ended from the drawer, one
-    // tab at a time, by holding the row that names it.
-    val terminalSocket = remember(settings, history, room, clientToken) { TerminalSocket(settings, history, room, clientToken) }
-    val terminalUi = remember(terminalSocket) { TerminalUiState(terminalSocket) }
-    val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val terminalContext = LocalContext.current
-    DisposableEffect(terminalSocket) {
-        TerminalConnections.attach(terminalSocket)
-        onDispose {
-            // The whole chat screen is going away (activity finish, process
-            // teardown): now the sockets really do hang up. Navigator changes
-            // above never reach this block because ChatScreen stays composed.
-            terminalSocket.close()
-            TerminalConnections.detach(terminalSocket)
-            TerminalLiveService.stop(terminalContext)
+    // Terminal resources are expensive and must not be constructed while
+    // entering Settings, Screen, or the chat. Create them only on first entry
+    // to Terminal, then retain them while this ChatScreen remains composed so
+    // returning to the terminal preserves every tab and its scrollback.
+    var terminalRuntime by remember(settings, history, room, clientToken) {
+        mutableStateOf<Pair<TerminalSocket, TerminalUiState>?>(null)
+    }
+    LaunchedEffect(nav.current, settings, history, room, clientToken) {
+        if (nav.current == Place.Terminal && terminalRuntime == null) {
+            val terminalSocket = TerminalSocket(settings, history, room, clientToken)
+            terminalRuntime = terminalSocket to TerminalUiState(terminalSocket)
         }
     }
-    // Keep every open tab's grid current even while the terminal window is
-    // hidden. The shells keep printing behind the chat; draining here means
-    // returning to the window shows the live screen without replaying a backlog
-    // through the socket's channel.
-    LaunchedEffect(terminalSocket, terminalSessions) {
-        if (terminalSessions.isNotEmpty()) {
-            terminalUi.pump(terminalSessions)
+    val terminalContext = LocalContext.current
+    DisposableEffect(terminalRuntime) {
+        val terminalSocket = terminalRuntime?.first
+        if (terminalSocket != null) TerminalConnections.attach(terminalSocket)
+        onDispose {
+            if (terminalSocket != null) {
+                // Only leaving the whole ChatScreen closes the retained shells;
+                // navigation between its panes does not dispose this effect.
+                terminalSocket.close()
+                TerminalConnections.detach(terminalSocket)
+                TerminalLiveService.stop(terminalContext)
+            }
         }
     }
 
@@ -299,15 +296,20 @@ fun ChatScreen(
     }
 
     if (nav.current == Place.Terminal) {
-        // The socket and the per-tab emulators were created above and outlive
-        // this branch. Leaving the window only hides it; the shells stay on the
-        // engine and every tab's stream stays attached for the trip back.
-        //
-        // Back leaves for the engine list — the terminal is opened from a card,
-        // so that is the screen behind it. Leaving only hides the window; the
-        // shells stay running on the engine with their tabs attached. A shell is
-        // ended from the drawer, one tab at a time, by holding the row that names
-        // it, so the window never needs an action that ends them all.
+        val runtime = terminalRuntime
+        if (runtime == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return
+        }
+        val (terminalSocket, terminalUi) = runtime
+        val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
+        // Drain every tab while the terminal window is hidden, retaining the
+        // same grids and shell streams when the user returns.
+        LaunchedEffect(terminalSocket, terminalSessions) {
+            if (terminalSessions.isNotEmpty()) terminalUi.pump(terminalSessions)
+        }
         TerminalWindow(
             socket = terminalSocket,
             ui = terminalUi,
