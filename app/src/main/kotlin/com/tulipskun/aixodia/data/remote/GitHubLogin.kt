@@ -262,8 +262,8 @@ object GitHubLogin {
         return rendezvous(token, rendezvousRepo(login))
             ?: throw Refused(
                 "NO_ENGINE",
-                "No engine is published for $login yet. On the engine run " +
-                    "'aixodia pair', then try again.",
+                "No engine is published for $login yet. On the machine that runs " +
+                    "it, run 'aixodia start', then try again.",
             )
     }
 }
