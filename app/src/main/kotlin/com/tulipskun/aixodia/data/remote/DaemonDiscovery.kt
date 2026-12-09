@@ -1,24 +1,26 @@
 package com.tulipskun.aixodia.data.remote
 
 import android.util.Log
+import com.tulipskun.aixodia.ConnConfig
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.model.AiOutput
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "DaemonDiscovery"
 
 /**
  * What discovery decided to do about the address it just read.
  *
- * The Named Tunnel hostname is stable across engine restarts. The app checks
- * the Engine health endpoint directly; the live socket, not a heartbeat,
- * determines whether the engine is currently reachable.
+ * The app checks the Engine health endpoint directly; the live socket, not a
+ * heartbeat, determines whether the engine is currently connected.
  */
 sealed interface Discovery {
     /** The Engine has not announced a different usable address. */
@@ -34,8 +36,8 @@ sealed interface Discovery {
 /**
  * Keeps the daemon address pointing at whatever kernel is currently serving.
  *
- * The app starts with the stable Named Tunnel URL. Discovery checks the Engine
- * health endpoint and also adopts an updated URL announced on the live socket.
+ * Discovery checks the saved address first. If it stops working, the GitHub
+ * account's repository can tell us where the Engine moved while we were offline.
  *
  * Deliberately not a background service: it runs for as long as the app does,
  * which is the only time a phone can be talked to anyway.
@@ -45,8 +47,10 @@ class DaemonDiscovery(
     private val history: HistoryApi,
     private val socket: ChatTransport,
     private val scope: CoroutineScope,
+    private val findEngine: suspend (String) -> GitHubLogin.Rendezvous = { GitHubLogin.findEngine(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
+    private val checkRequests = Channel<Unit>(Channel.CONFLATED)
 
     /** What discovery last saw, for the settings screen to show. */
     val state: StateFlow<DiscoveryState> = _state
@@ -58,6 +62,10 @@ class DaemonDiscovery(
      */
     private var lastStartedAt = 0L
 
+    fun checkNow() {
+        checkRequests.trySend(Unit)
+    }
+
     fun start() {
         scope.launch {
             socket.frames.collect { frame ->
@@ -65,28 +73,68 @@ class DaemonDiscovery(
             }
         }
         scope.launch {
-            // The row is re-read every thirty seconds, but the half of the label
-            // the reader is actually asking about — *can this phone reach it* —
-            // changes whenever the socket likes. Republish on every transition,
-            // and never re-run the address decision here: that would turn a
-            // socket flap into a reconnect loop.
+            // Update the label without kicking off more network requests on
+            // every socket transition.
             socket.state.collect { lastRow?.let { _state.value = shownFor(it) } }
         }
         scope.launch {
             while (isActive) {
                 try {
-                    handleNode(history.node())
+                    checkEngine()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
-                    Log.w(TAG, "Engine health check failed: ${e.message}")
+                    Log.w(TAG, "Engine discovery failed: ${e.message}")
                     report(DiscoveryPhase.UNREACHABLE, error = e.message?.take(120).orEmpty())
                 }
-                delay(30_000)
+                withTimeoutOrNull(30_000L) { checkRequests.receive() }
             }
         }
     }
 
+    private suspend fun checkEngine() {
+        val current = settings.current()
+        if (current.sessionToken.isBlank() && !settings.isConfigured()) {
+            report(DiscoveryPhase.NO_TOKEN)
+            return
+        }
+
+        val node = history.node()
+        val needsSession = current.sessionToken.isBlank() || socket.state.value == ConnState.AUTH_FAILED
+        if ((node?.online != true || needsSession) && settings.isConfigured()) {
+            val githubToken = settings.githubToken()
+            if (githubToken.isNotBlank()) {
+                val published = findEngine(githubToken)
+                val moved = normalise(published.base) != normalise(current.daemonUrl)
+                if (moved || (needsSession && node?.online == true)) {
+                    val session = GitHubLogin.engineSession(published.base, githubToken)
+                    if (settings.saveEngineSession(published, session, githubToken, current.daemonUrl)) {
+                        lastStartedAt = if (moved) 0L else node?.startedAt ?: lastStartedAt
+                        socket.reconnect()
+                        report(DiscoveryPhase.CONNECTED, tunnelUrl = published.base)
+                    }
+                    return
+                }
+                report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
+                return
+            }
+        }
+
+        val latest = settings.current()
+        if (latest.daemonUrl == current.daemonUrl) handleNode(node, latest)
+    }
+
     private suspend fun handleFrame(frame: AiOutput) {
         if (!frame.daemonOnline) return
+        val current = try {
+            settings.current()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Log.w(TAG, "settings read failed: ${e.message}")
+            report(DiscoveryPhase.UNREACHABLE, error = e.message?.take(120).orEmpty())
+            return
+        }
         handleNode(
             NodeInfo(
                 tunnelUrl = frame.daemonUrl,
@@ -94,28 +142,20 @@ class DaemonDiscovery(
                 online = frame.daemonUrl.isNotBlank(),
                 startedAt = frame.daemonStarted,
             ),
+            current,
         )
     }
 
-    private suspend fun handleNode(node: NodeInfo?) {
-        val current = try {
-            settings.current()
-        } catch (e: Exception) {
-            Log.w(TAG, "settings read failed: ${e.message}")
-            report(DiscoveryPhase.UNREACHABLE, error = e.message?.take(120).orEmpty())
-            return
-        }
+    private suspend fun handleNode(node: NodeInfo?, current: ConnConfig) {
         if (current.sessionToken.isBlank()) {
             report(DiscoveryPhase.NO_TOKEN)
             return
         }
         if (node == null) {
-            // The saved address did not answer as an engine. A phone that stored
-            // a dashboard host stays on it forever otherwise, because every
-            // request succeeds and only the shape is wrong. Reset to the
-            // built-in address once and let the next poll answer.
-            if (settings.healDaemon()) {
-                Log.i(TAG, "daemon address was not an engine; reset to the built-in one")
+            // A manually selected address with no GitHub discovery can still
+            // reset to the saved catalog entry.
+            if (!settings.isConfigured() && settings.healDaemon()) {
+                Log.i(TAG, "daemon address was not an engine; using the saved selection")
                 socket.reconnect()
             }
             report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)

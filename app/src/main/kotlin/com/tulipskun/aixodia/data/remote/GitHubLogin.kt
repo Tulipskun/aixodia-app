@@ -1,9 +1,11 @@
 package com.tulipskun.aixodia.data.remote
 
-import android.util.Log
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,7 +18,7 @@ import java.util.concurrent.TimeUnit
  *
  * The app never types a password. It asks GitHub for a short code, the user
  * approves it in a browser, and the app receives a GitHub access token. That
- * token has two jobs:
+ * token is kept so the app can find the engine again when its address changes:
  *
  * 1. Find the engine. Every engine publishes its LAN address into a repository
  *    variable, and the app reads the variable with the signed-in token. So the
@@ -24,13 +26,12 @@ import java.util.concurrent.TimeUnit
  *    one needing a public address.
  * 2. Sign in to it. The token is sent once to `/auth/token`; the engine asks
  *    GitHub who it belongs to, checks that login against its owner file, and
- *    answers with its own cookie value. The GitHub token is used for these two
- *    calls and kept encrypted only so the next launch does not ask again.
+ *    answers with a session token and its expiry.
  */
 object GitHubLogin {
     private const val DEVICE_CODE = "https://github.com/login/device/code"
     private const val DEVICE_TOKEN = "https://github.com/login/oauth/access_token"
-    private const val USER = "https://api.github.com/user"
+    private const val API = "https://api.github.com"
 
     /** The public OAuth App the app signs in with. */
     const val CLIENT_ID = com.tulipskun.aixodia.BuildConfig.GITHUB_CLIENT_ID
@@ -43,8 +44,10 @@ object GitHubLogin {
             .dns(ReachableDns)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .build()
     }
+    private val engineClient by lazy { client.newBuilder().followRedirects(false).build() }
     private val jsonType = "application/json".toMediaType()
 
     /** The code to show the user and the page to open. */
@@ -54,20 +57,19 @@ object GitHubLogin {
         val verificationUrl: String,
         val interval: Int,
         val expiresIn: Int,
-    ) {
-        /** The GitHub page with the code already filled in. */
-        val openUrl: String
-            get() = "$verificationUrl?user_code=" +
-                java.net.URLEncoder.encode(userCode, "UTF-8")
-    }
+    )
 
     /** Where the engine is, and the name the machine calls itself. The app dials
      * it and proves itself; it never needs the one-time pairing link, because the
      * exchange is the door for a client that holds a GitHub token. */
     data class Rendezvous(val base: String, val engine: String = "")
 
+    data class Session(val login: String, val token: String, val expiresAt: Long)
+
     /** A refusal worth showing, with GitHub's or the engine's own code. */
-    class Refused(val code: String, message: String) : Exception(message)
+    class Refused(val code: String, message: String) : Exception(message) {
+        val githubTokenRejected: Boolean get() = code == "GITHUB_TOKEN_REJECTED"
+    }
 
     /** Asks GitHub for a device code. */
     suspend fun requestCode(): DeviceCode = withContext(Dispatchers.IO) {
@@ -80,14 +82,25 @@ object GitHubLogin {
             )
             .build()
         val (status, text) = client.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
-        if (status !in 200..299) throw Refused("HTTP_$status", "GitHub is unavailable")
-        val json = JSONObject(text)
+        val json = runCatching { JSONObject(text) }.getOrNull()
+        val error = json?.optString("error").orEmpty()
+        if (error.isNotBlank()) {
+            throw Refused(error, json?.optString("error_description").orEmpty().ifBlank { error })
+        }
+        if (status !in 200..299) throw Refused("HTTP_$status", "GitHub could not issue a code (HTTP $status).")
+        val deviceCode = json?.optString("device_code").orEmpty()
+        val userCode = json?.optString("user_code").orEmpty()
+        val verificationUrl = json?.optString("verification_uri").orEmpty()
+        val expiresIn = json?.optInt("expires_in") ?: 0
+        if (deviceCode.isBlank() || userCode.isBlank() || verificationUrl.isBlank() || expiresIn <= 0) {
+            throw Refused("NO_CODE", "GitHub did not return a usable sign-in code.")
+        }
         DeviceCode(
-            deviceCode = json.getString("device_code"),
-            userCode = json.getString("user_code"),
-            verificationUrl = json.optString("verification_uri", "https://github.com/login/device"),
-            interval = json.optInt("interval", 5),
-            expiresIn = json.optInt("expires_in", 900),
+            deviceCode = deviceCode,
+            userCode = userCode,
+            verificationUrl = verificationUrl,
+            interval = json?.optInt("interval", 5) ?: 5,
+            expiresIn = expiresIn,
         )
     }
 
@@ -98,24 +111,28 @@ object GitHubLogin {
      * everything else is either the token (`access_token`) or a refusal worth
      * showing.
      */
-    suspend fun awaitToken(code: DeviceCode, giveUpSeconds: Int = 180): String {
-        var waited = 0
-        var interval = code.interval.coerceAtLeast(5)
-        while (waited < giveUpSeconds) {
-            delay(interval * 1000L)
-            waited += interval
-            val answer = poll(code.deviceCode)
-            when {
-                answer.accessToken.isNotBlank() -> return answer.accessToken
-                answer.error == "slow_down" -> interval += 5
-                answer.error == "authorization_pending" -> Unit
-                answer.error == "expired_token" -> throw Refused("EXPIRED", "The code expired. Start again.")
-                answer.error == "access_denied" -> throw Refused("DENIED", "The sign-in was denied.")
-                answer.error.isNotBlank() -> throw Refused(answer.error, answer.errorDescription)
-            }
-        }
-        throw Refused("TIMEOUT", "Still waiting for approval. Tap Sign in again.")
-    }
+    suspend fun awaitToken(code: DeviceCode): String =
+        withTimeoutOrNull(code.expiresIn * 1000L) {
+            var interval = code.interval.coerceAtLeast(5).toLong()
+            var answer: Poll
+            do {
+                delay(interval * 1000L)
+                answer = poll(code.deviceCode)
+                if (answer.accessToken.isBlank()) {
+                    when (answer.error) {
+                        "slow_down" -> interval += 5
+                        "authorization_pending" -> Unit
+                        "expired_token" -> return@withTimeoutOrNull null
+                        "access_denied" -> throw Refused("DENIED", "GitHub sign-in was denied.")
+                        else -> throw Refused(
+                            answer.error,
+                            answer.errorDescription.ifBlank { "Could not read GitHub's answer." },
+                        )
+                    }
+                }
+            } while (answer.accessToken.isBlank())
+            answer.accessToken
+        } ?: throw Refused("EXPIRED", "The GitHub code expired. Sign in again to get a new one.")
 
     private data class Poll(val accessToken: String, val error: String, val errorDescription: String)
 
@@ -132,7 +149,7 @@ object GitHubLogin {
             .build()
         val text = try {
             client.newCall(request).execute().use { it.body?.string().orEmpty() }
-        } catch (network: java.io.IOException) {
+        } catch (_: IOException) {
             // A poll can be asked again; a dip in the network is not an answer.
             return@withContext Poll("", "authorization_pending", "")
         }
@@ -146,33 +163,28 @@ object GitHubLogin {
     }
 
     /** The login a GitHub token belongs to. */
-    suspend fun whoAmI(token: String, api: String = "https://api.github.com"): String? =
+    private suspend fun whoAmI(token: String, api: String): String =
         withContext(Dispatchers.IO) {
         val request = Request.Builder().url("${api.trimEnd('/')}/user")
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", "Bearer $token")
             .get().build()
-        try {
-            client.newCall(request).execute().use {
-                if (!it.isSuccessful) return@withContext null
-                JSONObject(it.body?.string().orEmpty()).optString("login").ifBlank { null }
+            client.newCall(request).execute().use { response ->
+                checkGitHub(response.code)
+                val body = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                val login = (body?.opt("login") as? String).orEmpty().trim()
+                login.ifBlank { throw Refused("NO_ACCOUNT", "GitHub did not identify the signed-in account.") }
             }
-        } catch (_: Exception) {
-            null
         }
-    }
 
     /**
-     * Reads the engine's published address from the rendezvous repository.
-     *
-     * Null means "no announcement": either the repository has no variable yet
-     * (an engine that has never run `aixodia pair`), or the token cannot see
-     * it. The caller treats both the same — the user can still type an address.
+     * Reads the engine's published address. A 404 means GitHub has no
+     * announcement visible to this account.
      */
     suspend fun rendezvous(
         token: String,
         repo: String,
-        api: String = "https://api.github.com",
+        api: String = API,
     ): Rendezvous? =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
@@ -180,38 +192,50 @@ object GitHubLogin {
                 .header("Accept", "application/vnd.github+json")
                 .header("Authorization", "Bearer $token")
                 .get().build()
-            try {
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@withContext null
+            client.newCall(request).execute().use { response ->
+                if (response.code == 404) return@withContext null
+                checkGitHub(response.code)
+                val pointer = runCatching {
                     val body = JSONObject(response.body?.string().orEmpty())
-                    val value = JSONObject(body.optString("value"))
-                    val base = value.optString("base").trim().trimEnd('/')
-                    if (base.isBlank()) return@withContext null
-                    Rendezvous(base, value.optString("engine").trim())
-                }
-            } catch (e: Exception) {
-                Log.w("GitHubLogin", "rendezvous read failed: ${e.message}")
-                null
+                    JSONObject(body.getString("value"))
+                }.getOrNull()
+                val base = (pointer?.opt("base") as? String)?.let(::engineBase)
+                    ?: throw Refused("NO_ADDRESS", "The Engine repo does not contain a usable address.")
+                Rendezvous(base, (pointer?.opt("engine") as? String).orEmpty().trim())
             }
         }
+
+    private fun checkGitHub(status: Int) {
+        if (status == 401) throw Refused("GITHUB_TOKEN_REJECTED", "GitHub sign-in has expired. Sign in again.")
+        if (status !in 200..299) throw Refused("HTTP_$status", "GitHub could not read the account or repo (HTTP $status).")
+    }
+
+    private fun engineBase(raw: String): String? {
+        val url = raw.trim().toHttpUrlOrNull() ?: return null
+        if (url.query != null || url.fragment != null || url.username.isNotEmpty() || url.password.isNotEmpty()) {
+            return null
+        }
+        return url.toString().trimEnd('/')
+    }
 
     /**
      * Trades a GitHub token for this engine's session value, by asking the
      * engine itself. The GitHub token is what proves the caller; the answer is
      * the cookie the app keeps.
      */
-    suspend fun engineSession(base: String, githubToken: String): Pair<String, String> =
+    suspend fun engineSession(base: String, githubToken: String): Session =
         withContext(Dispatchers.IO) {
-            val origin = base.trim().trimEnd('/')
-            if (!origin.startsWith("http://") && !origin.startsWith("https://")) {
-                throw Refused("NO_ADDRESS", "This engine has no address yet")
-            }
+            val origin = engineBase(base) ?: throw Refused("NO_ADDRESS", "This engine has no address yet")
             val request = Request.Builder()
                 .url("$origin/auth/token")
                 .header("Accept", "application/json")
                 .post(JSONObject().put("token", githubToken).toString().toRequestBody(jsonType))
                 .build()
-            val (status, text) = client.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+            val (status, text) = try {
+                engineClient.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
+            } catch (_: IOException) {
+                throw Refused("ENGINE_UNREACHABLE", "Cannot reach the Engine at $origin. Check that it is running.")
+            }
             val json = runCatching { JSONObject(text) }.getOrNull()
             if (status !in 200..299) {
                 val code = json?.optString("error").orEmpty().ifBlank { "HTTP_$status" }
@@ -220,10 +244,11 @@ object GitHubLogin {
                     .ifBlank { "This engine refused the sign-in" }
                 throw Refused(code, message)
             }
-            val session = json?.optString("token").orEmpty()
+            val session = (json?.opt("token") as? String).orEmpty()
             val login = json?.optString("login").orEmpty()
-            if (session.isBlank()) throw Refused("NO_SESSION", "This engine sent no session")
-            login to session
+            val expiresAt = json?.optLong("expires_at") ?: 0L
+            if (session.isBlank() || expiresAt <= 0) throw Refused("NO_SESSION", "The Engine sent no usable session.")
+            Session(login, session, expiresAt)
         }
 
     /**
@@ -242,12 +267,9 @@ object GitHubLogin {
      * account's rendezvous. The login comes from GitHub, not from the phone, so
      * the address cannot be pointed at another person's repository.
      */
-    suspend fun findEngine(token: String): Rendezvous {
-        val login = whoAmI(token)?.trim().orEmpty()
-        if (login.isBlank()) {
-            throw Refused("NO_ACCOUNT", "GitHub did not say who this token belongs to")
-        }
-        return rendezvous(token, rendezvousRepo(login))
+    suspend fun findEngine(token: String, api: String = API): Rendezvous {
+        val login = whoAmI(token, api)
+        return rendezvous(token, rendezvousRepo(login), api)
             ?: throw Refused(
                 "NO_ENGINE",
                 "No engine is published for $login yet. On the machine that runs " +

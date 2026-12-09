@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity() {
                             onOpenDroidime = { nav.open(Place.Droidime) },
                             onOpenProviders = { nav.open(Place.Providers) },
                             onOpenBackup = { nav.open(Place.Backup) },
+                            onRefresh = c.discovery::checkNow,
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
@@ -168,6 +169,7 @@ class MainActivity : ComponentActivity() {
         // Reconnect wakes any waiting reader and reuses the room if it is still up.
         if (c.chat.state.value != com.tulipskun.aixodia.data.remote.ConnState.ONLINE || away >= 30_000L) {
             c.chat.reconnect()
+            c.discovery.checkNow()
         }
     }
 

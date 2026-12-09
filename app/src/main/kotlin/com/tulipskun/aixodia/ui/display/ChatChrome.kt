@@ -1,5 +1,14 @@
 package com.tulipskun.aixodia.ui.display
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.util.Log
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -65,6 +74,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -92,8 +102,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.tulipskun.aixodia.data.model.AttachmentRef
 import com.tulipskun.aixodia.data.remote.ConnState
+import com.tulipskun.aixodia.data.remote.GitHubLogin
 import com.tulipskun.aixodia.ui.settings.LabelledField
 import com.tulipskun.aixodia.ui.theme.aixodia
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -148,12 +163,82 @@ fun SetupNeeded(
     onSignedIn: () -> Unit,
     onOpenSettings: () -> Unit = {},
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var userCode by remember { mutableStateOf("") }
+    var attempt by remember { mutableStateOf<Job?>(null) }
+    var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
     val store = remember { SettingsStore(context) }
+    val codeLabel = stringResource(R.string.sign_in_clipboard_label)
+    val noBrowser = stringResource(R.string.sign_in_no_browser)
+    val networkError = stringResource(R.string.sign_in_network_error)
+    val failed = stringResource(R.string.sign_in_failed)
+
+    fun copyAndOpen(code: GitHubLogin.DeviceCode) {
+        error = ""
+        val clip = ClipData.newPlainText(codeLabel, code.userCode)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(code.verificationUrl)))
+        } catch (_: ActivityNotFoundException) {
+            error = noBrowser
+        }
+    }
+
+    suspend fun connect(githubToken: String) {
+        val engine = GitHubLogin.findEngine(githubToken)
+        val session = GitHubLogin.engineSession(engine.base, githubToken)
+        if (store.saveEngineSession(engine, session, githubToken)) onSignedIn()
+    }
+
+    fun signIn() {
+        if (attempt != null) return
+        error = ""
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val savedToken = store.githubToken()
+                if (savedToken.isNotBlank()) {
+                    try {
+                        connect(savedToken)
+                        return@launch
+                    } catch (refused: GitHubLogin.Refused) {
+                        if (!refused.githubTokenRejected) throw refused
+                    }
+                }
+
+                val code = GitHubLogin.requestCode()
+                approval = code
+                copyAndOpen(code)
+                val githubToken = GitHubLogin.awaitToken(code)
+                approval = null
+                error = ""
+                // Keep the approved account if Engine discovery or sign-in needs a retry.
+                store.saveGithubToken(githubToken)
+                connect(githubToken)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (refused: GitHubLogin.Refused) {
+                error = refused.message ?: failed
+            } catch (network: IOException) {
+                Log.w("SignIn", "Sign-in network error", network)
+                error = networkError
+            } catch (failure: Exception) {
+                Log.e("SignIn", "Sign-in failed", failure)
+                error = failed
+            } finally {
+                approval = null
+                attempt = null
+            }
+        }
+        attempt = job
+        job.start()
+    }
+
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))) {
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
@@ -166,111 +251,42 @@ fun SetupNeeded(
                 modifier = Modifier.size(48.dp).padding(bottom = 12.dp),
                 tint = MaterialTheme.colorScheme.primary,
             )
-            Text("Sign in to AIxodia", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+            Text(
+                stringResource(R.string.sign_in_title),
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+            )
             Spacer(Modifier.size(8.dp))
             Text(
-                "Approve this device in your browser. No password is typed here.",
+                stringResource(R.string.sign_in_same_account),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.widthIn(max = 420.dp),
             )
             Spacer(Modifier.size(20.dp))
-            // One button. If a GitHub token from an earlier sign-in is still on
-            // disk, it is used silently: the engine's session expires, its LAN
-            // address changes, and neither is a reason to make the owner walk
-            // through a browser again. Only when that fails does the device
-            // flow run. Disabled while in flight so a double tap cannot open
-            // two approvals.
+            val code = approval
             Button(
-                enabled = !busy,
-                onClick = {
-                    error = ""
-                    busy = true
-                    scope.launch {
-                        val login = com.tulipskun.aixodia.data.remote.GitHubLogin
-                        val stored = runCatching { store.githubToken() }.getOrDefault("")
-                        if (stored.isNotBlank()) {
-                            try {
-                                val where = login.findEngine(stored)
-                                val (who, session) = login.engineSession(where.base, stored)
-                                android.util.Log.i("SignIn", "renewed the session for $who at ${where.base}")
-                                store.saveDiscoveredEngine(where.engine, where.base)
-                                store.saveAccessCookie(session)
-                                busy = false
-                                onSignedIn()
-                                return@launch
-                            } catch (refused: com.tulipskun.aixodia.data.remote.GitHubLogin.Refused) {
-                                // The saved token is stale or the account lost
-                                // access: say it in the log and let the browser
-                                // prove the account again.
-                                android.util.Log.i("SignIn", "saved token unusable: ${refused.code}")
-                            } catch (failure: Throwable) {
-                                android.util.Log.w("SignIn", "saved token attempt failed", failure)
-                            }
-                        }
-                        try {
-                            // 1. The user approves this phone on GitHub, and the
-                            //    phone receives a GitHub token. No password is
-                            //    typed here; the browser does the proving.
-                            val code = login.requestCode()
-                            userCode = code.userCode
-                            android.util.Log.i(
-                                "SignIn",
-                                "code ${code.userCode} interval=${code.interval}s expires=${code.expiresIn}s",
-                            )
-                            context.startActivity(
-                                android.content.Intent(
-                                    android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse(code.openUrl),
-                                ),
-                            )
-                            val token = login.awaitToken(code)
-                            android.util.Log.i("SignIn", "GitHub approved; token ${token.length} chars")
-                            store.saveGithubToken(token)
-
-                            // 2. The engine signed in with the same account
-                            //    published its LAN address. Read it, dial it,
-                            //    and trade the token for the engine's session.
-                            val rendezvous = login.findEngine(token)
-                            val (sessionLogin, session) = login.engineSession(rendezvous.base, token)
-                            android.util.Log.i("SignIn", "engine accepted $sessionLogin at ${rendezvous.base}")
-                            store.saveDiscoveredEngine(rendezvous.engine, rendezvous.base)
-                            store.saveAccessCookie(session)
-                            userCode = ""
-                            busy = false
-                            onSignedIn()
-                        } catch (refused: com.tulipskun.aixodia.data.remote.GitHubLogin.Refused) {
-                            android.util.Log.w("SignIn", "refused: ${refused.code} ${refused.message}")
-                            busy = false
-                            userCode = ""
-                            error = refused.message ?: "Unable to sign in"
-                        } catch (failure: Throwable) {
-                            android.util.Log.e(
-                                "SignIn",
-                                "sign-in threw ${failure::class.java.name}: ${failure.message}",
-                                failure,
-                            )
-                            busy = false
-                            userCode = ""
-                            error = failure.message ?: "Unable to sign in"
-                        }
-                    }
-                },
+                enabled = attempt == null || code != null,
+                onClick = { approval?.let(::copyAndOpen) ?: signIn() },
                 modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
             ) {
-                Text(if (busy) "Signing in…" else "Sign in with GitHub")
+                Text(stringResource(when {
+                    code != null -> R.string.sign_in_copy_and_open
+                    attempt != null -> R.string.sign_in_working
+                    else -> R.string.sign_in_github
+                }))
             }
-            if (userCode.isNotBlank()) {
+            if (code != null) {
                 Spacer(Modifier.size(12.dp))
                 Text(
-                    "Code: $userCode",
+                    stringResource(R.string.sign_in_code, code.userCode),
                     style = MaterialTheme.typography.titleMedium,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.size(4.dp))
                 Text(
-                    "Approve it in the browser, then come back here.",
+                    stringResource(R.string.sign_in_approval_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -278,11 +294,17 @@ fun SetupNeeded(
             }
             Spacer(Modifier.size(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { error = ""; busy = false }) { Text("Cancel") }
+                if (attempt != null) {
+                    TextButton(onClick = {
+                        attempt?.cancel()
+                        approval = null
+                        error = ""
+                    }) { Text(stringResource(R.string.cancel)) }
+                }
                 // Reachable before sign-in on purpose: updating and setting the
                 // engine address do not need a session, and a broken sign-in
                 // must not trap the user in a screen with no way out.
-                TextButton(onClick = onOpenSettings) { Text("Settings") }
+                TextButton(onClick = onOpenSettings) { Text(stringResource(R.string.settings)) }
             }
             if (error.isNotBlank()) {
                 Spacer(Modifier.size(12.dp))

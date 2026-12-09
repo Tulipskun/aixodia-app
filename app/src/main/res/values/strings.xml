@@ -79,6 +79,17 @@
     <string name="login_hide">Hide</string>
     <string name="login_continue">Continue</string>
     <string name="login_advanced">Advanced settings</string>
+    <string name="sign_in_title">Sign in to AIxodia</string>
+    <string name="sign_in_same_account">Use the GitHub account your Engine uses. The app copies the sign-in code and opens GitHub for you.</string>
+    <string name="sign_in_github">Sign in with GitHub</string>
+    <string name="sign_in_copy_and_open">Copy code and open GitHub</string>
+    <string name="sign_in_working">Signing in…</string>
+    <string name="sign_in_clipboard_label">GitHub sign-in code</string>
+    <string name="sign_in_code">Code: %1$s</string>
+    <string name="sign_in_approval_hint">Paste the copied code on GitHub, approve access, then return here.</string>
+    <string name="sign_in_no_browser">Could not open GitHub. Open github.com/login/device in a browser and paste the copied code.</string>
+    <string name="sign_in_network_error">Could not reach GitHub. Check your connection and try again.</string>
+    <string name="sign_in_failed">Unable to sign in. Try again.</string>
     <string name="terminal">Terminal</string>
     <string name="screen">Screen</string>
     <string name="terminal_sessions">Sessions</string>

@@ -14,10 +14,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 /**
@@ -233,6 +238,55 @@ class DaemonDiscoveryTest {
         }
     }
 
+    @Test
+    fun `discovery reads the repo and reconnects when the old tunnel stops answering`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val oldUrl = "https://old-tunnel.example.com"
+            val newUrl = server.url("/").toString().trimEnd('/')
+            val published = GitHubLogin.Rendezvous(newUrl, "work-1")
+            val expiresAt = System.currentTimeMillis() / 1000 + 3600
+            val session = GitHubLogin.Session("owner", "engine-session", expiresAt)
+            val settings: SettingsStore = mock()
+            whenever(settings.current()).thenReturn(
+                ConnConfig(oldUrl, oldUrl, "", sessionId = "s", sessionToken = "old-session"),
+            )
+            whenever(settings.isConfigured()).thenReturn(true)
+            whenever(settings.githubToken()).thenReturn("github-oauth")
+            whenever(settings.saveEngineSession(published, session, "github-oauth", oldUrl)).thenReturn(true)
+
+            server.enqueue(MockResponse().setBody("""{"login":"owner"}"""))
+            val pointer = JSONObject().put("base", newUrl).put("engine", "work-1")
+            server.enqueue(MockResponse().setBody(JSONObject().put("value", pointer.toString()).toString()))
+            server.enqueue(MockResponse().setBody(
+                """{"login":"owner","token":"engine-session","expires_at":$expiresAt}""",
+            ))
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val transport = FakeTransport()
+            val discovery = DaemonDiscovery(settings, mock<HistoryApi>(), transport, scope) { token ->
+                GitHubLogin.findEngine(token, api = newUrl)
+            }
+            try {
+                discovery.start()
+                assertTrue("the new address was announced", awaitUntil { discovery.state.value.tunnelUrl == newUrl })
+                assertEquals(1, transport.reconnects)
+                verify(settings).saveEngineSession(published, session, "github-oauth", oldUrl)
+                verify(settings, never()).healDaemon()
+
+                assertEquals("/user", server.takeRequest().path)
+                val variable = server.takeRequest()
+                assertEquals("/repos/owner/aixodia-pair/actions/variables/AIXODIA_RENDEZVOUS", variable.path)
+                assertEquals("Bearer github-oauth", variable.getHeader("Authorization"))
+                val exchange = server.takeRequest()
+                assertEquals("/auth/token", exchange.path)
+                assertEquals("github-oauth", JSONObject(exchange.body.readUtf8()).getString("token"))
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
     private suspend fun awaitUntil(millis: Long = 3_000, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < deadline) {
@@ -244,6 +298,8 @@ class DaemonDiscoveryTest {
 
     /** The chat transport as discovery sees it: a state it reads and nothing else. */
     private class FakeTransport : ChatTransport {
+        var reconnects = 0
+            private set
         override val state = MutableStateFlow(ConnState.OFFLINE)
         override val lastError = MutableStateFlow(0)
         private val _frames = MutableSharedFlow<AiOutput>(extraBufferCapacity = 8)
@@ -253,7 +309,7 @@ class DaemonDiscoveryTest {
         override fun switchSession(sessionId: String) {}
         override fun cancel(sessionId: String): Boolean = false
         override fun close() {}
-        override fun reconnect() {}
+        override fun reconnect() { reconnects++ }
         override fun retry(sessionId: String, clientMsgId: String): Boolean = false
         override fun send(
             sessionId: String,

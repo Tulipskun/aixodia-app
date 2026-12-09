@@ -2,12 +2,14 @@ package com.tulipskun.aixodia
 
 import android.content.Context
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.tulipskun.aixodia.data.remote.GitHubLogin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -36,20 +38,8 @@ private val Context.ds by preferencesDataStore(
 const val DEFAULT_DAEMON_URL = "https://engine.aixodia.dpdns.org"
 
 /**
- * Expiry stamped on a token that has none.
- *
- * Device-flow tokens live until revoked, not until a clock passes. Storing a
- * real future date would quietly expire a session the Worker still considers
- * valid, so these carry a date far enough out that nothing here ever outlives
- * it. Revocation is the actual end of a session.
- */
-private const val NEVER_EXPIRES = 253_402_300_799L // 9999-12-31T23:59:59Z
-
-/**
- * The Engine URL defaults to the stable Named Tunnel hostname. GitHub
- * Authorization Code + PKCE verifies the account in the system browser; only
- * Engine-issued access/refresh credentials are sealed with Android Keystore.
- * No GitHub OAuth token or Cloudflare token is stored here.
+ * Android Keystore protects the GitHub credential used for discovery and the
+ * Engine session used for app requests.
  */
 class SettingsStore(private val ctx: Context) {
     private val endpoint = stringPreferencesKey("endpoint")
@@ -230,19 +220,17 @@ class SettingsStore(private val ctx: Context) {
         val fetchedAt: Long,
     )
 
-    val enginesJsonFlow: Flow<String> = ctx.ds.data.map { it[enginesJson].orEmpty() }
     val activeEngineIdFlow: Flow<String> = ctx.ds.data.map { it[activeEngineId].orEmpty() }
-    val enginesFetchedAtFlow: Flow<Long> =
-        ctx.ds.data.map { it[enginesFetchedAt]?.toLongOrNull() ?: 0L }
 
-    suspend fun engineSnapshot(): EngineSnapshot {
-        val prefs = ctx.ds.data.first()
-        return EngineSnapshot(
+    internal val engineSnapshotFlow: Flow<EngineSnapshot> = ctx.ds.data.map { prefs ->
+        EngineSnapshot(
             json = prefs[enginesJson].orEmpty(),
             activeId = prefs[activeEngineId].orEmpty(),
             fetchedAt = prefs[enginesFetchedAt]?.toLongOrNull() ?: 0L,
         )
-    }
+    }.distinctUntilChanged()
+
+    suspend fun engineSnapshot(): EngineSnapshot = engineSnapshotFlow.first()
 
     /**
      * Reads the window [saveEngineReadings] wrote, or the empty string.
@@ -262,6 +250,7 @@ class SettingsStore(private val ctx: Context) {
         val clean = json.trim()
         if (clean.isEmpty()) return
         ctx.ds.edit {
+            if (it[engineDiscovered] == true) return@edit // This account gets its list from GitHub.
             it[enginesJson] = clean
             it[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
         }
@@ -280,12 +269,8 @@ class SettingsStore(private val ctx: Context) {
         if (cleanId.isEmpty()) return
         val clean = url.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
         ctx.ds.edit {
-            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != clean) {
-                it.remove(providersCache)
-                it.remove(providersCacheUrl)
-            }
-            it[endpoint] = clean
-            it[daemonUrl] = clean
+            if (it[engineDiscovered] == true && it[activeEngineId] != cleanId) return@edit
+            it.writeDaemon(clean)
             it[activeEngineId] = cleanId
         }
     }
@@ -293,37 +278,41 @@ class SettingsStore(private val ctx: Context) {
     suspend fun currentEngineId(): String = activeEngineIdFlow.first()
 
     /**
-     * Records the engine this account published, and points the phone at it.
-     *
-     * There is one engine per account now: the rendezvous variable names it, and
-     * the phone has no HTTP registry to ask. Writing the list as this one row is
-     * therefore a replacement, not an append — a list left over from the old
-     * gateway would otherwise keep offering machines that this account never
-     * published, which is exactly the stale data a cleared install must not see.
-     *
-     * The address, the selection and the provider cache are written together so
-     * no reader sees the new engine with the old one's providers.
+     * Updates the published catalog, address and session in the same write.
+     * A background refresh must still belong to the account and address that
+     * started it; a sign-out or a manual switch can happen while GitHub replies.
      */
-    suspend fun saveDiscoveredEngine(name: String, address: String) {
-        val base = address.trim().trimEnd('/')
-        if (base.isEmpty()) return
-        val engine = JSONObject()
-            .put("id", base)
-            .put("name", name.trim().ifEmpty { base })
-            .put("url", base)
-            .put("online", true)
+    internal suspend fun saveEngineSession(
+        engine: GitHubLogin.Rendezvous,
+        session: GitHubLogin.Session,
+        githubToken: String,
+        previousAddress: String? = null,
+    ): Boolean {
+        val base = engine.base
+        var saved = false
         ctx.ds.edit {
-            it[enginesJson] = JSONObject().put("engines", JSONArray().put(engine)).toString()
+            if (githubToken != TokenCipher.open(it[githubAccess].orEmpty())) return@edit
+            if (previousAddress != null &&
+                (it[engineDiscovered] != true || it[daemonUrl] != previousAddress)
+            ) return@edit
+
+            val entry = JSONObject()
+                .put("id", base)
+                .put("name", engine.engine.ifBlank { base })
+                .put("url", base)
+                .put("online", true)
+            it[enginesJson] = JSONObject().put("engines", JSONArray().put(entry)).toString()
             it[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
-            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != base) {
-                it.remove(providersCache)
-                it.remove(providersCacheUrl)
-            }
-            it[endpoint] = base
-            it[daemonUrl] = base
+            it.writeDaemon(base)
             it[activeEngineId] = base
             it[engineDiscovered] = true
+            it[sessionToken] = TokenCipher.seal(session.token)
+            it[sessionExpiresAt] = session.expiresAt.toString()
+            it.remove(refreshToken)
+            it.remove(refreshExpiresAt)
+            saved = true
         }
+        return saved
     }
 
     suspend fun current(): ConnConfig {
@@ -350,6 +339,7 @@ class SettingsStore(private val ctx: Context) {
         val clearLegacyGithubCredential = !prefs[legacyGithubToken].isNullOrBlank()
         if (unreadableAccess || unreadableRefresh || clearExpiredRefresh || clearLegacyGithubCredential) {
             ctx.ds.edit {
+                if (it[sessionToken] != prefs[sessionToken] || it[refreshToken] != prefs[refreshToken]) return@edit
                 if (unreadableAccess || unreadableRefresh) {
                     it.remove(sessionToken)
                     it.remove(sessionExpiresAt)
@@ -358,8 +348,6 @@ class SettingsStore(private val ctx: Context) {
                 } else if (clearExpiredRefresh) {
                     it.remove(refreshToken)
                     it.remove(refreshExpiresAt)
-                    // Keep the access token unless it is genuinely expired; a
-                    // token with no expiry is still good.
                     if (!accessUsable) {
                         it.remove(sessionToken)
                         it.remove(sessionExpiresAt)
@@ -380,33 +368,15 @@ class SettingsStore(private val ctx: Context) {
         )
     }
 
-    /**
-     * Store a bearer token from the device flow; encrypted by the Android
-     * Keystore.
-     *
-     * The Worker mints these without an expiry — a session lives until it is
-     * revoked, which is the whole point of the หน้า sessions — so the token is
-     * recorded as valid far into the future.
-     *
-     * Without this the token was written but never read back: [current] only
-     * returns a token whose `sessionExpiresAt` is in the future, and a missing
-     * expiry reads as 0, which is in the past. Sign-in looked successful and the
-     * next request still said "Sign in to AIxodia to continue".
-     */
-    suspend fun saveAccessCookie(cookie: String) {
-        val trimmed = cookie.trim()
+    suspend fun signOut() {
         ctx.ds.edit {
-            if (trimmed.isBlank()) {
-                it.remove(sessionToken)
-                it.remove(sessionExpiresAt)
-                // Signing out forgets the engine too: the next sign-in reads
-                // the account's rendezvous again, so the phone never keeps
-                // pointing at a machine the account stopped publishing.
-                it.remove(engineDiscovered)
-            } else {
-                it[sessionToken] = TokenCipher.seal(trimmed)
-                it[sessionExpiresAt] = NEVER_EXPIRES.toString()
-            }
+            it.remove(githubAccess)
+            it.remove(legacyGithubToken)
+            it.remove(sessionToken)
+            it.remove(sessionExpiresAt)
+            it.remove(refreshToken)
+            it.remove(refreshExpiresAt)
+            it.remove(engineDiscovered)
         }
     }
 
@@ -455,17 +425,13 @@ class SettingsStore(private val ctx: Context) {
         saveSessionCredentials(value, expiresAt, "", 0L)
 
     /**
-     * Signed in means "holds a session for the engine this account published".
-     *
-     * Both halves matter. The old gateway issued a cookie with no engine behind
-     * it, and an install from that era must ask for a sign-in rather than open a
-     * list this build no longer serves. [saveDiscoveredEngine] is what records
-     * the second half.
+     * The phone has signed in and recorded the account's published engine.
+     * Keep the cached app available while discovery renews an expired session.
      */
     val isSignedInFlow: Flow<Boolean> = ctx.ds.data.map { prefs ->
         prefs[engineDiscovered] == true &&
             TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank()
-    }
+    }.distinctUntilChanged()
 
     suspend fun saveProvidersCache(daemonUrl: String, json: String) {
         ctx.ds.edit {
@@ -485,20 +451,17 @@ class SettingsStore(private val ctx: Context) {
      * live socket and the provider/model API the running router owns.
      */
     suspend fun saveDaemon(address: String) {
-        writeDaemon(address)
+        val clean = address.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
+        ctx.ds.edit { it.writeDaemon(clean) }
     }
 
-    private suspend fun writeDaemon(address: String) {
-        val clean = address.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
-        ctx.ds.edit {
-            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != clean) {
-                // The provider list belongs to the engine at that address.
-                it.remove(providersCache)
-                it.remove(providersCacheUrl)
-            }
-            it[endpoint] = clean
-            it[daemonUrl] = clean
+    private fun MutablePreferences.writeDaemon(base: String) {
+        if (this[daemonUrl].orEmpty().trim().trimEnd('/') != base) {
+            remove(providersCache)
+            remove(providersCacheUrl)
         }
+        this[endpoint] = base
+        this[daemonUrl] = base
     }
 
     /**
@@ -629,7 +592,7 @@ class SettingsStore(private val ctx: Context) {
         }
     }
 
-    /** True while either the access token or its refresh credential is valid. */
+    /** True once this phone has signed in to its published Engine. */
     suspend fun isConfigured(): Boolean = isSignedInFlow.first()
 
 

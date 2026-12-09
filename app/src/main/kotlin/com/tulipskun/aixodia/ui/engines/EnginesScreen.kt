@@ -91,6 +91,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
@@ -144,10 +145,12 @@ fun EnginesScreen(
     onOpenDroidime: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenBackup: () -> Unit,
+    onRefresh: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
-    val snapshot = remember { mutableStateOf(EngineDirectory.Snapshot(emptyList(), "", 0)) }
+    val snapshots = remember(engines) { engines.observeSnapshot() }
+    val snapshot by snapshots.collectAsStateWithLifecycle(EngineDirectory.Snapshot(emptyList(), "", 0))
     val loading = remember { mutableStateOf(true) }
     val message = remember { mutableStateOf("") }
     // The card whose More was pressed, the row of the sheet that is working, and
@@ -201,15 +204,22 @@ fun EnginesScreen(
 
     suspend fun reload() {
         loading.value = true
-        snapshot.value = engines.refresh()
-        loading.value = false
+        try {
+            engines.refresh()
+        } finally {
+            loading.value = false
+        }
     }
 
     LaunchedEffect(engines) { reload() }
 
-    // The graphs are sampled on a timer of their own. The list is only fetched
-    // when somebody asks (opening the screen, pulling refresh), but a graph is
-    // history: one reading is a number, not a line.
+    fun refresh() {
+        onRefresh()
+        scope.launch { reload() }
+    }
+
+    // The graphs are sampled on a timer of their own; the catalog can change
+    // independently when discovery sees a new address on GitHub.
     //
     // The same sample decides the card's light. The registry's `online` is a
     // lease read once, at fetch time: it is up to a minute old on arrival and
@@ -226,8 +236,8 @@ fun EnginesScreen(
     // down while the menu is up. What is behind the blur is being decided about,
     // not watched, and it is sampled again the moment the menu closes.
     val lifecycle = LocalLifecycleOwner.current
-    LaunchedEffect(engines, snapshot.value.engines, menuOpen.targetState) {
-        val listed = snapshot.value.engines
+    LaunchedEffect(engines, snapshot.engines, menuOpen.targetState) {
+        val listed = snapshot.engines
         if (listed.isEmpty()) return@LaunchedEffect
         if (menuOpen.targetState) return@LaunchedEffect
         val plan = ProbePlan()
@@ -352,7 +362,7 @@ fun EnginesScreen(
                 ConsoleBar(
                     onMenu = { scope.launch { drawer.open() } },
                     menuLabel = "Engine menu",
-                    onAction = { scope.launch { reload() } },
+                 onAction = ::refresh,
                     actionLabel = "Refresh engine list",
                     actionIcon = Icons.Default.Refresh,
                 )
@@ -373,19 +383,19 @@ fun EnginesScreen(
                 item(key = "screen-head") {
                     ScreenHead(
                         title = "Engines",
-                        meta = "${snapshot.value.engines.size} engines",
+                         meta = "${snapshot.engines.size} engines",
                     )
                 }
                 item(key = "updated") {
                     Text(
-                        if (snapshot.value.fetchedAt > 0) "Updated just now"
+                         if (snapshot.fetchedAt > 0) "Updated just now"
                         else "Showing the last saved list",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontFamily = FontFamily.Monospace,
                     )
                 }
-                if (loading.value && snapshot.value.engines.isEmpty()) {
+                 if (loading.value && snapshot.engines.isEmpty()) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(Space.s5), Alignment.Center) {
                             CircularProgressIndicator(
@@ -394,7 +404,7 @@ fun EnginesScreen(
                         }
                     }
                 }
-                if (!loading.value && snapshot.value.engines.isEmpty()) {
+                 if (!loading.value && snapshot.engines.isEmpty()) {
                     item(key = "empty") {
                         Column(
                             Modifier.fillMaxWidth().padding(Space.s5),
@@ -406,11 +416,11 @@ fun EnginesScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Spacer(Modifier.height(Space.s3))
-                            Button(onClick = { scope.launch { reload() } }) { Text("Refresh") }
+                             Button(onClick = ::refresh) { Text("Refresh") }
                         }
                     }
                 }
-                items(snapshot.value.engines, key = { it.id }) { engine ->
+                 items(snapshot.engines, key = { it.id }) { engine ->
                     EngineCard(
                         engine = engine,
                         online = live[engine.id] ?: engine.online,
@@ -572,7 +582,7 @@ fun EnginesScreen(
                         menuNote.value = ""
                         // Whose address this phone is dialling, before the list
                         // changes under it.
-                        val wasActive = snapshot.value.active?.id == engine.id
+                         val wasActive = snapshot.active?.id == engine.id
                         scope.launch {
                             val answer = engines.delete(engine.id)
                             menuNote.value = answer.headline()
@@ -581,7 +591,7 @@ fun EnginesScreen(
                             if (answer is EngineDeleteAnswer.Deleted && wasActive) {
                                 // A phone pointed at the row that just went away
                                 // has to be pointed somewhere that exists.
-                                snapshot.value.engines
+                             engines.snapshot().engines
                                     .firstOrNull { it.id != engine.id }
                                     ?.let { engines.select(it.id) }
                             }

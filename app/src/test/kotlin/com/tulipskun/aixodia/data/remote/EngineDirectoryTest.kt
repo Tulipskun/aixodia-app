@@ -30,6 +30,7 @@ class EngineDirectoryTest {
     private suspend fun settings(json: String = body, activeId: String = "", daemon: String = "https://engine.aixodia.dpdns.org"): SettingsStore {
         val settings: SettingsStore = mock()
         whenever(settings.engineSnapshot()).thenReturn(SettingsStore.EngineSnapshot(json, activeId, 1_700_000_000))
+        whenever(settings.isConfigured()).thenReturn(false)
         whenever(settings.current()).thenReturn(
             ConnConfig("", daemon, "", "", "", "s", sessionToken = "A"),
         )

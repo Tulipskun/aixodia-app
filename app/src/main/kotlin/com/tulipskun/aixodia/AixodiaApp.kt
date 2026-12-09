@@ -31,7 +31,7 @@ class AixodiaApp : Application() {
         com.tulipskun.aixodia.data.remote.ReachableDns.connectivity =
             getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
         container = AppContainer(this)
-        // Health checks use the address saved at sign-in.
+        // Discovery checks the saved Engine and can find its new address on GitHub.
         container.discovery.start()
         // Likewise the charts: an engine card that opens on an empty strip after
         // every restart is a card that forgot what it had already seen.
@@ -45,7 +45,7 @@ class AppContainer(app: Application) {
     val db: AppDatabase = AppDatabase.get(app)
     val settings = SettingsStore(app)
     // One app-wide provider: API calls pass the already-issued Engine session.
-    // GitHub OAuth is used only during the explicit sign-in exchange.
+    // GitHub OAuth stays with sign-in and discovery.
     val clientToken: ClientToken = ClientToken.shared
     val room = RoomClient(app)
     val historyApi = HistoryApi(settings, EngineRequests(room::execute), clientToken)

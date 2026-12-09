@@ -269,13 +269,11 @@ fun SettingsScreen(
                 val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle(initialValue = false)
                 SectionCard("Account", "") {
                     if (isSignedIn) {
-                        Text("Signed in through Cloudflare Access", style = MaterialTheme.typography.bodyMedium)
+                        Text("Signed in with GitHub", style = MaterialTheme.typography.bodyMedium)
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
-                                    // Cloudflare owns the session; dropping the local
-                                    // cookie is what ends this device's access.
-                                    settings.saveAccessCookie("")
+                                    settings.signOut()
                                     onBack()
                                 }
                             },

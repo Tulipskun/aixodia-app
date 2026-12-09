@@ -60,9 +60,10 @@ class GitHubLoginTest {
         server.enqueue(
             MockResponse().setBody("""{"login":"owner","token":"owner.123.sig","expires_at":999}"""),
         )
-        val (login, session) = GitHubLogin.engineSession(server.url("/").toString(), "tok")
+        val (login, session, expiresAt) = GitHubLogin.engineSession(server.url("/").toString(), "tok")
         assertEquals("owner", login)
         assertEquals("owner.123.sig", session)
+        assertEquals(999L, expiresAt)
     }
 
     @Test

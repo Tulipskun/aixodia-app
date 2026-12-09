@@ -7,6 +7,8 @@ import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -39,20 +41,22 @@ class EngineDirectory(
     }
 
     /** What to show: the stored list, and its age in seconds. */
-    suspend fun snapshot(): Snapshot {
-        val stored = settings.engineSnapshot()
-        return Snapshot(
-            engines = EngineCatalog.parse(stored.json),
-            activeId = stored.activeId,
-            fetchedAt = stored.fetchedAt,
-        )
-    }
+    suspend fun snapshot(): Snapshot = settings.engineSnapshot().toSnapshot()
+
+    internal fun observeSnapshot(): Flow<Snapshot> = settings.engineSnapshotFlow.map { it.toSnapshot() }
+
+    private fun SettingsStore.EngineSnapshot.toSnapshot() = Snapshot(
+        engines = EngineCatalog.parse(json),
+        activeId = activeId,
+        fetchedAt = fetchedAt,
+    )
 
     /**
-     * Reads the gateway's list and stores it. The stored list is returned when
-     * the gateway cannot be reached, so the caller always has something to show.
+     * Discovery updates the signed-in account's catalog from GitHub. A manual
+     * gateway connection can still get its list from the configured gateway.
      */
     suspend fun refresh(): Snapshot = withContext(Dispatchers.IO) {
+        if (settings.isConfigured()) return@withContext snapshot()
         val base = EngineCatalog.registryUrl(settings.current().daemonUrl)
         val fetched = base?.let { read("$it/api/engines") }
         if (fetched != null) settings.saveEngines(fetched)
