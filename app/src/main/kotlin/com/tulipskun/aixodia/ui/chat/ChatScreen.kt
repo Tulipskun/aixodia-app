@@ -173,6 +173,7 @@ import java.util.Locale
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -247,6 +248,16 @@ fun ChatScreen(
         }
     }
 
+    // Keep the retained terminal grids current even while another pane is
+    // visible. A changed tab list cancels the previous pump and starts one for
+    // the current set of streams.
+    LaunchedEffect(terminalRuntime) {
+        val runtime = terminalRuntime ?: return@LaunchedEffect
+        runtime.first.sessions.collectLatest { sessions ->
+            if (sessions.isNotEmpty()) runtime.second.pump(sessions)
+        }
+    }
+
     // Back itself is the history popping, and the history's back is registered by
     // the activity above this screen, so a pane placed on top of the chat closes
     // before this screen does.
@@ -304,12 +315,6 @@ fun ChatScreen(
             return
         }
         val (terminalSocket, terminalUi) = runtime
-        val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
-        // Drain every tab while the terminal window is hidden, retaining the
-        // same grids and shell streams when the user returns.
-        LaunchedEffect(terminalSocket, terminalSessions) {
-            if (terminalSessions.isNotEmpty()) terminalUi.pump(terminalSessions)
-        }
         TerminalWindow(
             socket = terminalSocket,
             ui = terminalUi,
