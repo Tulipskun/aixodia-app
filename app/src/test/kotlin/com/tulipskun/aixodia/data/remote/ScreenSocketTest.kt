@@ -5,37 +5,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The two pure parts of the screen link: where it dials, and how a frame is
- * laid out. Both are checked here because a wrong address or a one-byte
- * misreading shows up as a black rectangle on a phone and nothing in a log.
+ * The format of the screen stream's open request and its frames. A misstated
+ * request or a one-byte misreading shows up as a black rectangle on the phone.
  */
 class ScreenSocketTest {
-
-    @Test
-    fun theSocketUrlKeepsTheEndpointPrefix() {
-        // An install behind the console's proxy is reached at /engine, so its
-        // socket is /engine/api/screen — not /api/screen at the site root, which
-        // is a 404 nobody can explain from the app.
-        assertEquals(
-            "wss://host/engine/api/screen",
-            ScreenSocket.urlFor("https://host/engine"),
-        )
-        assertEquals(
-            "wss://host/api/screen",
-            ScreenSocket.urlFor("https://host"),
-        )
-        assertEquals(
-            "ws://127.0.0.1:8787/api/screen",
-            ScreenSocket.urlFor("http://127.0.0.1:8787"),
-        )
-    }
-
-    @Test
-    fun aRefusedAddressIsNotDialled() {
-        assertEquals("", ScreenSocket.urlFor(""))
-        assertEquals("", ScreenSocket.urlFor("not an address"))
-        assertEquals("", ScreenSocket.urlFor("ftp://host"))
-    }
 
     @Test
     fun aFrameIsWalkedByItsLengths() {
@@ -106,18 +79,15 @@ class ScreenSocketTest {
 
     @Test
     fun theDialAsksForThePictureThatWasChosen() {
-        // The engine reads these off the upgrade, so a dial that omits the quality
+        // The engine reads these off the screen open, so a dial that omits quality
         // hands back a picture nobody chose. A redial repeats the same request.
         assertEquals(
-            "ticket=t1&width=1080&fps=12&quality=40",
-            ScreenSocket.queryFor(
-                ScreenSocket.Profile(width = 1080, fps = 12, quality = 40),
-                "t1",
-            ),
+            "width=1080&fps=12&quality=40&codec=h264",
+            ScreenSocket.queryFor(ScreenSocket.Profile(width = 1080, fps = 12, quality = 40, codec = "h264")),
         )
         // Nothing chosen is nothing asked for: the engine's own default is not
         // guessed at by sending a number here.
-        assertEquals("ticket=t1", ScreenSocket.queryFor(ScreenSocket.Profile(), "t1"))
+        assertEquals("", ScreenSocket.queryFor(ScreenSocket.Profile()))
     }
 
     @Test

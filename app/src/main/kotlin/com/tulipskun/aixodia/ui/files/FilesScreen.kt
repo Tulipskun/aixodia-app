@@ -69,6 +69,7 @@ import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.FilesApi
 import com.tulipskun.aixodia.data.remote.RemoteDirectory
 import com.tulipskun.aixodia.data.remote.RemoteFile
+import com.tulipskun.aixodia.data.remote.RoomClient
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -89,12 +90,15 @@ private data class Transfer(val label: String, val sent: Long, val total: Long)
 @Composable
 fun FilesScreen(
     settings: SettingsStore,
+    room: RoomClient,
     clientToken: ClientToken = ClientToken.shared,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val clip = LocalClipboardManager.current
-    val api = remember(settings, context) { FilesApi(settings, context.contentResolver, clientToken) }
+    val api = remember(settings, context, room, clientToken) {
+        FilesApi(settings, context.contentResolver, room, clientToken)
+    }
     val scope = rememberCoroutineScope()
     var path by rememberSaveable { mutableStateOf("/") }
     var pathInput by rememberSaveable { mutableStateOf("/") }

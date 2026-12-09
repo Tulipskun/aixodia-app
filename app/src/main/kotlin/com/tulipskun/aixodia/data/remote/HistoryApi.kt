@@ -21,7 +21,6 @@ import com.tulipskun.aixodia.data.model.StoredTotals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import java.util.concurrent.TimeUnit
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -627,24 +626,13 @@ internal fun pageTurns(rows: List<TurnRow>, beforeSeq: Long, limit: Int): List<T
     return if (limit <= 0) before else before.takeLast(limit)
 }
 
-class HistoryApi(
+class HistoryApi internal constructor(
     private val settings: SettingsStore,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .dns(ReachableDns)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(150, TimeUnit.SECONDS)
-        .build(),
-    private val clientToken: ClientToken = ClientToken.passThrough,
+    private val requests: EngineRequests,
+    private val clientToken: ClientToken = ClientToken.shared,
+    private val healthClient: OkHttpClient = EngineDirectory.client(),
 ) {
     private val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
-    // History, settings and provider data all go through the Engine API over
-    // the stable Named Tunnel; Android never calls Cloudflare D1 directly.
-    // The settings calls are not all instant: asking the daemon to re-check its
-    // providers means waiting for the gateways to answer, through a connection
-    // that can take seconds per round trip. The default 10s read timeout cut
-    // those calls off halfway and left the screen with nothing to show.
     private val modelsAdapter = moshi.adapter(ModelsPage::class.java)
     private val providersAdapter = moshi.adapter(ProvidersPage::class.java)
     private val providerListAdapter = moshi.adapter<List<ProviderStatus>>(Types.newParameterizedType(List::class.java, ProviderStatus::class.java))
@@ -676,13 +664,13 @@ class HistoryApi(
     suspend fun triggerPushNow(): Boolean = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext false
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/restart")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            requests.execute(base, req).use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -708,7 +696,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 val body = r.body?.string().orEmpty()
                 if (r.code == 401) {
                     EngineUpdateAnswer.Failed("sign in to AIxodia first")
@@ -717,6 +705,9 @@ class HistoryApi(
                 }
             }
         }.getOrElse {
+            if (it is RoomUpgradeException && isAuthFailure(it.status)) {
+                return@withContext EngineUpdateAnswer.Failed("sign in to AIxodia first")
+            }
             android.util.Log.w("Engine", "update: $it")
             EngineUpdateAnswer.Failed("couldn't reach the engine")
         }
@@ -726,13 +717,13 @@ class HistoryApi(
     suspend fun fetchLogs(limit: Int = 200): List<JSONObject> = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext emptyList()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/logs?limit=$limit")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 val text = r.body?.string().orEmpty()
                 val env = runCatching { JSONObject(text) }.getOrNull() ?: return@use emptyList()
                 val arr = env.optJSONArray("logs") ?: return@use emptyList()
@@ -776,7 +767,7 @@ class HistoryApi(
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use null
                 val text = r.body?.string().orEmpty()
                 val env = runCatching { JSONObject(text) }.getOrNull() ?: return@use null
@@ -818,7 +809,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .post(request.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 val text = r.body?.string().orEmpty()
                 val env = runCatching { JSONObject(text) }.getOrNull() ?: return@use ""
                 env.optString("id").ifBlank { "" }
@@ -830,14 +821,14 @@ class HistoryApi(
     suspend fun renameSession(sessionId: String, title: String): Boolean = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext false
-        runCatching {
+        runCatchingCancellable {
             val body = JSONObject().put("title", title).toString()
             val req = Request.Builder().url("$base/api/sessions/$sessionId")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .patch(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r -> r.isSuccessful }
+            requests.execute(base, req).use { r -> r.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -845,12 +836,12 @@ class HistoryApi(
     suspend fun deleteSession(sessionId: String): Boolean = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext false
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/sessions/$sessionId")
                 .header("Authorization", "Bearer " + c.token)
                 .delete()
                 .build()
-            client.newCall(req).execute().use { r -> r.isSuccessful }
+            requests.execute(base, req).use { r -> r.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -865,13 +856,13 @@ class HistoryApi(
     suspend fun undo(sessionId: String): List<TurnRow>? = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/sessions/$sessionId/undo")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post(ByteArray(0).toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use null
                 val text = r.body?.string().orEmpty()
                 turnsFromArray(JSONObject(text).optJSONArray("turns") ?: JSONArray())
@@ -923,7 +914,7 @@ class HistoryApi(
                     .header("Authorization", "Bearer " + c.token)
                     .header("Accept", "application/json")
                     .get().build()
-                client.newCall(req).execute().use { r ->
+                requests.execute(base, req).use { r ->
                     if (!r.isSuccessful) return@use null
                     val text = r.body?.string().orEmpty()
                     val env = runCatching { JSONObject(text) }.getOrNull() ?: return@use null
@@ -945,10 +936,10 @@ class HistoryApi(
     suspend fun models(): ModelsPage = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext ModelsPage()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/models")
                 .header("Authorization", "Bearer " + c.token).get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use ModelsPage()
                 modelsAdapter.fromJson(r.body!!.source()) ?: ModelsPage()
             }
@@ -966,7 +957,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .patch(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            requests.execute(base, req).use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -985,7 +976,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .patch(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            requests.execute(base, req).use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -1025,14 +1016,14 @@ class HistoryApi(
         patchSession(base, c.token, sessionId, body)
     }
 
-    private fun patchSession(base: String, token: String, sessionId: String, body: String): Boolean {
+    private suspend fun patchSession(base: String, token: String, sessionId: String, body: String): Boolean {
         return runCatching {
             val req = Request.Builder().url("$base/api/sessions/$sessionId")
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "application/json")
                 .patch(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            requests.execute(base, req).use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -1043,7 +1034,7 @@ class HistoryApi(
         val list = runCatching {
             val req = Request.Builder().url("$base/api/providers")
                 .header("Authorization", "Bearer " + c.token).get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use emptyList()
                 providersAdapter.fromJson(r.body!!.source())?.providers ?: emptyList()
             }
@@ -1071,13 +1062,13 @@ class HistoryApi(
     suspend fun refreshProviders(): List<ProviderStatus> = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext emptyList()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/providers/refresh")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use emptyList()
                 providersAdapter.fromJson(r.body!!.source())?.providers ?: emptyList()
             }
@@ -1088,13 +1079,13 @@ class HistoryApi(
     suspend fun refreshProvider(providerId: String): ProviderStatus? = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/providers/$providerId/refresh")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) null else providerAdapter.fromJson(r.body!!.source())
             }
         }.getOrDefault(null)
@@ -1126,13 +1117,13 @@ class HistoryApi(
             .put("endpoint", endpoint)
             .put("keys", JSONArray(keys))
             .toString()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/providers")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Added $id", r).let { if (r.isSuccessful) it else "Add failed: $it" }
             }
         }.getOrDefault("Add failed")
@@ -1151,13 +1142,13 @@ class HistoryApi(
             if (remove.isNotEmpty()) put("remove", JSONArray(remove))
             if (replace.isNotEmpty()) put("replace", JSONArray(replace))
         }.toString()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/providers/$providerId/keys")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .post(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Updated keys for $providerId", r).let { if (r.isSuccessful) it else "Update failed: $it" }
             }
         }.getOrDefault("Update failed")
@@ -1166,10 +1157,10 @@ class HistoryApi(
     suspend fun removeProvider(providerId: String): String = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext "Daemon URL not configured"
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/providers/$providerId")
                 .header("Authorization", "Bearer " + c.token).delete().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Removed $providerId", r).let { if (r.isSuccessful) it else "Remove failed: $it" }
             }
         }.getOrDefault("Remove failed")
@@ -1189,13 +1180,13 @@ class HistoryApi(
         val body = JSONObject()
             .put("main", agentBody(settingsBody.main, clearMain))
             .toString()
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/settings")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Content-Type", "application/json")
                 .put(body.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Agent settings saved", r).let { if (r.isSuccessful) it else "Save failed: $it" }
             }
         }.getOrDefault("Save failed")
@@ -1231,30 +1222,11 @@ class HistoryApi(
     suspend fun agentSettings(): SettingsView? = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/settings")
                 .header("Authorization", "Bearer " + c.token).get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (r.isSuccessful) settingsAdapter.fromJson(r.body!!.source()) else null
-            }
-        }.getOrNull()
-    }
-
-    /** A single-use ticket for the dedicated terminal WebSocket. It keeps the
-     * long-lived API token out of a URL that a proxy or log may keep.
-     * [authToken] is the short-lived token TerminalSocket resolves; when a caller
-     * leaves it null the engine config resolves it internally. */
-    suspend fun terminalTicket(authToken: String? = null): String? = withContext(Dispatchers.IO) {
-        val c = engineConfig()
-        val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatching {
-            val req = Request.Builder().url("$base/api/terminals/ticket")
-                .header("Authorization", "Bearer " + (authToken ?: c.token))
-                .post("{}".toRequestBody("application/json".toMediaType()))
-                .build()
-            client.newCall(req).execute().use { r ->
-                val text = r.body?.string().orEmpty()
-                runCatching { JSONObject(text).optString("ticket") }.getOrNull().orEmpty().ifBlank { null }
             }
         }.getOrNull()
     }
@@ -1264,11 +1236,11 @@ class HistoryApi(
         if (id.isBlank()) return@withContext false
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext false
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/terminals/${URLEncoder.encode(id, "UTF-8")}")
                 .header("Authorization", "Bearer " + c.token)
                 .delete().build()
-            client.newCall(req).execute().use { it.isSuccessful }
+            requests.execute(base, req).use { it.isSuccessful }
         }.getOrDefault(false)
     }
 
@@ -1285,12 +1257,12 @@ class HistoryApi(
     suspend fun terminalShells(): TerminalShells = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext TerminalShells.Unreachable
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/terminals")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 // 404/405 is the engine answering that it has no such route (an
                 // older build), which is information; 502/503 from the tunnel is
                 // the engine not being there.
@@ -1320,7 +1292,7 @@ class HistoryApi(
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use null
                 val env = runCatching { JSONObject(r.body!!.string()) }.getOrNull() ?: return@use null
                 ObjectivesPage(
@@ -1351,12 +1323,12 @@ class HistoryApi(
     suspend fun ping(): Int = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext 0
-        runCatching {
+        runCatchingCancellable {
             val req = Request.Builder().url("$base/api/sessions")
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 val text = r.body?.string().orEmpty()
                 if (!r.isSuccessful) throw IllegalStateException("Engine HTTP ${r.code}: $text")
                 val env = runCatching { JSONObject(text) }.getOrNull()
@@ -1366,16 +1338,6 @@ class HistoryApi(
             }
         }.getOrElse { throw it }
     }
-
-    // Uploads can be large and slow; the shared client's 150s call timeout would
-    // cut a big video off halfway. This one waits, and streams the body.
-    private val uploadClient = OkHttpClient.Builder()
-        .dns(ReachableDns)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.MINUTES)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .callTimeout(12, TimeUnit.MINUTES)
-        .build()
 
     /**
      * Uploads one attachment and returns where the daemon stored it. The bytes
@@ -1390,11 +1352,9 @@ class HistoryApi(
     ): com.tulipskun.aixodia.data.model.AttachmentRef? = withContext(Dispatchers.IO) {
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatching {
+        runCatchingCancellable {
             val query = "session_id=" + URLEncoder.encode(sessionId, "UTF-8") +
                 "&name=" + URLEncoder.encode(name, "UTF-8")
-            // The tunnel is an ordinary HTTPS address, so the file streams in
-            // the request body instead of being buffered into rpc frames.
             val body = object : RequestBody() {
                 override fun contentType(): MediaType? = mime.toMediaTypeOrNull()
                 override fun writeTo(sink: BufferedSink) {
@@ -1406,7 +1366,7 @@ class HistoryApi(
                 .header("Authorization", "Bearer " + c.token)
                 .post(body)
                 .build()
-            uploadClient.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use null
                 val o = JSONObject(r.body!!.string())
                 com.tulipskun.aixodia.data.model.AttachmentRef(
@@ -1433,7 +1393,7 @@ class HistoryApi(
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use null
                 parseBackupStatus(JSONObject(r.body!!.string()))
             }
@@ -1454,7 +1414,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Backup started", r).let { if (r.isSuccessful) it else "Backup failed: $it" }
             }
         }.getOrDefault("Backup failed")
@@ -1476,7 +1436,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Restore started", r).let { if (r.isSuccessful) it else "Restore failed: $it" }
             }
         }.getOrDefault("Restore failed")
@@ -1513,7 +1473,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .put(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Backup settings saved", r).let { if (r.isSuccessful) it else "Save failed: $it" }
             }
         }.getOrDefault("Save failed")
@@ -1545,7 +1505,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .put(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 failure("Auto-backup saved", r).let { if (r.isSuccessful) it else "Save failed: $it" }
             }
         }.getOrDefault("Save failed")
@@ -1565,7 +1525,7 @@ class HistoryApi(
                 .header("Authorization", "Bearer " + c.token)
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use ScopeRead(error = failure("browse", r))
                 val body = runCatching { JSONObject(r.body!!.string()) }.getOrNull()
                     ?: return@use ScopeRead(error = "the engine sent an unreadable listing")
@@ -1598,7 +1558,7 @@ class HistoryApi(
                 .header("Content-Type", "application/json")
                 .post(body.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { r ->
+            requests.execute(base, req).use { r ->
                 if (!r.isSuccessful) return@use ScopeRead(error = failure("preview", r))
                 val parsed = runCatching { JSONObject(r.body!!.string()) }.getOrNull()
                     ?: return@use ScopeRead(error = "the engine sent an unreadable preview")
@@ -1607,11 +1567,6 @@ class HistoryApi(
         }.getOrDefault(ScopeRead(error = "The engine did not answer"))
     }
 
-    /**
-     * Resolves the Cloudflare account and database from the token and reports
-     * what was found, so the settings screen can show it and remember it
-     * Throws with Cloudflare's own message when it cannot.
-     */
     /** Checks the configured Engine directly; no Cloudflare API or KV access. */
     suspend fun node(): NodeInfo? = withContext(Dispatchers.IO) {
         val base = absoluteUrl(settings.current().daemonUrl) ?: return@withContext null
@@ -1619,7 +1574,7 @@ class HistoryApi(
             val req = Request.Builder().url("$base/healthz")
                 .header("Accept", "application/json")
                 .get().build()
-            client.newCall(req).execute().use { response ->
+            healthClient.newCall(req).execute().use { response ->
                 if (!response.isSuccessful) return@use null
                 val body = JSONObject(response.body?.string().orEmpty())
                 // `ok` must be there, not defaulted: a dashboard host answers

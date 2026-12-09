@@ -8,12 +8,17 @@ import com.tulipskun.aixodia.data.model.AiOutput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.eq
@@ -33,7 +38,7 @@ class RunSocketOwnershipTest {
         whenever(context.getSharedPreferences(any<String>(), eq(Context.MODE_PRIVATE))).thenReturn(preferences)
         whenever(preferences.edit()).thenReturn(editor)
         whenever(editor.remove(any())).thenReturn(editor)
-        val socket = RunSocket(settings, mock<HistoryApi>(), context)
+        val socket = RunSocket(settings, RoomClient(OkHttpClient()), context)
         val frames = mutableListOf<AiOutput>()
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
             socket.frames.collect { frames += it }
@@ -62,11 +67,8 @@ class RunSocketOwnershipTest {
         setField(socket, "terminal", false)
     }
 
-    private fun event(socket: RunSocket, run: String, kind: String, data: String, seq: Long = 1L) {
-        RunSocket::class.java.getDeclaredMethod("handle", String::class.java, String::class.java, String::class.java)
-            .apply { isAccessible = true }
-            .invoke(socket, run, kind, """{"seq":$seq,"kind":"$kind","data":$data}""")
-    }
+    private suspend fun event(socket: RunSocket, run: String, kind: String, data: String, seq: Long = 1L) =
+        socket.handle(run, kind, """{"seq":$seq,"kind":"$kind","data":$data}""")
 
     @Test
     fun `a current assistant event retains its originating chat`() = socketTest { socket, frames ->
@@ -118,17 +120,19 @@ class RunSocketOwnershipTest {
     }
 
     @Test
-    fun `opening another chat on a live connection never redials`() = socketTest { socket, _ ->
-        socket.switchSession("B")
-        @Suppress("UNCHECKED_CAST")
-        val state = field(socket, "_state") as MutableStateFlow<ConnState>
-        state.value = ConnState.ONLINE
-        socket.open("B", 0)
-        // This socket's settings resolve to no daemon at all, so a probe started
-        // by the open would flip the state to OFFLINE at once. Staying ONLINE
-        // proves the switch attached to the link already up instead of redialing.
-        Thread.sleep(200)
-        assertEquals(ConnState.ONLINE, state.value)
+    fun `opening another chat on a live connection never redials`() = runBlocking {
+        RoomTestServer().use { server ->
+            server.enqueueRoom()
+            server.withRunSocket(remembered = null) { socket ->
+                socket.open("s", 0)
+                withTimeout(5_000) { socket.state.first { it == ConnState.ONLINE } }
+
+                socket.switchSession("B")
+                socket.open("B", 0)
+                assertNull(withTimeoutOrNull(200) { socket.state.first { it != ConnState.ONLINE } })
+                assertEquals(1, server.upgradeCount)
+            }
+        }
     }
 
     @Test

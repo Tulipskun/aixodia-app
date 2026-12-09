@@ -2,13 +2,20 @@ package com.tulipskun.aixodia.data.remote
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.tulipskun.aixodia.SettingsStore
+import java.io.IOException
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
@@ -17,17 +24,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import com.tulipskun.aixodia.SettingsStore
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 
 /**
  * Which way a two-finger drag turns the wheel.
@@ -56,8 +54,8 @@ enum class ScrollAxis(val wire: String) {
  */
 class ScreenSocket(
     private val settings: SettingsStore,
+    private val room: RoomClient,
     private val clientToken: ClientToken = ClientToken.passThrough,
-    private val client: OkHttpClient = defaultClient(),
 ) {
     /** What the engine reports once the socket is up. */
     data class Hello(
@@ -164,15 +162,11 @@ class ScreenSocket(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var socket: WebSocket? = null
+    @Volatile private var socket: RoomSocket? = null
     private var job: Job? = null
-    private var decoder: Job? = null
 
     private val _state = MutableStateFlow(State.CLOSED)
     val state: StateFlow<State> = _state.asStateFlow()
-
-    /** What the engine said when the link opened, kept for what later frames omit. */
-    private var hello: Hello? = null
 
     /**
      * What the pointer is over at its last report, as the engine read it.
@@ -189,18 +183,6 @@ class ScreenSocket(
     val stream: Flow<Event> = events.receiveAsFlow()
 
     /**
-     * Where the socket reader hands a frame on without decoding it.
-     *
-     * Decoding a frame is up to 240 JPEGs, which takes far longer than reading
-     * the next message. Doing it on the reader thread lets the reader fall
-     * behind, fill the socket's own buffer and be disconnected for being slow —
-     * so the bytes are passed on and decoded here instead. The count is kept so
-     * a backlog can be noticed rather than growing without bound.
-     */
-    private val inbox = Channel<ByteArray>(Channel.UNLIMITED)
-    private val backlog = AtomicInteger(0)
-
-    /**
      * Where the link dials, and what it asks for, kept so a dropped one can be
      * redialled without the caller repeating itself.
      *
@@ -209,135 +191,122 @@ class ScreenSocket(
      * than from nothing is what makes the window come back on its own.
      */
     private var target: String = ""
-    private var profile: Profile = Profile()
-
-    /**
-     * Which attempt is the live one.
-     *
-     * A redial loop and its socket outlive the call that started them, and a
-     * listener for an old socket must not be able to report on the new one — or
-     * close it. Every dial takes a number, and only the holder of the newest one
-     * may touch the state.
-     */
-    private val attempt = AtomicInteger(0)
+    @Volatile private var profile: Profile = Profile()
 
     enum class State { CLOSED, CONNECTING, OPEN }
 
-    /**
-     * Dials the engine. `url` is the engine's base address; the ticket is
-     * fetched over the ordinary authenticated POST first, because a WebSocket
-     * upgrade on Android cannot carry an `Authorization` header.
-     *
-     * The dial keeps trying: the ticket is fetched again for every attempt
-     * because it is single-use, and a link that drops after the picture arrived
-     * is redialled from here rather than left black.
-     */
+    /** Opens the screen stream and restores it after a room disconnect. */
+    @Synchronized
     fun connect(baseUrl: String, profile: Profile = Profile()) {
         close()
         target = baseUrl.trim()
         this.profile = profile
-        val endpoint = urlFor(target)
-        if (endpoint.isBlank()) {
-            _state.value = State.CLOSED
+        if (RoomClient.roomUrl(target) == null) {
             events.trySend(Event.Failed("no engine address"))
             return
         }
         _state.value = State.CONNECTING
-        val mine = attempt.incrementAndGet()
-        job = scope.launch {
-            dialLoop(endpoint, mine)
-        }
-        decoder = scope.launch { drain() }
+        job = scope.launch { dialLoop(baseUrl) }
     }
 
     /** Redials the last address, if there was one. */
+    @Synchronized
     fun reconnect() {
         if (target.isBlank()) return
         connect(target, profile)
     }
 
-    /**
-     * Dials until the link is open, and again after it drops.
-     *
-     * Two different failures wear the same face here: the engine refusing (its
-     * ticket endpoint down, its screen gone) and the link dying under a picture
-     * that was working. Waiting longer after each refusal is right for the
-     * first; the second is worth retrying at once, because the usual cause is a
-     * restart that has already finished.
-     */
-    private suspend fun CoroutineScope.dialLoop(endpoint: String, mine: Int) {
+    private suspend fun dialLoop(base: String) {
+        val coroutine = currentCoroutineContext()
         var backoff = FIRST_RETRY_MS
-        while (isActive && attempt.get() == mine) {
-            val ticket = ticketFor(target)
-            if (ticket.isNullOrBlank()) {
+        while (coroutine.isActive) {
+            var opened = false
+            try {
+                val config = settings.current()
+                if (RoomClient.roomUrl(config.daemonUrl) != RoomClient.roomUrl(base)) return
+                val metadata = JSONObject().put("query", queryFor(profile))
+                val link = room.socket(base, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
+                try {
+                    synchronized(this) {
+                        coroutine.ensureActive()
+                        socket = link
+                    }
+                    val opening = withTimeoutOrNull(READY_TIMEOUT_MS) { link.receive() }
+                        ?: throw IOException("no answer from the engine screen")
+                    val greeting = if (opening.kind == RoomKind.TEXT) JSONObject(opening.bytes.utf8()) else null
+                    if (greeting?.optString("type") != "hello") {
+                        throw IOException(greeting?.optString("reason", "invalid screen greeting") ?: "invalid screen greeting")
+                    }
+                    val hello = Hello(
+                        width = greeting.optInt("width"),
+                        height = greeting.optInt("height"),
+                        fps = greeting.optInt("fps"),
+                        tile = greeting.optInt("tile"),
+                        quality = greeting.optInt("quality"),
+                        sharedMemory = greeting.optBoolean("shm"),
+                        codec = greeting.optString("codec", "jpeg"),
+                    )
+                    synchronized(this) {
+                        coroutine.ensureActive()
+                        drainEvents()
+                        cursorRole = ROLE_POINTER
+                        _state.value = State.OPEN
+                        events.trySend(Event.Ready(hello))
+                    }
+                    opened = true
+                    readFrames(link, hello)
+                    synchronized(this) {
+                        coroutine.ensureActive()
+                        events.trySend(Event.Closed)
+                    }
+                } finally {
+                    link.close()
+                    synchronized(this) { if (socket === link) socket = null }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                synchronized(this) {
+                    coroutine.ensureActive()
+                    events.trySend(Event.Failed(e.message ?: "the screen link failed"))
+                }
+            }
+            synchronized(this) {
+                coroutine.ensureActive()
                 _state.value = State.CONNECTING
-                events.trySend(Event.Failed("the engine refused a screen ticket"))
-                delay(jitteredBackoff(backoff, kotlin.random.Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_RETRY_MS)
-                continue
             }
-            // The size, rate and quality the reader chose travel on the dial as
-            // well as in settings, so a redial lands on the same picture the
-            // dropped one was showing.
-            val link = Link(mine)
-            socket = client.newWebSocket(
-                Request.Builder().url("$endpoint?${queryFor(profile, ticket)}").build(),
-                link,
-            )
-            // The engine answers an upgrade with hello at once. A silent socket
-            // is a dead tunnel, not a slow picture.
-            val answered = withTimeoutOrNull(READY_TIMEOUT_MS) { link.ready.await() }
-            if (answered != true) {
-                if (socket === link.webSocket) socket = null
-                link.stop()
-                if (answered == null) events.trySend(Event.Failed("no answer from the engine"))
-                delay(jitteredBackoff(backoff, kotlin.random.Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_RETRY_MS)
-                continue
-            }
-            // The picture is up. Everything from here is the link dying under a
-            // working screen, which is the case worth retrying immediately.
-            backoff = FIRST_RETRY_MS
-            link.gone.await()
-            if (!isActive || attempt.get() != mine) return
-            _state.value = State.CONNECTING
-            delay(REDIAL_MS)
+            delay(if (opened) REDIAL_MS else jitteredBackoff(backoff, Random.nextDouble()))
+            backoff = if (opened) FIRST_RETRY_MS else minOf(backoff * 2, MAX_RETRY_MS)
         }
     }
 
-    /**
-     * Decodes what the reader hands over, and repairs what cannot be decoded.
-     *
-     * A frame is only sent when part of the screen changed, so anything lost
-     * here — an overflow, a tile that will not decode, a sequence number that
-     * skips — becomes a patch that stays stale until that part of the screen
-     * changes again, which for a still window is never. Each of those cases asks
-     * for a whole frame instead of failing quietly.
-     */
-    private suspend fun drain() {
+    /** Credits bound the incoming queue while this reader decodes a frame. */
+    private suspend fun readFrames(link: RoomSocket, hello: Hello) {
+        val coroutine = currentCoroutineContext()
         var expected = -1L
-        for (bytes in inbox) {
-            backlog.decrementAndGet()
-            // A backlog means frames are arriving faster than they can be drawn.
-            // Skipping to the newest is better than working through a queue of
-            // pictures nobody will see, but the tiles that were skipped are holes,
-            // so a whole frame is asked for after the skip.
-            if (inbox.tryReceive().isSuccess) {
-                // Discard everything queued behind this frame.
-                while (inbox.tryReceive().isSuccess) backlog.decrementAndGet()
-                requestKeyframe()
+        while (true) {
+            val message = link.receive() ?: return
+            if (message.kind == RoomKind.TEXT) {
+                val parsed = JSONObject(message.bytes.utf8())
+                when (parsed.optString("type")) {
+                    "cursor" -> synchronized(this) {
+                        coroutine.ensureActive()
+                        cursorRole = parsed.optString("role", ROLE_POINTER)
+                        events.trySend(Event.Cursor(cursorRole))
+                    }
+                    "error" -> throw IOException(parsed.optString("reason", "no screen"))
+                }
+                continue
             }
-            val frame = decode(bytes) ?: continue
-            val seq = frameSeq(frame)
-            // A skip in the counter means a frame never arrived: the tiles it
-            // carried are still wrong on screen, and nothing will resend them
-            // until they change again.
-            if (expected >= 0 && seq != expected) requestKeyframe()
-            expected = seq + 1
-            if (!events.trySend(frame).isSuccess) {
-                // The consumer is behind; the tile is dropped, so ask for the
-                // frame again rather than leaving the screen half-updated.
-                requestKeyframe()
+            val frame = decodeFrame(message.bytes.toByteArray(), hello)
+            synchronized(this) {
+                coroutine.ensureActive()
+                if (frame != null) {
+                    val seq = frameSeq(frame)
+                    if (expected >= 0 && seq != expected) requestKeyframe()
+                    expected = seq + 1
+                }
+                if (frame == null || !events.trySend(frame).isSuccess) requestKeyframe()
             }
         }
     }
@@ -349,18 +318,18 @@ class ScreenSocket(
         else -> -1L
     }
 
+    @Synchronized
     fun close() {
-        // First: nothing this link's listeners do from here is wanted, and a
-        // redial loop still waiting must not open another socket behind us.
-        attempt.incrementAndGet()
-        socket?.close(1000, "leaving the screen")
-        socket = null
         job?.cancel()
         job = null
-        decoder?.cancel()
-        decoder = null
-        inbox.trySend(ByteArray(0))
+        socket?.close()
+        socket = null
+        drainEvents()
         _state.value = State.CLOSED
+    }
+
+    private fun drainEvents() {
+        while (events.tryReceive().isSuccess) { /* The previous view has ended. */ }
     }
 
     /** Pointer moved. Coordinates are in the captured screen's pixels. */
@@ -500,146 +469,6 @@ class ScreenSocket(
         socket?.send(text)
     }
 
-    private suspend fun ticketFor(baseUrl: String): String? = withContext(Dispatchers.IO) {
-        // The ticket request authenticates with the Engine session, like every
-        // other transport: the caller's token is resolved the same way the
-        // terminal resolves it, so a renewal is transparent here too.
-        val auth = runCatching {
-            val config = settings.current()
-            clientToken.get(config, settings)
-        }.getOrNull() ?: return@withContext null
-        val url = "${baseUrl.trimEnd('/')}/api/screen/ticket"
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $auth")
-            .post(okhttp3.RequestBody.create(null, ByteArray(0)))
-            .build()
-        runCatching {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                val body = response.body?.string().orEmpty()
-                JSONObject(body).optString("ticket").ifBlank { null }
-            }
-        }.getOrNull()
-    }
-
-    /**
-     * One dial, and the two moments the loop waits for: it opened, and it went
-     * away.
-     *
-     * [ready] says the engine answered with hello, which is the difference
-     * between "the tunnel is dead" (retry slowly) and "the picture stopped"
-     * (retry at once). [gone] is released however the link ends, including by
-     * this class, so a loop waiting on it never waits for a socket that is
-     * already closed.
-     */
-    private inner class Link(private val mine: Int) : WebSocketListener() {
-        val ready = CompletableDeferred<Boolean>()
-        val gone = CompletableDeferred<Unit>()
-        @Volatile var webSocket: WebSocket? = null
-
-        /** Whether this dial is still the one the caller is waiting for. */
-        private fun stale(): Boolean = attempt.get() != mine
-
-        fun stop() {
-            webSocket?.cancel()
-            ready.complete(false)
-            gone.complete(Unit)
-        }
-
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            this.webSocket = webSocket
-            if (stale()) return
-            _state.value = State.OPEN
-        }
-
-        override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-            if (stale()) return
-            // A binary message is either a tile frame or a video frame, and which
-            // one is told by the header inside it — not by the connection, because
-            // the codec can change while it is open. Handed on undecoded: the
-            // reader thread's job is to keep reading.
-            inbox.trySend(bytes.toByteArray())
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            if (stale()) return
-            val parsed = runCatching { JSONObject(text) }.getOrNull() ?: return
-            when (parsed.optString("type")) {
-                "hello" -> {
-                    val greeting = Hello(
-                        width = parsed.optInt("width"),
-                        height = parsed.optInt("height"),
-                        fps = parsed.optInt("fps"),
-                        tile = parsed.optInt("tile"),
-                        quality = parsed.optInt("quality"),
-                        sharedMemory = parsed.optBoolean("shm"),
-                        codec = parsed.optString("codec", "jpeg"),
-                    )
-                    hello = greeting
-                    ready.complete(true)
-                    events.trySend(Event.Ready(greeting))
-                }
-                "cursor" -> {
-                    // Only the role is taken. The shape itself is the machine's
-                    // bitmap, and a bitmap arrives with the place the pointer was
-                    // at when the shape *changed* — a place frozen at the last
-                    // change, which the app would then have to draw at a place of
-                    // its own. The pane draws its own arrow and its own I-beam,
-                    // so all it needs to know is which of the two belongs here.
-                    cursorRole = parsed.optString("role", ROLE_POINTER)
-                    events.trySend(Event.Cursor(cursorRole))
-                }
-                "error" -> {
-                    // The engine has nothing to show, and says why once before
-                    // it hangs up. That is not a picture that stopped: it is a
-                    // refusal, and the loop's next try is worth waiting for.
-                    ready.complete(false)
-                    events.trySend(Event.Failed(parsed.optString("reason", "no screen")))
-                }
-            }
-        }
-
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (stale()) return
-            _state.value = State.CLOSED
-            // A refusal before hello is the loop's to handle; after hello the
-            // picture was real and its loss is worth saying out loud.
-            ready.complete(false)
-            events.trySend(Event.Failed(t.message ?: "the screen link failed"))
-            gone.complete(Unit)
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            // OkHttp waits for our reply before it calls onClosed and the dial loop can retry.
-            webSocket.close(1000, null)
-        }
-
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (stale()) return
-            _state.value = State.CLOSED
-            ready.complete(false)
-            events.trySend(Event.Closed)
-            gone.complete(Unit)
-        }
-    }
-
-    /**
-     * Walks a frame: `u32` header length, the header JSON, `u32` tile count, and
-     * then each tile as `u16 col, u16 row, u16 width, u16 height, u32 length` and
-     * its JPEG.
-     *
-     * Returns null for a message that is not a frame, so the caller can ignore
-     * it rather than showing a broken picture.
-     */
-    private fun decode(bytes: ByteArray): Event? {
-        val frame = decodeFrame(bytes, hello)
-        // A frame that could not be read whole is a set of tiles that will never
-        // arrive on their own; only a whole frame fills them.
-        if (frame == null) requestKeyframe()
-        return frame
-    }
-
     /**
      * Where a client is asked to set the picture; all optional.
      *
@@ -766,21 +595,14 @@ class ScreenSocket(
 
         private const val MAX_RETRY_MS = 15_000L
 
-        /**
-         * The query a dial carries.
-         *
-         * Shared with the tests on purpose: the engine reads these parameters
-         * off the upgrade — it used to ignore them — so what the app puts here is
-         * the picture it actually gets.
-         */
-        internal fun queryFor(profile: Profile, ticket: String): String = buildString {
-            append("ticket=").append(java.net.URLEncoder.encode(ticket, "UTF-8"))
-            profile.width?.let { append("&width=").append(it) }
-            profile.height?.let { append("&height=").append(it) }
-            profile.fps?.let { append("&fps=").append(it) }
-            profile.quality?.let { append("&quality=").append(it) }
-            profile.codec?.let { append("&codec=").append(it) }
-        }
+        /** The picture parameters carried by the screen stream's open packet. */
+        internal fun queryFor(profile: Profile): String = buildList {
+            profile.width?.let { add("width=$it") }
+            profile.height?.let { add("height=$it") }
+            profile.fps?.let { add("fps=$it") }
+            profile.quality?.let { add("quality=$it") }
+            profile.codec?.let { add("codec=${URLEncoder.encode(it, "UTF-8")}") }
+        }.joinToString("&")
 
         /**
          * The engine's own default, used only if a frame arrives before `hello`
@@ -797,42 +619,5 @@ class ScreenSocket(
          */
         internal fun decodeForTest(bytes: ByteArray): Event? = decodeFrame(bytes, null)
 
-        /**
-         * Its own client, like the terminal and the history API: a screen link
-         * that is being torn down must not take anyone else's calls with it, and
-         * one client shared by everything makes that harder than it is worth.
-         *
-         * The read timeout is generous on purpose — a still screen sends nothing
-         * at all, which looks exactly like a stalled socket to a timeout that
-         * expects a heartbeat.
-         */
-        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .dns(ReachableDns)
-            .readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .pingInterval(20, java.util.concurrent.TimeUnit.SECONDS)
-            .build()
-
-        /**
-         * Maps an engine address to the screen socket.
-         *
-         * Same rule as the terminal: keep whatever path prefix the endpoint
-         * carries, because an install behind the console's proxy is reached at
-         * `/engine` and its socket lives at `/engine/api/screen`.
-         */
-        fun urlFor(baseUrl: String): String {
-            val clean = baseUrl.trim().trimEnd('/')
-            val at = clean.indexOf("://")
-            if (at <= 0) return ""
-            val scheme = when (clean.substring(0, at).lowercase()) {
-                "http", "ws" -> "ws"
-                "https", "wss" -> "wss"
-                else -> return ""
-            }
-            val host = clean.substring(at + 3).substringBefore('/')
-            if (host.isBlank()) return ""
-            val rest = clean.substring(at + 3).substringAfter('/', "")
-            val prefix = if (rest.isBlank()) "" else "/" + rest.trim('/')
-            return "$scheme://$host$prefix/api/screen"
-        }
     }
 }

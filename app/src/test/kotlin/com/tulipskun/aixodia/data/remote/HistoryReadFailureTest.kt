@@ -2,17 +2,13 @@ package com.tulipskun.aixodia.data.remote
 
 import com.tulipskun.aixodia.ConnConfig
 import com.tulipskun.aixodia.SettingsStore
-import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
-import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,8 +20,7 @@ import org.mockito.kotlin.whenever
 /** A real history reader, with only the Engine transport mocked. */
 class HistoryReadFailureTest {
     private val settings: SettingsStore = mock()
-    private val client: OkHttpClient = mock()
-    private val call: Call = mock()
+    private val requests: EngineRequests = mock()
 
     private fun assertOriginalFailure(expected: Exception, actual: Throwable?) {
         // withContext may copy an exception to recover its coroutine stack.
@@ -36,13 +31,12 @@ class HistoryReadFailureTest {
 
     private suspend fun api(code: Int = 200, body: String = "{}", url: String = "https://daemon.test"): HistoryApi {
         whenever(settings.current()).thenReturn(ConnConfig("", url, "", "", "", "A", sessionToken = "test-token"))
-        whenever(client.newCall(any())).thenReturn(call)
-        whenever(call.execute()).thenAnswer {
-            Response.Builder().request(Request.Builder().url("https://daemon.test").build())
+        whenever(requests.execute(any(), any())).doSuspendableAnswer { invocation ->
+            Response.Builder().request(invocation.getArgument<Request>(1))
                 .protocol(Protocol.HTTP_1_1).code(code).message("test response")
                 .body(body.toResponseBody("application/json".toMediaType())).build()
         }
-        return HistoryApi(settings, client = client)
+        return HistoryApi(settings, requests)
     }
 
     @Test
@@ -55,7 +49,7 @@ class HistoryReadFailureTest {
     fun `a cancelled daemon read never starts the D1 fallback`() = runTest {
         val api = api()
         val cancelled = CancellationException("left the chat")
-        whenever(call.execute()).thenThrow(cancelled)
+        whenever(requests.execute(any(), any())).doSuspendableAnswer { throw cancelled }
         assertOriginalFailure(cancelled, runCatching { api.turns("A", 100, 60) }.exceptionOrNull())
     }
 

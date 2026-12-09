@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
                         // and the view model that the panes beside it share.
                         else -> ChatScreen(
                             repo = c.repo, settings = c.settings, history = c.historyApi,
-                            socket = c.chat, discovery = c.discovery, engines = c.engines,
+                            socket = c.chat, room = c.room, discovery = c.discovery, engines = c.engines,
                             nav = nav,
                         )
                     }
@@ -165,10 +165,7 @@ class MainActivity : ComponentActivity() {
             0L
         }
         backgroundedAt = 0L
-        // The SSE stream is not replayed by a connection Android froze while
-        // the app was away, and a long background trip may also mean the
-        // daemon was replaced. Reconnect deliberately; the transport resumes at
-        // its last sequence number.
+        // Reconnect wakes any waiting reader and reuses the room if it is still up.
         if (c.chat.state.value != com.tulipskun.aixodia.data.remote.ConnState.ONLINE || away >= 30_000L) {
             c.chat.reconnect()
         }

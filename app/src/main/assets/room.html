@@ -1,0 +1,138 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<script>
+'use strict';
+
+const peers = new Map();
+const iceServers = [{urls: 'stun:stun.l.google.com:19302'}];
+const maxPacket = 16 * 1024 + 14;
+const maxBuffered = 1024 * 1024;
+const emit = message => RoomBridge.post(JSON.stringify(message));
+
+function report(peer, type, fields = {}) {
+    if (peers.get(peer.ch) === peer) emit({type, ch: peer.ch, attempt: peer.attempt, ...fields});
+}
+
+function stop(peer, notify) {
+    if (peers.get(peer.ch) !== peer) return;
+    if (notify) report(peer, 'down');
+    peers.delete(peer.ch);
+    clearInterval(peer.timer);
+    peer.pc.close();
+}
+
+function send(peer, message) {
+    if (peer.dc.readyState !== 'open' || peer.dc.bufferedAmount > maxBuffered) {
+        throw new Error('DataChannel cannot send');
+    }
+    peer.dc.send(message);
+}
+
+function probe(peer) {
+    if (peer.awaitingEcho) {
+        if (performance.now() - peer.sentAt >= 6000) stop(peer, true);
+        return;
+    }
+    try {
+        peer.sentAt = performance.now();
+        peer.awaitingEcho = true;
+        send(peer, `probe:${++peer.nonce}`);
+    } catch (error) {
+        stop(peer, true);
+    }
+}
+
+function receive(peer, message) {
+    try {
+        if (typeof message === 'string') {
+            if (/^probe:\d+$/.test(message)) {
+                send(peer, `echo:${message.substring(6)}`);
+                peer.echoed = true;
+            } else if (peer.awaitingEcho && message === `echo:${peer.nonce}`) {
+                peer.awaitingEcho = false;
+                report(peer, 'proved');
+            }
+            return;
+        }
+        if (!peer.echoed || message.byteLength > maxPacket) throw new Error('Unexpected room packet');
+        const bytes = btoa(String.fromCharCode(...new Uint8Array(message)));
+        report(peer, 'packet', {bytes});
+    } catch (error) {
+        stop(peer, true);
+    }
+}
+
+async function start(ch, attempt) {
+    const old = peers.get(ch);
+    if (old) stop(old, false);
+    let peer;
+    try {
+        const pc = new RTCPeerConnection({iceServers});
+        peer = {ch, attempt, pc, nonce: 0, remote: [], signaling: Promise.resolve()};
+        peers.set(ch, peer);
+        const dc = pc.createDataChannel(ch, {ordered: true});
+        peer.dc = dc;
+        dc.binaryType = 'arraybuffer';
+        dc.onopen = () => {
+            if (peers.get(ch) !== peer) return;
+            peer.timer = setInterval(() => probe(peer), 2000);
+            probe(peer);
+        };
+        dc.onclose = dc.onerror = () => stop(peer, true);
+        dc.onmessage = event => receive(peer, event.data);
+        pc.onconnectionstatechange = () => {
+            if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) stop(peer, true);
+        };
+        const local = [];
+        let offered = false;
+        pc.onicecandidate = event => {
+            if (!event.candidate) return;
+            const candidate = event.candidate.toJSON();
+            if (offered) report(peer, 'ice', {candidate});
+            else local.push(candidate);
+        };
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        report(peer, 'offer', {sdp: offer.sdp});
+        offered = true;
+        for (const candidate of local) report(peer, 'ice', {candidate});
+    } catch (error) {
+        if (peer) stop(peer, true);
+        else emit({type: 'down', ch, attempt});
+    }
+}
+
+window.room = command => {
+    const {type, ch, attempt} = command;
+    if (type === 'start') {
+        start(ch, attempt);
+        return;
+    }
+    const peer = peers.get(ch);
+    if (!peer || peer.attempt !== attempt) return;
+    if (type === 'down') {
+        stop(peer, false);
+    } else if (type === 'packet') {
+        try {
+            send(peer, Uint8Array.from(atob(command.bytes), char => char.charCodeAt(0)));
+        } catch (error) {
+            stop(peer, true);
+        }
+    } else {
+        peer.signaling = peer.signaling.then(async () => {
+            if (peers.get(ch) !== peer) return;
+            if (type === 'answer') {
+                await peer.pc.setRemoteDescription({type: 'answer', sdp: command.sdp});
+                for (const candidate of peer.remote) await peer.pc.addIceCandidate(candidate);
+                peer.remote.length = 0;
+            } else if (type === 'ice') {
+                if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(command.candidate);
+                else peer.remote.push(command.candidate);
+            }
+        }).catch(() => stop(peer, true));
+    }
+};
+
+emit({type: typeof RTCPeerConnection === 'function' ? 'bridge' : 'unavailable'});
+</script>

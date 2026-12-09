@@ -6,40 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The terminal is spoken to in two directions and neither can be tried on a
- * device here: the address it dials, and the three control frames the engine
- * sends. Both are pure, so both are checked here.
+ * Control messages shared with the Engine's terminal stream.
  */
 class TerminalSocketTest {
-
-    @Test
-    fun terminalUrlKeepsTheTunnelAndSwapsThePath() {
-        // A bind-mounted install is reached through the console's proxy, so the
-        // prefix is part of the address: /ws becomes /ws/terminal, not /terminal.
-        assertEquals(
-            "wss://flat-clip.trycloudflare.com/ws/terminal",
-            TerminalSocket.terminalUrlFor("wss://flat-clip.trycloudflare.com/ws"),
-        )
-        assertEquals(
-            "wss://host/engine/terminal",
-            TerminalSocket.terminalUrlFor("https://host/engine"),
-        )
-        // Discovery hands over an https endpoint before it becomes a socket URL;
-        // the terminal has to read it the same way the chat does.
-        assertEquals("wss://host/terminal", TerminalSocket.terminalUrlFor("https://host"))
-        assertEquals("ws://127.0.0.1:8787/terminal", TerminalSocket.terminalUrlFor("http://127.0.0.1:8787"))
-        // A trailing slash is the same endpoint: the prefix is kept, minus the slash.
-        assertEquals("wss://host/ws/terminal", TerminalSocket.terminalUrlFor("wss://host/ws/"))
-    }
-
-    @Test
-    fun terminalUrlRefusesWhatIsNotAnAddress() {
-        assertEquals("", TerminalSocket.terminalUrlFor(""))
-        assertEquals("", TerminalSocket.terminalUrlFor("   "))
-        assertEquals("", TerminalSocket.terminalUrlFor("host.trycloudflare.com"))
-        assertEquals("", TerminalSocket.terminalUrlFor("ftp://host"))
-        assertEquals("", TerminalSocket.terminalUrlFor("wss://"))
-    }
 
     @Test
     fun readyFrameCarriesTheShellAndItsSize() {

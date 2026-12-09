@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -160,6 +161,10 @@ class SettingsStore(private val ctx: Context) {
 
     val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
     val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
+    internal val roomSessionFlow = ctx.ds.data
+        .map { (it[daemonUrl] ?: DEFAULT_DAEMON_URL) to it[sessionToken].orEmpty() }
+        .distinctUntilChanged()
+        .map { (base, sealed) -> base to TokenCipher.open(sealed) }
     val sessionFlow: Flow<String> = ctx.ds.data.map { it[sessionId] ?: "" }
     /** The folder the file manager opens on: where the reader last was. */
     val filesPathFlow: Flow<String> = ctx.ds.data.map { it[filesPath]?.takeIf(String::isNotBlank) ?: "/" }

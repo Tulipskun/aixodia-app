@@ -124,6 +124,7 @@ import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.ConnState
 import com.tulipskun.aixodia.data.remote.DaemonDiscovery
 import com.tulipskun.aixodia.data.remote.HistoryApi
+import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.TerminalSocket
 import com.tulipskun.aixodia.data.repo.ChatRepository
 import com.tulipskun.aixodia.ui.chat.ChatViewModel.LiveBlock
@@ -181,6 +182,7 @@ fun ChatScreen(
     settings: SettingsStore,
     history: HistoryApi,
     socket: ChatTransport,
+    room: RoomClient,
     discovery: DaemonDiscovery? = null,
     clientToken: ClientToken = ClientToken.shared,
     engines: com.tulipskun.aixodia.data.remote.EngineDirectory? = null,
@@ -218,12 +220,12 @@ fun ChatScreen(
     // history is saved, and so does leaving a pane for the drawer beside it.
 
     // The terminal's sockets, tabs and grids belong to this screen, not to the
-    // visible window. Back only hides the window: every WebSocket stays
+    // visible window. Back only hides the window: every tab stays
     // attached and every emulator keeps its screen, so returning to the
     // terminal lands on the same tab with the same scrollback instead of
     // redialing or starting a new shell. A shell is ended from the drawer, one
     // tab at a time, by holding the row that names it.
-    val terminalSocket = remember(settings, history, clientToken) { TerminalSocket(settings, history, clientToken) }
+    val terminalSocket = remember(settings, history, room, clientToken) { TerminalSocket(settings, history, room, clientToken) }
     val terminalUi = remember(terminalSocket) { TerminalUiState(terminalSocket) }
     val terminalSessions by terminalSocket.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
     val terminalContext = LocalContext.current
@@ -256,7 +258,7 @@ fun ChatScreen(
     // worth looking at even from an install whose own settings are not set up,
     // and this page only ever asks the daemon what it is doing.
     if (nav.current == Place.Files) {
-        FilesScreen(settings = settings, clientToken = clientToken, onBack = { nav.back() })
+        FilesScreen(settings = settings, room = room, clientToken = clientToken, onBack = { nav.back() })
         return
     }
 
@@ -286,7 +288,7 @@ fun ChatScreen(
         // The socket belongs to this branch: a screen nobody is looking at is a
         // socket the engine has to keep encoding for, so it is closed on the way
         // out rather than kept warm like the terminal's.
-        val screenSocket = remember(settings, clientToken) { ScreenSocket(settings, clientToken) }
+        val screenSocket = remember(settings, room, clientToken) { ScreenSocket(settings, room, clientToken) }
         ScreenPanel(
             socket = screenSocket,
             baseUrl = daemonUrl,
@@ -299,7 +301,7 @@ fun ChatScreen(
     if (nav.current == Place.Terminal) {
         // The socket and the per-tab emulators were created above and outlive
         // this branch. Leaving the window only hides it; the shells stay on the
-        // engine and every tab's WebSocket stays attached for the trip back.
+        // engine and every tab's stream stays attached for the trip back.
         //
         // Back leaves for the engine list — the terminal is opened from a card,
         // so that is the screen behind it. Leaving only hides the window; the

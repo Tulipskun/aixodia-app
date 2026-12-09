@@ -1,42 +1,37 @@
 package com.tulipskun.aixodia.data.remote
 
-import android.os.SystemClock
 import android.util.Log
+import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalModes
-import java.net.URLEncoder
-import java.time.Duration
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import kotlin.random.Random
 
 private const val TAG = "TerminalSocket"
 
-/** The gap between connection attempts. Discovery polls every 30s, so this covers it. */
+/** The first interval between connection attempts. */
 private const val RETRY_MS = 1_500L
 
 /** How long a retry curve is allowed to grow to. */
@@ -50,30 +45,9 @@ private const val MAX_BACKOFF_MS = 10_000L
 private const val LONG_SESSION_MS = 10_000L
 
 /**
- * How long a freshly opened socket may stay silent before it is treated as
- * dead. The engine answers an open with ready (or error) at once; no answer
- * means the tunnel or the engine did not deliver the upgrade, and dialing again
- * with a fresh ticket is the only way out.
+ * How long to wait for the Engine to acknowledge an open terminal stream.
  */
 private const val READY_TIMEOUT = 10_000L
-
-/**
- * How often a dialing terminal re-reads the daemon address itself. Discovery
- * polls every 30s, but an engine redeploy replaces the quick-tunnel URL and the
- * app may still be holding the old one when the window opens.
- */
-private const val DAEMON_RECHECK_MS = 30_000L
-
-/**
- * How long the app may be off screen before its terminal sockets are re-dialed on
- * the way back. Android freezes a backgrounded process, socket included: the
- * WebSocket underneath a tab can be dead for minutes while OkHttp still reports
- * it open, and nothing in the app ever asks it again — pings need a running
- * process too. A tab left in that state is a shell the user cannot type into and
- * cannot get back to, which reads as a session that failed to reconnect. Re-dialing
- * attaches the same session id to the same shell; the engine replays the screen.
- */
-private const val REATTACH_AFTER_MS = 30_000L
 
 /** Where the terminal window stands, for the header line. */
 enum class TermState { CLOSED, CONNECTING, OPEN, ENDED }
@@ -104,47 +78,29 @@ sealed interface TermEvent {
 data class TabEvent(val sessionId: String, val event: TermEvent)
 
 /**
- * The terminal's tabs, each carried by its own WebSocket to the engine's
- * `/terminal` endpoint.
+ * The terminal's tabs, each carried by a logical stream on the shared room.
  *
  * A tab is a shell on the engine, keyed by the persisted session id. All live
  * tabs stay attached for as long as this socket is owned by the chat screen:
  * switching a tab only changes which emulator is on screen, it never hangs up
  * and redials. Leaving the terminal for the chat only hides the window, so the
  * same tabs and streams are still there when it is shown again. The app itself
- * still draws every cell with its own [TerminalEmulator]; there is no WebView
- * and no JavaScript terminal.
+ * draws every cell with its own terminal emulator.
  *
- * The socket is authenticated with a single-use, short-lived ticket fetched
- * over the normal authenticated HTTP path, so the long-lived API token never
- * appears in a URL. Closing the terminal's tabs (or the process going away)
- * hangs up the streams; the shells themselves stay on the engine in a holder of
- * their own, which outlives the engine, so the next attach lands on the same
- * shell and gets the screen replayed.
+ * Detaching the streams leaves the shells in their Engine holders. Reopening
+ * the room reattaches by shell id and receives the shell's screen replay.
  */
 class TerminalSocket(
     private val settings: SettingsStore,
     private val history: HistoryApi,
+    private val room: RoomClient,
     private val clientToken: ClientToken = ClientToken.passThrough,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
-        .dns(ReachableDns)
-        // A ping every twenty seconds notices a tunnel edge that stopped
-        // forwarding, without tearing down an idle but healthy shell.
-        .pingInterval(Duration.ofSeconds(20))
-        .connectTimeout(Duration.ofSeconds(10))
-        .readTimeout(Duration.ZERO)
-        .build()
 
     // The initial dial and the periodic refresh both reconcile the tab list.
     // Serializing them keeps an older answer from overwriting a newer one.
     private val sessionSync = Mutex()
-
-    // Every tab dials at once, but rediscovering the daemon address is one job.
-    private val addressSync = Mutex()
-    @Volatile
-    private var lastAddressCheck = 0L
 
     private val _state = MutableStateFlow(TermState.CLOSED)
     val state: StateFlow<TermState> = _state
@@ -207,12 +163,9 @@ class TerminalSocket(
     private var wanted = false
 
     // Whether the app is on screen. Backgrounding only stops the periodic tab
-    // list poll; the foreground-service-held WebSockets stay attached.
+    // list poll; the foreground service keeps the streams attached.
     @Volatile
     private var appVisible = true
-
-    /** When the app last went off screen; 0 while it is on it. */
-    private var hiddenAt = 0L
 
     // Whether an empty tab list should start a fresh shell. Opening the window
     // (and losing every shell) does; closing the last tab on purpose does not,
@@ -279,23 +232,10 @@ class TerminalSocket(
             while (!syncSessions()) {
                 if (!wanted) return@launch
                 _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
-                refreshDaemonAddressIfDue()
                 delay(RETRY_MS)
             }
             if (!wanted) return@launch
             reconcileLinks()
-        }
-    }
-
-    /**
-     * Re-dials every tab now, without waiting for the current links to fail.
-     * Used when the app returns to the foreground after a long absence, or when
-     * discovery has just moved the engine address.
-     */
-    fun reconnect() {
-        if (!wanted) return
-        synchronized(this) {
-            links.values.forEach { if (it.state.value != TermState.ENDED) it.reconnect() }
         }
     }
 
@@ -317,27 +257,16 @@ class TerminalSocket(
 
     /**
      * The activity came on or went off screen. Backgrounding must not hang up
-     * anything: the foreground service keeps the process and every tab's
-     * WebSocket alive, so returning to the app is instant. It only stops the
-     * tab-list poll while nobody can see the list.
-     *
-     * A trip long enough for the system to freeze the process is the one case
-     * where the sockets cannot be trusted: they are re-dialed on the way back,
-     * because a frozen socket neither fails nor answers, and a tab stuck in that
-     * state is a shell the user has lost.
+     * anything. It only stops refreshing the tab list while nobody can see it.
      */
+    @Synchronized
     fun setAppVisible(visible: Boolean) {
         appVisible = visible
         if (!visible) {
             refreshJob?.cancel()
             refreshJob = null
-            hiddenAt = SystemClock.elapsedRealtime()
             return
         }
-        val away = if (hiddenAt > 0L) SystemClock.elapsedRealtime() - hiddenAt else 0L
-        hiddenAt = 0L
-        if (!wanted) return
-        if (away >= REATTACH_AFTER_MS) reconnect()
         refreshSessions()
     }
 
@@ -352,7 +281,7 @@ class TerminalSocket(
     }
 
     /**
-     * Switches the visible tab. The other tabs keep their sockets and emulators
+     * Switches the visible tab. The other tabs keep their streams and emulators
      * alive; this never hangs up or replays the tab being left.
      */
     @Synchronized
@@ -406,9 +335,6 @@ class TerminalSocket(
             activeLink == null && _activeSessionId.value == id
         }
         if (link != null) {
-            // End the shell, not just the stream. The control frame goes out
-            // before the socket is closed.
-            link.sendClose()
             dropLink(link, kill = true)
         } else {
             // Listed but never attached (the engine has not answered yet): there
@@ -561,7 +487,7 @@ class TerminalSocket(
             }
 
             // A closed shell can still be listed by the engine for a moment
-            // (the control frame and the DELETE are in flight). Keeping it out
+            // (the DELETE is still in flight). Keeping it out
             // of the tab list is what stops a closed tab from reattaching; the
             // tombstone is dropped as soon as the engine agrees it is gone.
             val (done, stillListed) = splitClosed(ids.toSet(), closingIds.toSet())
@@ -612,7 +538,7 @@ class TerminalSocket(
         // coming back with the next list, or after the app is restarted. Laid
         // off the caller: a dial must not wait on shells that are on their way
         // out, and the next poll retries whatever a slow DELETE left behind.
-        owed.forEach { id -> scope.launch { runCatching { history.closeTerminal(id) } } }
+        owed.forEach { id -> scope.launch { history.closeTerminal(id) } }
         return true
     }
 
@@ -752,7 +678,7 @@ class TerminalSocket(
                 // have ended would otherwise come back as a tab after the next
                 // list — or after the next launch.
                 settings.addTerminalClosedId(id)
-                runCatching { history.closeTerminal(id) }
+                history.closeTerminal(id)
             }
         }
     }
@@ -762,7 +688,7 @@ class TerminalSocket(
     // =======================================================================
 
     /**
-     * One shell and its WebSocket. Output goes to a channel that survives
+     * One shell and its room stream. Output goes to a channel that survives
      * reconnects; the panel owns the emulator that drains it.
      */
     private inner class TabLink(var id: String) {
@@ -779,14 +705,9 @@ class TerminalSocket(
         @Volatile
         var lastEvent: TermEvent? = null
         @Volatile
-        var closing = false
-        @Volatile
-        var wanted = false
-        @Volatile
-        var socket: WebSocket? = null
+        var socket: RoomSocket? = null
 
         private var job: Job? = null
-        val connection = AtomicInteger(0)
 
         fun setState(next: TermState) {
             if (_state.value == next) return
@@ -794,19 +715,7 @@ class TerminalSocket(
             onLinkChanged(this)
         }
 
-        fun updateDetail(next: String) {
-            detail = next
-            onLinkChanged(this)
-        }
-
-        fun updateError(next: Int) {
-            error = next
-            onLinkChanged(this)
-        }
-
         fun open() {
-            wanted = true
-            closing = false
             job?.cancel()
             closeSocket()
             _state.value = TermState.CONNECTING
@@ -814,14 +723,7 @@ class TerminalSocket(
             job = scope.launch { dialLink(this@TabLink) }
         }
 
-        fun reconnect() {
-            if (!wanted) return
-            open()
-        }
-
         fun pause() {
-            wanted = false
-            closing = true
             job?.cancel()
             job = null
             closeSocket()
@@ -829,14 +731,9 @@ class TerminalSocket(
             onLinkChanged(this)
         }
 
-        fun closeSocket() {
-            // Invalidate every callback from the socket being replaced before
-            // it is closed; a late onClosed must not finish the next attempt's
-            // deferreds.
-            connection.incrementAndGet()
-            val old = socket
+        private fun closeSocket() {
+            socket?.close()
             socket = null
-            old?.close(1000, "client closed")
         }
 
         fun send(bytes: ByteArray): Boolean {
@@ -850,233 +747,89 @@ class TerminalSocket(
             val ws = socket ?: return false
             return ws.send(resizeFrame(cols, rows))
         }
-
-        fun sendClose() {
-            socket?.send("""{"type":"close"}""")
-        }
     }
 
     private suspend fun dialLink(link: TabLink) {
+        val coroutine = currentCoroutineContext()
         var backoff = RETRY_MS
-        var waitedForSize = 0L
-        while (wanted && link.wanted && !link.closing) {
-            // The view reports its real grid on its first layout, usually a
-            // frame after open(). Let that land before the open frame is sent,
-            // so a reattach does not briefly force the 80x24 placeholder onto
-            // a full-screen program. A view that never measures is not allowed
-            // to hold the terminal hostage.
-            if (pendingSize == null && waitedForSize < 1_000L) {
-                delay(16)
-                waitedForSize += 16
-                continue
-            }
-            refreshDaemonAddressIfDue()
-            val c = try {
-                settings.current()
-            } catch (t: Throwable) {
-                // A read that fails is not "there is no daemon": DataStore can
-                // hiccup. Retry rather than showing a dead end nobody can clear.
-                Log.w(TAG, "settings unreadable", t)
-                link.updateDetail("settings.current() threw: ${t.message}")
-                delay(RETRY_MS)
-                continue
-            }
-            if (c.sessionToken.isBlank()) {
-                // Nothing to connect with: the sign-in gate has not been passed.
-                link.updateError(com.tulipskun.aixodia.R.string.terminal_no_address)
-                link.setState(TermState.CLOSED)
-                link.updateDetail("token blank in settings")
-                return
-            }
-            val base = terminalUrlFor(c.daemonUrl)
-            if (base.isBlank()) {
-                // The token is set but the address is not known yet: the app
-                // opened before discovery found D1. Keep waiting.
-                link.updateDetail("daemon address unknown; waiting for discovery")
-                delay(RETRY_MS)
-                continue
-            }
-
-            val wantedId = link.id
-            // The view usually has a real size by now. A placeholder is only a
-            // fallback for the first frame before Android measures the view.
+        // Give the first layout a chance to report the grid before reattaching
+        // a full-screen program at a different size.
+        withTimeoutOrNull(1_000L) { while (pendingSize == null) delay(16) }
+        while (coroutine.isActive) {
+            var readyAt: Long? = null
             val (cols, rows) = pendingSize ?: (80 to 24)
-            link.updateDetail("opening terminal stream")
-            Log.i(
-                TAG,
-                "dial: id='${wantedId.ifBlank { "<new>" }}' state=${link.state.value} " +
-                    "${cols}x${rows} backoff=${backoff}ms",
-            )
-            val ticket = try {
-                // The ticket request authenticates with the Engine session, like
-                // every other transport.
-                val auth = clientToken.get(c, settings)
-                withTimeoutOrNull(8_000) { history.terminalTicket(auth) }
-            } catch (t: Throwable) {
-                Log.w(TAG, "terminal ticket failed", t)
-                null
-            }
-            if (ticket.isNullOrBlank()) {
-                link.updateDetail("could not get a terminal ticket")
-                delay(jitteredBackoff(backoff, Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
-                continue
-            }
-
-            val opened = CompletableDeferred<Boolean>()
-            val ended = CompletableDeferred<Boolean>()
-            val readySeen = AtomicBoolean(false)
-            val token = link.connection.incrementAndGet()
-            val listener = object : WebSocketListener() {
-                private fun stale(): Boolean = token != link.connection.get()
-
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    Log.i(TAG, "socket open: id='${link.id}' stale=${stale()}")
-                    if (stale()) return
-                    link.updateDetail("connected; waiting for the shell")
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (stale()) return
-                    when (val ev = parseEvent(text)) {
-                        is TermEvent.Ready -> {
-                            readySeen.set(true)
-                            opened.complete(true)
-                            onReady(link, ev)
-                        }
-
-                        is TermEvent.Exit -> {
-                            link.lastEvent = ev
-                            link.setState(TermState.ENDED)
-                            Log.i(TAG, "shell ended on its own: id=${link.id} code=${ev.code}")
-                            _events.trySend(TabEvent(link.id, ev))
-                            opened.complete(true)
-                            ended.complete(true)
-                        }
-
-                        is TermEvent.Failed -> {
-                            link.lastEvent = ev
-                            link.setState(TermState.ENDED)
-                            Log.w(TAG, "engine refused the shell: id=${link.id} ${ev.message}")
-                            _events.trySend(TabEvent(link.id, ev))
-                            opened.complete(true)
-                            ended.complete(true)
-                        }
-
-                        // An unreadable control frame is not worth ending a
-                        // working shell over; the bytes keep flowing either way.
-                        null -> Log.w(TAG, "unreadable control frame: ${text.take(120)}")
+            try {
+                val config = settings.current()
+                if (config.sessionToken.isBlank()) {
+                    synchronized(this) {
+                        coroutine.ensureActive()
+                        link.error = R.string.terminal_no_address
+                        link.detail = "sign in to open a terminal"
+                        link.setState(TermState.CLOSED)
                     }
+                    return
                 }
-
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    if (stale()) return
-                    link.output.trySend(bytes.toByteArray())
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(1000, null)
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    Log.i(TAG, "socket closed: code=$code reason='$reason' stale=${stale()} ready=${readySeen.get()} id='${link.id}'")
-                    if (stale()) return
-                    Log.i(TAG, "socket closed (live): code=$code reason='$reason' ready=${readySeen.get()} id='${link.id}'")
-                    if (readySeen.get()) {
-                        ended.complete(false)
-                    } else {
-                        opened.complete(false)
+                val metadata = JSONObject().put("id", link.id).put("cols", cols).put("rows", rows)
+                val stream = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.TERM, metadata)
+                try {
+                    synchronized(this) {
+                        coroutine.ensureActive()
+                        link.socket = stream
+                        link.detail = "waiting for the shell"
+                        onLinkChanged(link)
                     }
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    Log.w(TAG, "socket failed: ${t.javaClass.simpleName}: ${t.message} stale=${stale()} ready=${readySeen.get()}")
-                    if (stale()) return
-                    Log.w(TAG, "socket failed", t)
-                    link.updateDetail("connection failed: ${t.message.orEmpty()}")
-                    if (readySeen.get()) {
-                        ended.complete(false)
-                    } else {
-                        opened.complete(false)
+                    val opening = withTimeoutOrNull(READY_TIMEOUT) { stream.receive() }
+                        ?: throw IOException("no answer from the terminal")
+                    var message: RoomMessage? = opening
+                    while (message != null) {
+                        val bytes = message.bytes
+                        val event = if (message.kind == RoomKind.TEXT) parseEvent(bytes.utf8()) else null
+                        synchronized(this) {
+                            coroutine.ensureActive()
+                            when (event) {
+                                is TermEvent.Ready -> {
+                                    onReady(link, event)
+                                    readyAt = System.nanoTime()
+                                    sizeToResend(pendingSize, cols, rows)?.let { (latestCols, latestRows) ->
+                                        link.resize(latestCols, latestRows)
+                                    }
+                                }
+                                is TermEvent.Exit, is TermEvent.Failed -> {
+                                    link.lastEvent = event
+                                    link.setState(TermState.ENDED)
+                                    _events.trySend(TabEvent(link.id, checkNotNull(event)))
+                                    return
+                                }
+                                null -> if (message.kind == RoomKind.BINARY) {
+                                    link.output.trySend(bytes.toByteArray())
+                                } else {
+                                    Log.w(TAG, "unreadable terminal frame: ${bytes.utf8().take(120)}")
+                                }
+                            }
+                        }
+                        if (readyAt == null) throw IOException("invalid terminal greeting")
+                        message = stream.receive()
                     }
+                    throw IOException("terminal stream closed")
+                } finally {
+                    stream.close()
+                    synchronized(this) { if (link.socket === stream) link.socket = null }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "terminal ${link.id}: ${e.message}")
+                synchronized(this) {
+                    coroutine.ensureActive()
+                    link.error = if (e is RoomUpgradeException && isAuthFailure(e.status)) R.string.offline_auth else 0
+                    link.detail = e.message.orEmpty()
+                    link.setState(TermState.CONNECTING)
+                    onLinkChanged(link)
                 }
             }
-
-            val url = buildString {
-                append(base)
-                append("?ticket=")
-                append(URLEncoder.encode(ticket, "UTF-8"))
-                if (wantedId.isNotBlank()) {
-                    append("&id=")
-                    append(URLEncoder.encode(wantedId, "UTF-8"))
-                }
-                append("&cols=").append(cols)
-                append("&rows=").append(rows)
-            }
-            val ws = try {
-                client.newWebSocket(Request.Builder().url(url).build(), listener)
-            } catch (t: Throwable) {
-                Log.w(TAG, "could not open terminal socket", t)
-                link.updateDetail("invalid terminal address")
-                delay(jitteredBackoff(backoff, Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
-                continue
-            }
-            link.socket = ws
-
-            // The engine answers an upgrade with ready (or an error frame) at
-            // once. A silent socket is a dead tunnel, not a slow shell.
-            val answered = withTimeoutOrNull(READY_TIMEOUT) { opened.await() }
-            if (answered == null) {
-                link.updateDetail("no answer from the engine; redialing")
-                if (link.socket === ws) {
-                    link.connection.incrementAndGet()
-                    link.socket = null
-                }
-                ws.cancel()
-                delay(RETRY_MS)
-                continue
-            }
-            if (!answered) {
-                // The handshake failed or the socket closed before ready. It
-                // has already reported why; wait a little longer each time.
-                if (link.socket === ws) link.socket = null
-                ws.cancel()
-                delay(jitteredBackoff(backoff, Random.nextDouble()))
-                backoff = minOf(backoff * 2, MAX_BACKOFF_MS)
-                continue
-            }
-
-            // The engine answered. From here the question is not how many times
-            // the dial failed but how long this link held, so the curve is left
-            // where it is and only a session worth the name brings it down.
-            val readyAt = System.currentTimeMillis()
-            // The view can be laid out while the socket handshake is in
-            // flight. Its resize was stored but could not be sent before the
-            // ready frame; now that the shell exists, send the latest size.
-            sizeToResend(pendingSize, cols, rows)?.let { (latestCols, latestRows) ->
-                ws.send(resizeFrame(latestCols, latestRows))
-            }
-            val shellEnded = ended.await()
-            if (link.socket === ws) {
-                // The shell's exit frame does not itself close the WebSocket.
-                // Drop it here instead of leaving an idle socket behind the
-                // "session ended" screen.
-                link.connection.incrementAndGet()
-                link.socket = null
-                ws.close(1000, "shell ended")
-            }
-            if (wanted.not() || !link.wanted || link.closing) return
-            if (shellEnded) return
-            // The link dropped under a window that is still open — the app was
-            // backgrounded, the engine moved, Wi-Fi changed. Reconnect instead
-            // of leaving the tab on a dead connection, at a pace that depends on
-            // what was dropped: see [redialWaits].
-            val (wait, next) = redialWaits(System.currentTimeMillis() - readyAt, backoff)
+            val held = readyAt?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) } ?: 0L
+            val (wait, next) = redialWaits(held, backoff)
             backoff = next
-            link.setState(TermState.CONNECTING)
-            link.updateError(0)
-            link.updateDetail("disconnected; reconnecting")
             delay(jitteredBackoff(wait, Random.nextDouble()))
         }
     }
@@ -1121,56 +874,10 @@ class TerminalSocket(
         while (_events.tryReceive().isSuccess) { /* drop stale events */ }
     }
 
-    /**
-     * Moves the stored address to the live daemon before a tab dials.
-     *
-     * Discovery owns this normally, but its next tick can be up to 30s away
-     * (longer after a failed read). During that gap a terminal opened right
-     * after an engine self-update keeps dialing the dead quick-tunnel host and
-     * looks disconnected.
-     */
-    private suspend fun refreshDaemonAddressIfDue() {
-        if (!addressSync.tryLock()) return
-        try {
-            val now = System.currentTimeMillis()
-            if (now - lastAddressCheck < DAEMON_RECHECK_MS) return
-            lastAddressCheck = now
-            refreshDaemonAddress()
-        } finally {
-            addressSync.unlock()
-        }
-    }
-
-    private suspend fun refreshDaemonAddress(): Boolean {
-        val current = try {
-            settings.current()
-        } catch (t: Throwable) {
-            return false
-        }
-        if (current.sessionToken.isBlank()) return false
-        val node = try {
-            withTimeoutOrNull(5_000) { history.node() }
-        } catch (t: Throwable) {
-            Log.w(TAG, "daemon address refresh failed", t)
-            null
-        } ?: return false
-        val url = node.tunnelUrl.trim().trimEnd('/')
-        if (!node.online || url.isBlank()) return false
-        if (url == current.daemonUrl.trim().trimEnd('/')) return false
-        return try {
-            settings.saveDaemon(url)
-            Log.i(TAG, "daemon moved to $url")
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "could not save the new daemon address", t)
-            false
-        }
-    }
-
     companion object {
         /**
          * Ids the user closed on purpose, until the engine's list stops naming
-         * them. A close is a control frame and a DELETE, not an instant: the
+         * them. A close sends a DELETE, which may still be in flight when the
          * next list poll can still report the shell, and without this the tab
          * came back right after it was closed. It is shared by every socket in
          * the process because the window is rebuilt on reopen, and an id is
@@ -1189,30 +896,6 @@ class TerminalSocket(
             return (closed - owed.toSet()) to owed
         }
 
-        /**
-         * Maps an HTTP(S) daemon address to the dedicated terminal WebSocket.
-         * The old `/ws` room URL is accepted too, so starting points that still
-         * hand one over keep working.
-         */
-        fun terminalUrlFor(wsUrl: String): String {
-            val clean = wsUrl.trim().trimEnd('/')
-            val at = clean.indexOf("://")
-            if (at <= 0) return ""
-            val scheme = when (clean.substring(0, at).lowercase()) {
-                "http", "ws" -> "ws"
-                "https", "wss" -> "wss"
-                else -> return ""
-            }
-            val host = clean.substring(at + 3).substringBefore('/')
-            if (host.isBlank()) return ""
-            // Keep any path prefix the endpoint carries: an install reached through
-            // the console's proxy is https://…/engine, and its socket lives at
-            // /engine/terminal. Dropping the prefix dialled the site root, which
-            // answered 200 with a page where a 101 was expected.
-            val rest = clean.substring(at + 3).substringAfter('/', "")
-            val prefix = if (rest.isBlank()) "" else "/" + rest.trim('/')
-            return "$scheme://$host$prefix/terminal"
-        }
     }
 }
 

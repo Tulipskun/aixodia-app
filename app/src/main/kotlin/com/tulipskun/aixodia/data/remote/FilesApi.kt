@@ -8,14 +8,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import okio.BufferedSink
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 data class RemoteFile(
     val name: String,
@@ -44,27 +44,30 @@ data class RemoteContent(val bytes: ByteArray, val total: Long) {
 class FilesApi(
     private val settings: SettingsStore,
     private val resolver: ContentResolver,
+    private val room: RoomClient,
     private val clientToken: ClientToken = ClientToken.passThrough,
 ) {
-    private val client = OkHttpClient.Builder()
-        .dns(ReachableDns)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(0, TimeUnit.MILLISECONDS)
-        .callTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
-
-    private suspend fun requestBuilder(path: String): Request.Builder {
+    private suspend fun <T> request(
+        path: String,
+        configure: Request.Builder.() -> Unit = {},
+        read: suspend (RoomResponse) -> T,
+    ): T {
         val config = settings.current()
         val base = config.daemonUrl.trim().trimEnd('/')
         if (base.isBlank()) throw IllegalStateException("Daemon URL is not configured")
         if (config.sessionToken.isBlank()) throw IllegalStateException("Sign in to AIxodia first")
-        return Request.Builder()
+        val request = Request.Builder()
             .url(base + path)
             .header(
                 "Authorization",
                 "Bearer " + clientToken.get(config, settings),
             )
+            .apply(configure)
+            .build()
+        return room.exchange(base, request) { response ->
+            if (!response.isSuccessful) failure(response.code, response.text())
+            read(response)
+        }
     }
 
     private fun failure(code: Int, body: String): Nothing {
@@ -76,14 +79,8 @@ class FilesApi(
     }
 
     suspend fun list(path: String): RemoteDirectory = withContext(Dispatchers.IO) {
-        val request = requestBuilder("/api/files?path=" + enc(path))
-            .header("Accept", "application/json")
-            .get()
-            .build()
-        client.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            if (!response.isSuccessful) failure(response.code, raw)
-            val json = JSONObject(raw)
+        request("/api/files?path=" + enc(path), { header("Accept", "application/json") }) { response ->
+            val json = JSONObject(response.text())
             val rows = json.optJSONArray("entries")
             val entries = buildList {
                 if (rows != null) for (i in 0 until rows.length()) {
@@ -141,14 +138,8 @@ class FilesApi(
         }
         val url = "/api/files/upload?path=" + enc(directory) +
             "&name=" + enc(name) + "&overwrite=" + overwrite
-        val request = requestBuilder(url)
-            .header("Content-Type", mime)
-            .post(body)
-            .build()
-        client.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            if (!response.isSuccessful) failure(response.code, raw)
-            JSONObject(raw)
+        request(url, { post(body) }) { response ->
+            JSONObject(response.text())
         }
     }
 
@@ -157,47 +148,34 @@ class FilesApi(
         destination: Uri,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ) = withContext(Dispatchers.IO) {
-        val request = requestBuilder("/api/files/download?path=" + enc(path)).get().build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) failure(response.code, response.body?.string().orEmpty())
-            val body = response.body ?: throw IllegalStateException("Empty download response")
+        request("/api/files/download?path=" + enc(path)) { response ->
             val output = resolver.openOutputStream(destination, "wt")
                 ?: throw IllegalStateException("Cannot open destination")
-            body.byteStream().use { input ->
-                output.use { out ->
-                    val buffer = ByteArray(64 * 1024)
-                    var received = 0L
-                    val total = body.contentLength()
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        out.write(buffer, 0, count)
-                        received += count
-                        onProgress(received, total)
-                    }
-                    out.flush()
+            output.use { out ->
+                var received = 0L
+                val total = response.contentLength
+                while (true) {
+                    val chunk = response.next() ?: break
+                    out.write(chunk.toByteArray())
+                    received += chunk.size
+                    onProgress(received, total)
                 }
+                if (total >= 0 && received != total) throw IOException("Incomplete file download")
+                out.flush()
             }
         }
     }
 
     /** Reads at most `limit` bytes of a file, for the preview screen. */
     suspend fun readLimited(path: String, limit: Int = 1 shl 20): RemoteContent = withContext(Dispatchers.IO) {
-        val request = requestBuilder("/api/files/download?path=" + enc(path)).get().build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) failure(response.code, response.body?.string().orEmpty())
-            val body = response.body ?: throw IllegalStateException("Empty file response")
-            val total = body.contentLength()
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
-            body.byteStream().use { input ->
-                while (out.size() < limit) {
-                    val count = input.read(buffer, 0, minOf(buffer.size, limit - out.size()))
-                    if (count < 0) break
-                    out.write(buffer, 0, count)
-                }
+        request("/api/files/download?path=" + enc(path)) { response ->
+            val out = Buffer()
+            while (out.size < limit) {
+                val chunk = response.next() ?: break
+                val count = minOf(chunk.size, limit - out.size.toInt())
+                out.write(chunk.substring(0, count))
             }
-            RemoteContent(out.toByteArray(), total)
+            RemoteContent(out.readByteArray(), response.contentLength)
         }
     }
 
@@ -220,23 +198,14 @@ class FilesApi(
 
     suspend fun delete(path: String, recursive: Boolean) = withContext(Dispatchers.IO) {
         val url = "/api/files?path=" + enc(path) + "&recursive=" + recursive
-        val request = requestBuilder(url).delete().build()
-        client.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            if (!response.isSuccessful) failure(response.code, raw)
-        }
+        request(url, { delete() }) { it.text() }
     }
 
     private suspend fun mutate(path: String, json: JSONObject, method: String = "POST") =
         withContext(Dispatchers.IO) {
             val media = "application/json; charset=utf-8".toMediaType()
-            val builder = requestBuilder(path)
-            val body = RequestBody.create(media, json.toString())
-            val request = if (method == "PUT") builder.put(body).build() else builder.post(body).build()
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) failure(response.code, raw)
-            }
+            val body = json.toString().toRequestBody(media)
+            request(path, { method(method, body) }) { it.text() }
         }
 
     fun displayName(uri: Uri): String {

@@ -2,18 +2,21 @@ package com.tulipskun.aixodia.data.remote
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Log
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.model.AiOutput
 import com.tulipskun.aixodia.data.model.AttachmentRef
+import java.io.IOException
+import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,72 +27,32 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Call
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
-private const val TAG = "RunSocket"
+private val logger = Logger.getLogger("RunSocket")
 
-/**
- * The run stream sends an SSE keepalive every 15s (`: ping`). Reads are still
- * timed out so a request a dead tunnel never answers cannot hold the turn forever.
- */
+/** The Engine sends a run-stream keepalive every 15s. */
 internal const val STREAM_READ_TIMEOUT_MS = 45_000L
 
 /**
- * How long to wait between polls. A poll that carried events goes straight
- * back for the next slice, so text appears at the cadence it is produced; an
- * empty one waits a beat rather than spending the battery on a silent turn.
- */
-internal const val POLL_HOT_MS = 60L
-internal const val POLL_IDLE_MS = 300L
-
-/**
- * How often a failing dial may go looking for a daemon that moved. A Named Tunnel hostname stays stable, while the endpoint and process version are
- * announced by the Engine. One lookup per backoff step: the step caps at 15s,
- * and a read more often would spend the phone's Cloudflare quota while the daemon
- * is simply down.
- */
-private const val ADDRESS_RECHECK_MS = 15_000L
-
-/**
- * What a failed dial makes of the address the daemon announced: either a new
- * one to adopt, or nothing to go with. A trailing slash is not a different
- * daemon, and a missing configured endpoint must not replace the address already
- * in hand.
- */
-internal fun pickDaemonAddress(currentUrl: String, node: NodeInfo?): String? {
-    val url = node?.tunnelUrl?.trim()?.trimEnd('/') ?: return null
-    if (url.isBlank() || node.online != true) return null
-    if (url == currentUrl.trim().trimEnd('/')) return null
-    return url
-}
-
-/**
- * Chat over POST /api/runs + short polls of GET /api/runs/{id}/events.
- *
- * The daemon also offers a live SSE stream, but Cloudflare Tunnels
- * buffer `text/event-stream` until the origin closes it: through the tunnel a
- * held stream delivered the whole turn in one burst at the end, so the phone
- * showed nothing while it was being written. A poll with the sequence cursor
- * rides an ordinary request/response, which the tunnel passes through, and
- * each answer carries everything produced since the caller's last sequence.
+ * Creates runs and reads their live event bodies on the room's RPC channel.
  *
  * A run is created once, then viewed. Closing the app (or this socket) does not
  * stop the agent: the next [open] finds the remembered run id, asks the daemon
  * for its state, and resumes from the last sequence this process applied. The
  * final rows also land in history, so a missed tail is repaired by the
- * repository's normal D1 refresh.
+ * repository's history refresh.
  */
-class RunSocket(
+class RunSocket internal constructor(
     private val settings: SettingsStore,
-    private val history: HistoryApi,
+    private val room: RoomClient,
     context: Context,
     private val clientToken: ClientToken = ClientToken.passThrough,
+    private val streamReadTimeoutMs: Long = STREAM_READ_TIMEOUT_MS,
 ) : ChatTransport {
     private val app = context.applicationContext
     private val cursor: SharedPreferences =
@@ -103,26 +66,6 @@ class RunSocket(
     private val _frames = MutableSharedFlow<AiOutput>(extraBufferCapacity = 256)
     override val frames: SharedFlow<AiOutput> = _frames.asSharedFlow()
 
-    private val http = OkHttpClient.Builder()
-        .dns(ReachableDns)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
-
-    // A turn's first token can outlast any ordinary HTTP read timeout, but the
-    // daemon's 15s heartbeat cannot, so the read is timed out rather than left
-    // infinite. Left infinite, a stream an idle tunnel had dropped without a
-    // close was never noticed: no `done` frame ever reached the live turn, so
-    // "Sending request to provider…" stayed on screen ticking and every later
-    // send was refused. A timeout is an ordinary stream failure — the state
-    // goes OFFLINE, the backoff below redials from the last applied sequence,
-    // and the reconnect recovers the turn the daemon may still be running.
-    private val streamHttp = http.newBuilder()
-        .readTimeout(STREAM_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .callTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
-
     @Volatile private var session = "default"
     @Volatile private var runSession = ""
     @Volatile private var runId: String? = null
@@ -133,16 +76,25 @@ class RunSocket(
     // the screen settles the turn on, so the answer travels from one to the
     // other instead of being guessed.
     @Volatile private var rowsSynced = true
-    private var streamJob: Job? = null
+    @Volatile private var streamJob: Job? = null
     private var probeJob: Job? = null
-    @Volatile private var currentCall: Call? = null
     // One message that means "dial again now". Conflated, because three signals
     // arriving before a waiting stream wakes up are the same instruction.
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
-    // When a failing dial last went looking for a moved daemon. Not a timer: a
-    // socket that is healthy never reads the row at all.
-    @Volatile private var lastAddressCheck = 0L
+    init {
+        scope.launch {
+            room.state.collect { state ->
+                if (state == ConnState.OFFLINE) synchronized(this@RunSocket) {
+                    if (room.state.value == state && _state.compareAndSet(ConnState.ONLINE, state) &&
+                        streamJob?.isActive != true
+                    ) {
+                        follow(session)
+                    }
+                }
+            }
+        }
+    }
 
     override fun open(sessionId: String, fromSeq: Long) {
         session = sessionId
@@ -150,6 +102,7 @@ class RunSocket(
     }
 
     /** Keeps probing while the engine is unreachable, then resumes this chat. */
+    @Synchronized
     private fun follow(sessionId: String) {
         probeJob?.cancel()
         probeJob = scope.launch {
@@ -168,7 +121,6 @@ class RunSocket(
                 // from zero here would replay deltas into a live turn
                 // that already has them.
                 if (streamJob?.isActive != true) {
-                    terminal = false
                     startStream(current)
                 }
             } else {
@@ -178,11 +130,13 @@ class RunSocket(
         }
     }
 
+    @Synchronized
     override fun switchSession(sessionId: String) {
+        if (sessionId == session) return
         session = sessionId
         // A stream belongs to one chat. Switching views must not turn its
         // frames into deltas for the chat that just opened.
-        currentCall?.cancel()
+        probeJob?.cancel()
         streamJob?.cancel()
         streamJob = null
         runId = null
@@ -208,41 +162,41 @@ class RunSocket(
                     .header("Content-Type", "application/json")
                     .post("{}".toRequestBody(JSON))
                     .build()
-                http.newCall(req).execute().close()
-            }.onFailure { Log.w(TAG, "cancel: ${it.message}") }
+                room.execute(cfg.base, req).close()
+            }.onFailure { logger.warning("cancel: ${it.message}") }
         }
         return true
     }
 
+    @Synchronized
     override fun close() {
         // Do not cancel the server run: the app is a viewer. Only stop the
-        // local HTTP call so a dead interface cannot hold a coroutine forever.
-        currentCall?.cancel()
+        // local stream; the room may still have terminals or file transfers.
         streamJob?.cancel()
         probeJob?.cancel()
         streamJob = null
         _state.value = ConnState.OFFLINE
     }
 
+    @Synchronized
     override fun reconnect() {
         probeJob?.cancel()
         probeJob = scope.launch {
+            room.retryAuthentication()
             _state.value = ConnState.CONNECTING
             probeUntilUsable()
             if (!scope.isActive || _state.value != ConnState.ONLINE) return@launch
             val id = runId
             if (id == null) {
                 resumeRemembered(session)
+                pump()
                 return@launch
             }
             // A stream that is already running is woken rather than joined by a
             // second one, whose deltas would land in a turn that has them; it
             // re-reads the address on its next dial, which is the point.
             if (streamJob?.isActive == true) wakeSignal.trySend(Unit)
-            else {
-                terminal = false
-                startStream(id)
-            }
+            else startStream(id)
         }
     }
 
@@ -357,12 +311,11 @@ class RunSocket(
             .post(body.toString().toRequestBody(JSON))
             .build()
         return try {
-            http.newCall(request).execute().use { response ->
+            room.execute(cfg.base, request).use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     if (isAuthFailure(response.code)) {
-                        _state.value = ConnState.AUTH_FAILED
-                        lastError.value = R.string.offline_auth
+                        authFailed()
                     } else {
                         _state.value = if (response.code >= 500) ConnState.OFFLINE else ConnState.ONLINE
                     }
@@ -396,23 +349,25 @@ class RunSocket(
                         )
                     )
                 }
-                remember(req.sessionId, id)
-                runId = id
-                runSession = req.sessionId
-                lastSeq = 0
-                terminal = false
-                rowsSynced = true
-                startStream(id)
+                synchronized(this) {
+                    remember(req.sessionId, id)
+                    if (session == req.sessionId) attachRun(req.sessionId, id)
+                }
                 true
             }
         } catch (e: CancellationException) {
             requeue(req)
             throw e
         } catch (e: Exception) {
+            if (e is RoomUpgradeException && isAuthFailure(e.status)) {
+                authFailed()
+                emitError(req.sessionId, "run failed: HTTP ${e.status}")
+                return true
+            }
             // Offline is a normal state: keep the work queued and let the
             // probe send it when the tunnel is back.
             _state.value = ConnState.OFFLINE
-            Log.w(TAG, "start: ${e.message}")
+            logger.warning("start: ${e.message}")
             requeue(req)
             false
         }
@@ -424,8 +379,18 @@ class RunSocket(
         }
     }
 
+    private fun attachRun(sessionId: String, id: String) {
+        runId = id
+        runSession = sessionId
+        lastSeq = 0
+        terminal = false
+        rowsSynced = true
+        startStream(id)
+    }
+
+    @Synchronized
     private fun startStream(id: String) {
-        currentCall?.cancel()
+        if (id != runId || runSession != session) return
         streamJob?.cancel()
         streamJob = scope.launch { stream(id) }
     }
@@ -434,157 +399,112 @@ class RunSocket(
 
     private suspend fun stream(id: String) {
         var backoff = 1_000L
-        while (scope.isActive && !terminal) {
+        while (currentCoroutineContext().isActive && runId == id && !terminal) {
             val cfg = config() ?: run {
                 _state.value = ConnState.OFFLINE
                 return
             }
-            val before = lastSeq
             val request = Request.Builder()
-                .url("${cfg.base}/api/runs/$id/events?after=$lastSeq&poll=1")
+                .url("${cfg.base}/api/runs/$id/events?after=$lastSeq")
                 .header("Authorization", "Bearer " + cfg.token)
                 .header("Accept", "text/event-stream")
                 .get()
                 .build()
             try {
-                val call = streamHttp.newCall(request)
-                currentCall = call
-                call.execute().use { response ->
-                    currentCall = null
-                    if (!response.isSuccessful) {
-                        if (response.code == 404) {
-                            emitError(frameSession(), "this run is no longer available")
-                            clearRun()
-                            return
-                        }
-                        if (isAuthFailure(response.code)) {
-                            // The daemon answered and refused the credential. The
-                            // backoff below would dial into the same 401 forever,
-                            // so the stream ends here and the banner says what the
-                            // reader has to do: fix the token, then retry.
-                            _state.value = ConnState.AUTH_FAILED
-                            lastError.value = R.string.offline_auth
-                            return
-                        }
-                        _state.value = ConnState.OFFLINE
-                    } else {
-                        _state.value = ConnState.ONLINE
-                        lastError.value = 0
-                        backoff = 1_000L
-                        val source = response.body?.source() ?: return
-                        var event = ""
-                        val data = StringBuilder()
-                        while (scope.isActive && !terminal) {
-                            val line = source.readUtf8Line() ?: break
-                            if (line.isEmpty()) {
-                                if (data.isNotEmpty()) {
-                                    handle(id, event, data.toString())
-                                    event = ""
-                                    data.setLength(0)
-                                }
-                                continue
-                            }
-                            when {
-                                line.startsWith(":") -> Unit
-                                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                                line.startsWith("data:") -> data.append(line.removePrefix("data:").trimStart())
-                                // id: duplicates the seq inside the event JSON.
-                            }
-                        }
+                val finished = room.exchange(cfg.base, request) { response ->
+                    if (isAuthFailure(response.code)) {
+                        authFailed()
+                        return@exchange true
                     }
+                    if (response.code == 404) {
+                        val context = currentCoroutineContext()
+                        synchronized(this) {
+                            context.ensureActive()
+                            if (id == runId && runSession == session) {
+                                emitError(runSession, "this run is no longer available")
+                                clearRun()
+                            }
+                        }
+                        return@exchange true
+                    }
+                    if (!response.isSuccessful) throw IOException("Run events: HTTP ${response.code}")
+                    _state.value = ConnState.ONLINE
+                    lastError.value = 0
+                    backoff = 1_000L
+                    readEvents(id, response)
+                    terminal || runId != id
                 }
+                if (finished) return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (e is RoomUpgradeException && isAuthFailure(e.status)) {
+                    authFailed()
+                    return
+                }
                 _state.value = ConnState.OFFLINE
-                Log.w(TAG, "stream: ${e.message}")
+                logger.warning("stream: ${e.message}")
             }
-            if (terminal) return
-            if (lastSeq > before) {
-                delay(POLL_HOT_MS)
-            } else if (_state.value == ConnState.ONLINE) {
-                delay(POLL_IDLE_MS)
-            } else {
-                // A failed poll backs off like the old stream did, so a tunnel
-                // that is down is not dialled hundreds of times a minute. The
-                // wait is the moment to go looking for a host that moved: the
-                // next iteration reads the address again, so a fresh one is
-                // dialed instead of this dead one.
-                rediscoverIfNeeded()
-                // Waited out, not slept through: reconnect() has just proved a
-                // live address, and the curve starts again from a second so the
-                // turn is fetched from there rather than from here in 15s. The
-                // jitter is on the wait, never on the curve, so it cannot
-                // compound into the growth.
-                val wait = jitteredBackoff(backoff, Random.nextDouble())
-                val woken = withTimeoutOrNull(wait) { wakeSignal.receive() } != null
-                backoff = if (woken) 1_000L else (backoff * 2).coerceAtMost(15_000L)
+            val wait = jitteredBackoff(backoff, Random.nextDouble())
+            val woken = withTimeoutOrNull(wait) { wakeSignal.receive() } != null
+            backoff = if (woken) 1_000L else (backoff * 2).coerceAtMost(15_000L)
+        }
+    }
+
+    private suspend fun readEvents(id: String, response: RoomResponse) {
+        val buffer = Buffer()
+        val data = StringBuilder()
+        var event = ""
+        while (!terminal && runId == id) {
+            buffer.write(response.next(streamReadTimeoutMs) ?: return)
+            while (buffer.indexOf('\n'.code.toByte()) >= 0) {
+                val line = buffer.readUtf8LineStrict()
+                when {
+                    line.isEmpty() -> {
+                        if (data.isNotEmpty()) handle(id, event, data.toString())
+                        event = ""
+                        data.setLength(0)
+                        if (terminal || runId != id) return
+                    }
+                    line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                    line.startsWith("data:") -> {
+                        if (data.isNotEmpty()) data.append('\n')
+                        data.append(line.removePrefix("data:").removePrefix(" "))
+                    }
+                }
             }
         }
     }
 
-    private fun handle(run: String, event: String, raw: String) {
-        // A stream belongs to one chat. A reader that was cancelled by a switch
-        // can still deliver a line it had already read; labelling that line
-        // with the newly selected chat (or updating its cursor) is how an old
-        // answer appeared in the new thread.
-        val ownedRun = runId ?: return
-        if (run != ownedRun || runSession.isBlank() || runSession != session) return
+    internal suspend fun handle(run: String, event: String, raw: String) {
         val env = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val seq = env.optLong("seq")
-        if (seq > lastSeq) lastSeq = seq
         val kind = env.optString("kind").ifBlank { event }
         val data = env.opt("data")
-        if (kind == "user") return
-        val frame = RunFrames.map(kind, data, runSession) ?: return
-        if (kind == "final") rowsSynced = frame.turnsSynced
-        emit(if (frame.kind == "done") frame.copy(turnsSynced = rowsSynced) else frame)
-        if (kind == "status" && RunFrames.terminal((data as? JSONObject)?.optString("status").orEmpty())) {
-            clearRun()
+        val owner = synchronized(this) {
+            if (run != runId || runSession.isBlank() || runSession != session) return
+            if (seq > 0 && seq <= lastSeq) return
+            runSession
+        }
+        val frame = RunFrames.map(kind, data, owner)
+        if (frame != null) _frames.emit(if (frame.kind == "done") frame.copy(turnsSynced = rowsSynced) else frame)
+        val context = currentCoroutineContext()
+        synchronized(this) {
+            context.ensureActive()
+            if (run != runId || owner != runSession || owner != session) return
+            if (seq > lastSeq) lastSeq = seq
+            if (kind == "final" && frame != null) rowsSynced = frame.turnsSynced
+            if (kind == "status" && RunFrames.terminal((data as? JSONObject)?.optString("status").orEmpty())) {
+                clearRun()
+            }
         }
     }
-
-    private fun frameSession(): String = runSession.ifBlank { session }
 
     // ---- cursor / probing ----
 
-    /**
-     * Goes looking for the daemon at another address, on a dial that just
-     * failed. The announcements that normally move the phone to a new tunnel
-     * arrive as frames on this very socket, so a run stream that cannot connect
-     * is exactly the one that will never hear them; the terminal has no such
-     * problem because it re-reads the row between its own retries.
-     */
-    private suspend fun rediscoverIfNeeded() {
-        val now = System.currentTimeMillis()
-        if (now - lastAddressCheck < ADDRESS_RECHECK_MS) return
-        lastAddressCheck = now
-        if (rediscover()) Log.i(TAG, "the daemon moved; the next dial uses its new address")
-    }
-
-    /** The daemon's announced address, adopted. False means there was nothing better to go with. */
-    private suspend fun rediscover(): Boolean {
-        val current = try {
-            settings.current()
-        } catch (t: Throwable) {
-            return false
-        }
-        // No credential, so no row to read and no daemon that could be reached.
-        if (current.sessionToken.isBlank()) return false
-        val node = try {
-            withTimeoutOrNull(5_000) { history.node() }
-        } catch (t: Throwable) {
-            Log.w(TAG, "daemon address refresh failed: ${t.message}")
-            null
-        } ?: return false
-        val url = pickDaemonAddress(current.daemonUrl, node) ?: return false
-        return try {
-            settings.saveDaemon(url)
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "could not save the new daemon address: ${t.message}")
-            false
-        }
+    private fun authFailed() {
+        _state.value = ConnState.AUTH_FAILED
+        lastError.value = R.string.offline_auth
     }
 
     /**
@@ -596,49 +516,29 @@ class RunSocket(
      */
     private suspend fun probeUntilUsable() {
         var wait = 0L
-        while (scope.isActive && _state.value != ConnState.AUTH_FAILED) {
+        while (currentCoroutineContext().isActive && _state.value != ConnState.AUTH_FAILED) {
             if (wait > 0) delay(wait)
-            if (probe()) return
-            wait = 5_000L
-        }
-    }
-
-    private suspend fun probe(): Boolean {
-        _state.value = ConnState.CONNECTING
-        val cfg = config() ?: run {
-            _state.value = ConnState.OFFLINE
-            rediscoverIfNeeded()
-            return false
-        }
-        val request = Request.Builder()
-            .url("${cfg.base}/api/sessions")
-            .header("Authorization", "Bearer " + cfg.token)
-            .header("Accept", "application/json")
-            .get()
-            .build()
-        return try {
-            http.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    _state.value = ConnState.ONLINE
-                    lastError.value = 0
-                    true
-                } else if (isAuthFailure(response.code)) {
-                    _state.value = ConnState.AUTH_FAILED
-                    lastError.value = R.string.offline_auth
-                    false
-                } else {
-                    _state.value = if (response.code >= 500) ConnState.OFFLINE else ConnState.ONLINE
-                    if (response.code >= 500) rediscoverIfNeeded()
-                    response.code < 500
+            _state.value = ConnState.CONNECTING
+            try {
+                val cfg = config() ?: run {
+                    _state.value = ConnState.OFFLINE
+                    return
                 }
+                room.connect(cfg.base, cfg.token)
+                _state.value = ConnState.ONLINE
+                lastError.value = 0
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is RoomUpgradeException && isAuthFailure(e.status)) {
+                    authFailed()
+                    return
+                }
+                _state.value = ConnState.OFFLINE
+                logger.warning("room: ${e.message}")
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            _state.value = ConnState.OFFLINE
-            Log.w(TAG, "probe: ${e.message}")
-            rediscoverIfNeeded()
-            false
+            wait = 5_000L
         }
     }
 
@@ -652,23 +552,25 @@ class RunSocket(
             .get()
             .build()
         val status = try {
-            http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use ""
+            room.execute(cfg.base, request).use { response ->
+                if (response.code == 404) return@use "missing"
+                if (!response.isSuccessful) return
                 val raw = response.body?.string().orEmpty()
                 runCatching { JSONObject(raw).optJSONObject("run")?.optString("status") }.getOrNull().orEmpty()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (e is RoomUpgradeException && isAuthFailure(e.status)) authFailed()
+            else logger.warning("resume run: ${e.message}")
             return
         }
-        if (status == "running") {
-            runId = id
-            runSession = sessionId
-            lastSeq = 0
-            terminal = false
-            _state.value = ConnState.ONLINE
-            startStream(id)
-        } else {
+        if (status == "missing" || RunFrames.terminal(status)) {
             forget(sessionId)
+        } else if (status == "running") {
+            synchronized(this) {
+                if (session == sessionId && runId == null) attachRun(sessionId, id)
+            }
         }
     }
 
@@ -694,10 +596,6 @@ class RunSocket(
     }
 
     private fun keyRun(sessionId: String): String = "run:$sessionId"
-
-    private fun emit(frame: AiOutput?) {
-        if (frame != null) _frames.tryEmit(frame)
-    }
 
     private fun emitError(sessionId: String, message: String) {
         _frames.tryEmit(
