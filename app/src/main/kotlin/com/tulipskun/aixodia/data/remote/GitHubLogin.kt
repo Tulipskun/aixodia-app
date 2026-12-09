@@ -61,10 +61,10 @@ object GitHubLogin {
                 java.net.URLEncoder.encode(userCode, "UTF-8")
     }
 
-    /** Where the engine is. The app dials it and proves itself; it never needs
-     * the one-time pairing link, because the exchange is the door for a client
-     * that holds a GitHub token. */
-    data class Rendezvous(val base: String)
+    /** Where the engine is, and the name the machine calls itself. The app dials
+     * it and proves itself; it never needs the one-time pairing link, because the
+     * exchange is the door for a client that holds a GitHub token. */
+    data class Rendezvous(val base: String, val engine: String = "")
 
     /** A refusal worth showing, with GitHub's or the engine's own code. */
     class Refused(val code: String, message: String) : Exception(message)
@@ -187,7 +187,7 @@ object GitHubLogin {
                     val value = JSONObject(body.optString("value"))
                     val base = value.optString("base").trim().trimEnd('/')
                     if (base.isBlank()) return@withContext null
-                    Rendezvous(base)
+                    Rendezvous(base, value.optString("engine").trim())
                 }
             } catch (e: Exception) {
                 Log.w("GitHubLogin", "rendezvous read failed: ${e.message}")

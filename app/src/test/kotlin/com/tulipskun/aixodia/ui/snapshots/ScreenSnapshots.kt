@@ -22,7 +22,7 @@ class ScreenSnapshots {
 
     @Test
     fun setupNeeded() = paparazzi.snapshot {
-        AIxodiaTheme { SetupNeeded(daemonUrl = "https://aixodia.dpdns.org", onSignedIn = { }) }
+        AIxodiaTheme { SetupNeeded(onSignedIn = { }) }
     }
 
     @Test

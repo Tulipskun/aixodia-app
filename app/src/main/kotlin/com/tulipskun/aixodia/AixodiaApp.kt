@@ -32,10 +32,6 @@ class AixodiaApp : Application() {
         // running. The default Named Tunnel URL is already configured locally;
         // discovery never reads Cloudflare KV or requires a Cloudflare token.
         container.discovery.start()
-        // The engine list the phone switched with last time is on disk; this
-        // reads the current one in the background, so the switcher is fresh by
-        // the first time it is opened and still works when it is not.
-        container.refreshEngines()
         // Likewise the charts: an engine card that opens on an empty strip after
         // every restart is a card that forgot what it had already seen.
         container.loadReadings()
@@ -68,10 +64,5 @@ class AppContainer(app: Application) {
     /** Reads the stored readings without holding up the first screen. */
     fun loadReadings() {
         scope.launch { readings.load() }
-    }
-
-    /** Reads the gateway's engine list without holding up the first screen. */
-    fun refreshEngines() {
-        scope.launch { engines.refresh() }
     }
 }

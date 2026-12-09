@@ -145,7 +145,6 @@ import com.tulipskun.aixodia.ui.display.SystemReminder
 import com.tulipskun.aixodia.ui.display.OfflineBanner
 import com.tulipskun.aixodia.ui.display.SessionStrip
 import com.tulipskun.aixodia.ui.display.sessionTotals
-import com.tulipskun.aixodia.ui.display.SetupNeeded
 import com.tulipskun.aixodia.ui.display.ThinkPhase
 import com.tulipskun.aixodia.ui.display.TokenField
 import com.tulipskun.aixodia.ui.display.ToolStepCard
@@ -266,31 +265,14 @@ fun ChatScreen(
         return
     }
 
-    // Unconfigured installs stop here — before the ViewModel exists — so a
-    // first launch cannot reach the network layer and crash. The settings
-    // screen still has to open from here, or there would be no way to fix it.
+    // The gate lives above this screen, so a signed-in session is the only way
+    // in. Settings is the one exception: an owner whose sign-in cannot succeed
+    // still has to be able to read the engine's address and version.
     if (!configured) {
-        if (nav.current == Place.Settings) {
-            SettingsScreen(
-                settings = settings, history = history, socket = socket,
-                sessionId = sessId, onBack = { nav.back() },
-                discovery = discovery, engines = engines,
-                            )
-            return
-        }
-        SetupNeeded(
-            daemonUrl = daemonUrl,
-            onOpenSettings = { nav.open(Place.Settings) },
-            onSignedIn = {
-                // The token is on disk now, so the very next request can use it.
-                // Probing on a timer would leave the header saying OFFLINE for up
-                // to five seconds after a successful sign-in, which reads as a
-                // failure the user just fixed.
-                socket.reconnect()
-                configuredScope.launch {
-                    hasResolvedToken = true
-                }
-            },
+        SettingsScreen(
+            settings = settings, history = history, socket = socket,
+            sessionId = sessId, onBack = { nav.back() },
+            discovery = discovery, engines = engines,
         )
         return
     }

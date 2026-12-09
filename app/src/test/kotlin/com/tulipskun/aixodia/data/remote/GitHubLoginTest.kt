@@ -32,7 +32,7 @@ class GitHubLoginTest {
     }
 
     @Test
-    fun rendezvousReadsTheAddressAndTheOneTimeLink() = runBlocking {
+    fun rendezvousReadsTheAddressAndTheEngineThatPublishedIt() = runBlocking {
         server.enqueue(
             MockResponse().setBody(
                 """{"name":"AIXODIA_RENDEZVOUS","value":"{\"base\":\"http://172.16.0.2:8787\",\"engine\":\"m-1\",\"pair\":\"/auth/connect?code=abc\",\"expires\":2000}"}""",
@@ -40,6 +40,7 @@ class GitHubLoginTest {
         )
         val found = GitHubLogin.rendezvous("tok", repo = "owner/repo", api = server.url("/").toString())
         assertEquals("http://172.16.0.2:8787", found?.base)
+        assertEquals("m-1", found?.engine)
     }
 
     @Test

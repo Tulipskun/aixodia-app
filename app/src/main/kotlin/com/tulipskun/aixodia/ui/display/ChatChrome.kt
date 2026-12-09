@@ -138,14 +138,13 @@ fun ConnDot(c: ConnState) {
 /**
  * First-launch sign-in gate.
  *
- * One way in, following `auth_system.md`: the auth Worker mints a device code,
- * the browser proves the account behind Cloudflare Access, and the app polls
- * until the Worker hands over the token. There is no PKCE hand-off and no
- * engine-issued session: the Worker is the only sign-in authority.
+ * One way in: GitHub's device flow proves the account in a browser, the engine
+ * that account published is read from its rendezvous repository, and the GitHub
+ * token is traded once for the engine's own session. There is no password here
+ * and no second app to install.
  */
 @Composable
 fun SetupNeeded(
-    daemonUrl: String,
     onSignedIn: () -> Unit,
     onOpenSettings: () -> Unit = {},
 ) {
@@ -196,7 +195,7 @@ fun SetupNeeded(
                                 val where = login.findEngine(stored)
                                 val (who, session) = login.engineSession(where.base, stored)
                                 android.util.Log.i("SignIn", "renewed the session for $who at ${where.base}")
-                                store.saveDaemon(where.base)
+                                store.saveDiscoveredEngine(where.engine, where.base)
                                 store.saveAccessCookie(session)
                                 busy = false
                                 onSignedIn()
@@ -236,7 +235,7 @@ fun SetupNeeded(
                             val rendezvous = login.findEngine(token)
                             val (sessionLogin, session) = login.engineSession(rendezvous.base, token)
                             android.util.Log.i("SignIn", "engine accepted $sessionLogin at ${rendezvous.base}")
-                            store.saveDaemon(rendezvous.base)
+                            store.saveDiscoveredEngine(rendezvous.engine, rendezvous.base)
                             store.saveAccessCookie(session)
                             userCode = ""
                             busy = false

@@ -2,6 +2,7 @@ package com.tulipskun.aixodia
 
 import android.content.Context
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -10,6 +11,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * The app's settings, on disk.
@@ -66,6 +69,11 @@ class SettingsStore(private val ctx: Context) {
     // the process; it is never logged and never leaves the phone except in the
     // two calls that need it.
     private val githubAccess = stringPreferencesKey("github_token_sealed")
+    // Set when this phone has recorded the engine its account published. A
+    // session alone is not enough to be "signed in": an install from the old
+    // gateway has a cookie but has never met the engine it now belongs to, and
+    // starting on that install would show the retired list instead of asking.
+    private val engineDiscovered = booleanPreferencesKey("engine_discovered")
     private val sessionId = stringPreferencesKey("session_id")
     private val terminalSessionId = stringPreferencesKey("terminal_session_id")
     private val terminalSessionIds = stringPreferencesKey("terminal_session_ids")
@@ -279,6 +287,40 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun currentEngineId(): String = activeEngineIdFlow.first()
 
+    /**
+     * Records the engine this account published, and points the phone at it.
+     *
+     * There is one engine per account now: the rendezvous variable names it, and
+     * the phone has no HTTP registry to ask. Writing the list as this one row is
+     * therefore a replacement, not an append — a list left over from the old
+     * gateway would otherwise keep offering machines that this account never
+     * published, which is exactly the stale data a cleared install must not see.
+     *
+     * The address, the selection and the provider cache are written together so
+     * no reader sees the new engine with the old one's providers.
+     */
+    suspend fun saveDiscoveredEngine(name: String, address: String) {
+        val base = address.trim().trimEnd('/')
+        if (base.isEmpty()) return
+        val engine = JSONObject()
+            .put("id", base)
+            .put("name", name.trim().ifEmpty { base })
+            .put("url", base)
+            .put("online", true)
+        ctx.ds.edit {
+            it[enginesJson] = JSONObject().put("engines", JSONArray().put(engine)).toString()
+            it[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
+            if ((it[daemonUrl] ?: "").trim().trimEnd('/') != base) {
+                it.remove(providersCache)
+                it.remove(providersCacheUrl)
+            }
+            it[endpoint] = base
+            it[daemonUrl] = base
+            it[activeEngineId] = base
+            it[engineDiscovered] = true
+        }
+    }
+
     suspend fun current(): ConnConfig {
         val prefs = ctx.ds.data.first()
         val now = System.currentTimeMillis() / 1000
@@ -352,6 +394,10 @@ class SettingsStore(private val ctx: Context) {
             if (trimmed.isBlank()) {
                 it.remove(sessionToken)
                 it.remove(sessionExpiresAt)
+                // Signing out forgets the engine too: the next sign-in reads
+                // the account's rendezvous again, so the phone never keeps
+                // pointing at a machine the account stopped publishing.
+                it.remove(engineDiscovered)
             } else {
                 it[sessionToken] = TokenCipher.seal(trimmed)
                 it[sessionExpiresAt] = NEVER_EXPIRES.toString()
@@ -404,12 +450,16 @@ class SettingsStore(private val ctx: Context) {
         saveSessionCredentials(value, expiresAt, "", 0L)
 
     /**
-     * Signed in means "holds a Cloudflare Access cookie". The engine no longer
-     * issues its own tokens, so there is nothing else to check here; whether
-     * the cookie is still accepted is answered by the engine, not locally.
+     * Signed in means "holds a session for the engine this account published".
+     *
+     * Both halves matter. The old gateway issued a cookie with no engine behind
+     * it, and an install from that era must ask for a sign-in rather than open a
+     * list this build no longer serves. [saveDiscoveredEngine] is what records
+     * the second half.
      */
     val isSignedInFlow: Flow<Boolean> = ctx.ds.data.map { prefs ->
-        TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank()
+        prefs[engineDiscovered] == true &&
+            TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank()
     }
 
     suspend fun saveProvidersCache(daemonUrl: String, json: String) {

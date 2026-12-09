@@ -8,13 +8,21 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.tulipskun.aixodia.ui.chat.ChatScreen
+import com.tulipskun.aixodia.ui.display.SetupNeeded
 import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.nav.Nav
@@ -22,6 +30,7 @@ import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.providers.ProvidersScreen
 import com.tulipskun.aixodia.ui.settings.BackupScreen
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -46,6 +55,22 @@ class MainActivity : ComponentActivity() {
             AIxodiaTheme {
                 Surface(color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxSize()) {
+                    // Whether this phone has a session is the first question the
+                    // app asks, and the answer decides whether there is an app at
+                    // all. The sign-in gate used to live inside the chat, which is
+                    // only reachable by opening an engine from a list that itself
+                    // came from the retired gateway — a fresh install could sit on
+                    // that list forever with no way to sign in.
+                    val signedIn by c.settings.isSignedInFlow
+                        .collectAsStateWithLifecycle(initialValue = false)
+                    // DataStore answers asynchronously; before it does, neither
+                    // answer is true yet. Drawing the gate first would flash a
+                    // sign-in page at an owner who is already signed in.
+                    var resolved by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        c.settings.isSignedInFlow.first()
+                        resolved = true
+                    }
                     // The engines list is the front door, as it is on the web.
                     // A card is checked before it is opened and becomes the
                     // active engine there; the chat is a screen of that choice.
@@ -58,7 +83,18 @@ class MainActivity : ComponentActivity() {
                     // composed below this one it is asked first.
                     val nav = rememberSaveable(saver = Nav.Saver) { Nav() }
                     BackHandler(enabled = nav.canGoBack) { nav.back() }
-                    when (nav.current) {
+                    // Settings stays reachable from the gate: an owner whose
+                    // sign-in cannot succeed still has to be able to read the
+                    // engine's address and version. Every other place waits for
+                    // a session, because they all dial the engine.
+                    if (!resolved) {
+                        Box(Modifier.fillMaxSize()) {}
+                    } else if (!signedIn && nav.current != Place.Settings) {
+                        SetupNeeded(
+                            onSignedIn = { c.chat.reconnect() },
+                            onOpenSettings = { nav.open(Place.Settings) },
+                        )
+                    } else when (nav.current) {
                         Place.Engines -> EnginesScreen(
                             engines = c.engines,
                             readings = c.readings,
