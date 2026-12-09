@@ -6,6 +6,7 @@ import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalModes
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +28,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import kotlin.concurrent.withLock
 import kotlin.random.Random
 
 private const val TAG = "TerminalSocket"
@@ -145,8 +147,18 @@ class TerminalSocket(
      */
     private val sessionModes = ConcurrentHashMap<String, TerminalModes>()
 
+    /**
+     * Guards [links], [activeLink], [dialJob] and [refreshJob].
+     *
+     * A lock rather than `synchronized`: `synchronized` compiles to a monitor,
+     * and ART's verifier rejects a monitor-held instruction that sits in a
+     * suspend function's try range without a catch-all. A lock emits no monitor
+     * opcodes, so R8 inlining a helper into the dial loop cannot bring it back.
+     */
+    private val lock = ReentrantLock()
+
     // All live tabs, keyed by session id (the empty string is the one pending
-    // new shell). Guarded by this object's monitor.
+    // new shell). Guarded by [lock].
     private val links = HashMap<String, TabLink>()
     private var activeLink: TabLink? = null
 
@@ -189,53 +201,54 @@ class TerminalSocket(
      * kept across reconnects, so a late reader still receives the engine's
      * replay. Returns null until that tab's link exists.
      */
-    fun outputFor(id: String): Flow<ByteArray>? = synchronized(this) {
+    fun outputFor(id: String): Flow<ByteArray>? = lock.withLock {
         links[id]?.output?.receiveAsFlow()
     }
 
     /** The state of one tab, for the tab list and for restoring the header. */
-    fun tabState(id: String): TermState? = synchronized(this) { links[id]?.state?.value }
+    fun tabState(id: String): TermState? = lock.withLock { links[id]?.state?.value }
 
     /** The ready frame of one tab, if it has attached. */
-    fun tabReady(id: String): TermEvent.Ready? = synchronized(this) { links[id]?.readyEvent }
+    fun tabReady(id: String): TermEvent.Ready? = lock.withLock { links[id]?.readyEvent }
 
     /** The last exit/failure of one tab, so switching back restores its banner. */
-    fun lastEvent(id: String): TermEvent? = synchronized(this) { links[id]?.lastEvent }
+    fun lastEvent(id: String): TermEvent? = lock.withLock { links[id]?.lastEvent }
 
     /** Opens every saved tab, if the window is not already up. */
-    @Synchronized
     fun open() {
-        Log.i(TAG, "open(): links=${links.keys.take(6)} wanted=$wanted")
-        wanted = true
-        autoNew = true
-        // A window that is already dialing or up owns its links. This also makes
-        // the initial open and the lifecycle's start callback harmless together.
-        if (links.isNotEmpty()) {
-            if (activeLink == null) activeLink = links.values.firstOrNull()
-            publishActive()
-            return
-        }
-        dialJob?.cancel()
-        _error.value = 0
-        // Events from a previous open are still sitting in the unbounded
-        // channel if nobody was collecting when they arrived. Draining them
-        // keeps a reopened window from instantly showing the old exit.
-        drainEvents()
-        _state.value = TermState.CONNECTING
-        dialJob = scope.launch {
-            loadSavedTabs()
-            if (!wanted) return@launch
-            // Nothing is dialed until the engine says what it actually holds. A
-            // stopped or restarting engine answers nothing, and opening the saved
-            // tabs against that silence would start fresh shells under ids that
-            // name shells the user believes are still running.
-            while (!syncSessions()) {
-                if (!wanted) return@launch
-                _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
-                delay(RETRY_MS)
+        lock.withLock {
+            Log.i(TAG, "open(): links=${links.keys.take(6)} wanted=$wanted")
+            wanted = true
+            autoNew = true
+            // A window that is already dialing or up owns its links. This also makes
+            // the initial open and the lifecycle's start callback harmless together.
+            if (links.isNotEmpty()) {
+                if (activeLink == null) activeLink = links.values.firstOrNull()
+                publishActive()
+                return
             }
-            if (!wanted) return@launch
-            reconcileLinks()
+            dialJob?.cancel()
+            _error.value = 0
+            // Events from a previous open are still sitting in the unbounded
+            // channel if nobody was collecting when they arrived. Draining them
+            // keeps a reopened window from instantly showing the old exit.
+            drainEvents()
+            _state.value = TermState.CONNECTING
+            dialJob = scope.launch {
+                loadSavedTabs()
+                if (!wanted) return@launch
+                // Nothing is dialed until the engine says what it actually holds. A
+                // stopped or restarting engine answers nothing, and opening the saved
+                // tabs against that silence would start fresh shells under ids that
+                // name shells the user believes are still running.
+                while (!syncSessions()) {
+                    if (!wanted) return@launch
+                    _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
+                    delay(RETRY_MS)
+                }
+                if (!wanted) return@launch
+                reconcileLinks()
+            }
         }
     }
 
@@ -244,14 +257,15 @@ class TerminalSocket(
      * shell can be killed from another terminal, or another phone can open one,
      * long after the initial dial.
      */
-    @Synchronized
     fun refreshSessions() {
-        if (!wanted || !appVisible) return
-        if (refreshJob?.isActive == true) return
-        refreshJob = scope.launch {
-            if (!syncSessions()) return@launch
-            if (!wanted || !appVisible) return@launch
-            reconcileLinks()
+        lock.withLock {
+            if (!wanted || !appVisible) return
+            if (refreshJob?.isActive == true) return
+            refreshJob = scope.launch {
+                if (!syncSessions()) return@launch
+                if (!wanted || !appVisible) return@launch
+                reconcileLinks()
+            }
         }
     }
 
@@ -259,15 +273,16 @@ class TerminalSocket(
      * The activity came on or went off screen. Backgrounding must not hang up
      * anything. It only stops refreshing the tab list while nobody can see it.
      */
-    @Synchronized
     fun setAppVisible(visible: Boolean) {
-        appVisible = visible
-        if (!visible) {
-            refreshJob?.cancel()
-            refreshJob = null
-            return
+        lock.withLock {
+            appVisible = visible
+            if (!visible) {
+                refreshJob?.cancel()
+                refreshJob = null
+                return
+            }
+            refreshSessions()
         }
-        refreshSessions()
     }
 
     /**
@@ -284,37 +299,39 @@ class TerminalSocket(
      * Switches the visible tab. The other tabs keep their streams and emulators
      * alive; this never hangs up or replays the tab being left.
      */
-    @Synchronized
     fun switchSession(id: String) {
-        if (id.isBlank()) return
-        if (activeLink?.id == id) return
-        val link = links[id] ?: createLink(id).also { it.open() }
-        activate(link)
+        lock.withLock {
+            if (id.isBlank()) return
+            if (activeLink?.id == id) return
+            val link = links[id] ?: createLink(id).also { it.open() }
+            activate(link)
+        }
     }
 
     /**
      * Adds a brand-new shell and makes it the visible tab. The shells already
      * open stay attached; only their tab labels are left behind.
      */
-    @Synchronized
     fun newSession() {
-        autoNew = true
-        // An ended tab is not a place a new shell can run. Drop its stale link
-        // (the shell is already gone) before making the new one.
-        activeLink?.takeIf { it.state.value == TermState.ENDED }?.let { dropLink(it, kill = false) }
+        lock.withLock {
+            autoNew = true
+            // An ended tab is not a place a new shell can run. Drop its stale link
+            // (the shell is already gone) before making the new one.
+            activeLink?.takeIf { it.state.value == TermState.ENDED }?.let { dropLink(it, kill = false) }
 
-        val pending = links[""]
-        if (pending != null && pending.state.value != TermState.ENDED) {
-            activate(pending)
-            pending.open()
-            return
+            val pending = links[""]
+            if (pending != null && pending.state.value != TermState.ENDED) {
+                activate(pending)
+                pending.open()
+                return
+            }
+            if (pending != null) dropLink(pending, kill = false)
+
+            val link = TabLink("")
+            links[""] = link
+            activate(link)
+            link.open()
         }
-        if (pending != null) dropLink(pending, kill = false)
-
-        val link = TabLink("")
-        links[""] = link
-        activate(link)
-        link.open()
     }
 
     /**
@@ -323,55 +340,57 @@ class TerminalSocket(
      * is left a single fresh shell opens. A closed tab is never the shell that
      * comes back, but an empty terminal is not a state the user is left sitting in.
      */
-    @Synchronized
     fun closeSession(id: String) {
-        if (id.isBlank()) return
-        val link = links[id]
-        val wasActive = if (link != null) {
-            activeLink === link
-        } else {
-            // No link, and this id is the one the screen is showing: the window
-            // listed its tabs before any of them was attached.
-            activeLink == null && _activeSessionId.value == id
-        }
-        if (link != null) {
-            dropLink(link, kill = true)
-        } else {
-            // Listed but never attached (the engine has not answered yet): there
-            // is still a shell behind that id and a tab that must go.
-            forgetClosed(id, kill = true)
-        }
-        if (!wasActive) return
+        lock.withLock {
+            if (id.isBlank()) return
+            val link = links[id]
+            val wasActive = if (link != null) {
+                activeLink === link
+            } else {
+                // No link, and this id is the one the screen is showing: the window
+                // listed its tabs before any of them was attached.
+                activeLink == null && _activeSessionId.value == id
+            }
+            if (link != null) {
+                dropLink(link, kill = true)
+            } else {
+                // Listed but never attached (the engine has not answered yet): there
+                // is still a shell behind that id and a tab that must go.
+                forgetClosed(id, kill = true)
+            }
+            if (!wasActive) return
 
-        val next = _sessions.value.lastOrNull { candidate ->
-            candidate != id && links[candidate]?.state?.value != TermState.ENDED
+            val next = _sessions.value.lastOrNull { candidate ->
+                candidate != id && links[candidate]?.state?.value != TermState.ENDED
+            }
+            if (next != null) {
+                links[next]?.let(::activate) ?: switchSession(next)
+                return
+            }
+            autoNew = true
+            activeLink = null
+            _activeSessionId.value = ""
+            _error.value = 0
+            _detail.value = ""
+            _state.value = TermState.CONNECTING
+            scope.launch { settings.clearTerminalSessionId() }
+            reconcileLinks()
         }
-        if (next != null) {
-            links[next]?.let(::activate) ?: switchSession(next)
-            return
-        }
-        autoNew = true
-        activeLink = null
-        _activeSessionId.value = ""
-        _error.value = 0
-        _detail.value = ""
-        _state.value = TermState.CONNECTING
-        scope.launch { settings.clearTerminalSessionId() }
-        reconcileLinks()
     }
 
     /** Hangs up every tab. The engine keeps the shells for a later reattach. */
-    @Synchronized
     fun close() {
-        wanted = false
-        dialJob?.cancel()
-        dialJob = null
-        refreshJob?.cancel()
-        refreshJob = null
-        links.values.forEach { it.pause() }
-        links.clear()
-        activeLink = null
-        _state.value = TermState.CLOSED
+        lock.withLock {
+            wanted = false
+            dialJob?.cancel()
+            dialJob = null
+            refreshJob?.cancel()
+            refreshJob = null
+            links.values.forEach { it.pause() }
+            links.clear()
+            activeLink = null
+            _state.value = TermState.CLOSED
+        }
     }
 
     /**
@@ -380,7 +399,7 @@ class TerminalSocket(
      */
     fun isLive(): Boolean {
         if (!wanted) return false
-        return synchronized(this) {
+        return lock.withLock {
             links.values.any {
                 it.state.value == TermState.OPEN || it.state.value == TermState.CONNECTING
             }
@@ -393,7 +412,7 @@ class TerminalSocket(
      */
     fun send(bytes: ByteArray): Boolean {
         if (bytes.isEmpty()) return false
-        val link = synchronized(this) { activeLink } ?: return false
+        val link = lock.withLock { activeLink } ?: return false
         return link.send(bytes)
     }
 
@@ -406,7 +425,7 @@ class TerminalSocket(
         // is shown in the same view.
         pendingSize = cols to rows
         var sent = false
-        synchronized(this) {
+        lock.withLock {
             links.values.forEach { if (it.resize(cols, rows)) sent = true }
         }
         return sent
@@ -516,7 +535,7 @@ class TerminalSocket(
             // A brand-new shell that has not answered ready yet is an explicit
             // choice, not a missing active tab. Do not switch away from it when
             // the periodic list still lacks its id.
-            val pendingNew = synchronized(this@TerminalSocket) {
+            val pendingNew = lock.withLock {
                 activeLink?.id == "" && activeLink?.state?.value != TermState.ENDED
             }
             if (!pendingNew) {
@@ -547,70 +566,71 @@ class TerminalSocket(
      * missing tabs are attached, and the visible tab is kept if it still
      * exists.
      */
-    @Synchronized
     private fun reconcileLinks() {
-        Log.i(TAG, "reconcileLinks(): wanted=$wanted ids=${_sessions.value.take(6)} links=${links.keys.take(6)}")
-        if (!wanted) return
-        val ids = _sessions.value
+        lock.withLock {
+            Log.i(TAG, "reconcileLinks(): wanted=$wanted ids=${_sessions.value.take(6)} links=${links.keys.take(6)}")
+            if (!wanted) return
+            val ids = _sessions.value
 
-        // The engine no longer has these shells. Hang up the links; the shells
-        // are already gone, so this only prevents dialing a dead id.
-        links.values.toList().forEach { link ->
-            if (link.id.isNotBlank() && link.id !in ids) {
-                link.pause()
-                links.remove(link.id)
-                if (activeLink === link) activeLink = null
-                sessionModes.remove(link.id)
-                _sessionPids.value = _sessionPids.value - link.id
-                _sessionTitles.value = _sessionTitles.value - link.id
-            }
-        }
-        // A pending shell that failed to start cannot be retried by the list.
-        links[""]?.let { link ->
-            if (link.state.value == TermState.ENDED && link !== activeLink) {
-                link.pause()
-                links.remove("")
-            }
-        }
-
-        if (ids.isEmpty()) {
-            val pending = links[""]
-            if (pending == null) {
-                if (!autoNew) return
-                val link = TabLink("")
-                links[""] = link
-                activate(link)
-                link.open()
-            } else {
-                if (pending.state.value == TermState.CLOSED) pending.open()
-                if (activeLink == null) activate(pending)
-            }
-            return
-        }
-
-        Log.i(TAG, "reconcile: sessions=${ids.size} ${ids.take(6)} links=${links.keys.take(6)} active=${activeLink?.id ?: "none"}")
-        ids.forEach { id ->
-            val link = links[id]
-            when {
-                link == null -> {
-                    Log.i(TAG, "reconcile: attaching $id (no link for it yet)")
-                    createLink(id).open()
+            // The engine no longer has these shells. Hang up the links; the shells
+            // are already gone, so this only prevents dialing a dead id.
+            links.values.toList().forEach { link ->
+                if (link.id.isNotBlank() && link.id !in ids) {
+                    link.pause()
+                    links.remove(link.id)
+                    if (activeLink === link) activeLink = null
+                    sessionModes.remove(link.id)
+                    _sessionPids.value = _sessionPids.value - link.id
+                    _sessionTitles.value = _sessionTitles.value - link.id
                 }
-                link.state.value == TermState.CLOSED -> {
-                    Log.i(TAG, "reconcile: re-opening $id (link was CLOSED)")
+            }
+            // A pending shell that failed to start cannot be retried by the list.
+            links[""]?.let { link ->
+                if (link.state.value == TermState.ENDED && link !== activeLink) {
+                    link.pause()
+                    links.remove("")
+                }
+            }
+
+            if (ids.isEmpty()) {
+                val pending = links[""]
+                if (pending == null) {
+                    if (!autoNew) return
+                    val link = TabLink("")
+                    links[""] = link
+                    activate(link)
                     link.open()
+                } else {
+                    if (pending.state.value == TermState.CLOSED) pending.open()
+                    if (activeLink == null) activate(pending)
+                }
+                return
+            }
+
+            Log.i(TAG, "reconcile: sessions=${ids.size} ${ids.take(6)} links=${links.keys.take(6)} active=${activeLink?.id ?: "none"}")
+            ids.forEach { id ->
+                val link = links[id]
+                when {
+                    link == null -> {
+                        Log.i(TAG, "reconcile: attaching $id (no link for it yet)")
+                        createLink(id).open()
+                    }
+                    link.state.value == TermState.CLOSED -> {
+                        Log.i(TAG, "reconcile: re-opening $id (link was CLOSED)")
+                        link.open()
+                    }
                 }
             }
-        }
 
-        val current = activeLink
-        val chosen = when {
-            current?.id == "" && current.state.value != TermState.ENDED -> current
-            current != null && current.id in ids -> current
-            _activeSessionId.value in ids -> links[_activeSessionId.value]
-            else -> links[ids.last()]
+            val current = activeLink
+            val chosen = when {
+                current?.id == "" && current.state.value != TermState.ENDED -> current
+                current != null && current.id in ids -> current
+                _activeSessionId.value in ids -> links[_activeSessionId.value]
+                else -> links[ids.last()]
+            }
+            activate(chosen)
         }
-        activate(chosen)
     }
 
     private fun createLink(id: String): TabLink {
@@ -619,34 +639,37 @@ class TerminalSocket(
         return link
     }
 
-    @Synchronized
     private fun activate(link: TabLink?) {
-        if (activeLink === link) {
+        lock.withLock {
+            if (activeLink === link) {
+                publishActive()
+                return
+            }
+            activeLink = link
+            _activeSessionId.value = link?.id.orEmpty()
             publishActive()
-            return
-        }
-        activeLink = link
-        _activeSessionId.value = link?.id.orEmpty()
-        publishActive()
-        val id = link?.id.orEmpty()
-        scope.launch {
-            if (id.isBlank()) settings.clearTerminalSessionId()
-            else settings.saveTerminalSessionId(id)
+            val id = link?.id.orEmpty()
+            scope.launch {
+                if (id.isBlank()) settings.clearTerminalSessionId()
+                else settings.saveTerminalSessionId(id)
+            }
         }
     }
 
-    @Synchronized
     private fun publishActive() {
-        val link = activeLink
-        _state.value = link?.state?.value ?: TermState.CLOSED
-        _error.value = link?.error ?: 0
-        _detail.value = link?.detail.orEmpty()
+        lock.withLock {
+            val link = activeLink
+            _state.value = link?.state?.value ?: TermState.CLOSED
+            _error.value = link?.error ?: 0
+            _detail.value = link?.detail.orEmpty()
+        }
     }
 
     /** A link changed one of its visible fields; mirror it when it is active. */
-    @Synchronized
     private fun onLinkChanged(link: TabLink) {
-        if (activeLink === link) publishActive()
+        lock.withLock {
+            if (activeLink === link) publishActive()
+        }
     }
 
     private fun dropLink(link: TabLink, kill: Boolean) {
@@ -749,6 +772,17 @@ class TerminalSocket(
         }
     }
 
+    /**
+     * Opens one room stream for [link] and pumps it until the shell ends, the
+     * stream drops, or this coroutine is cancelled.
+     *
+     * Every guarded update is a plain helper called from here, and the guard is
+     * [lock] rather than `synchronized`: a monitor held inside a suspend
+     * function's try/catch/finally is emitted without a catch-all covering the
+     * monitor-held range, and ART's verifier rejects the class (VerifyError) the
+     * first time a terminal is opened. The stream is closed once, after the
+     * try/catch, on every exit path.
+     */
     private suspend fun dialLink(link: TabLink) {
         val coroutine = currentCoroutineContext()
         var backoff = RETRY_MS
@@ -758,75 +792,49 @@ class TerminalSocket(
         while (coroutine.isActive) {
             var readyAt: Long? = null
             val (cols, rows) = pendingSize ?: (80 to 24)
+            var stream: RoomSocket? = null
+            var ended = false
+            var signedOut = false
+            var cancelled: CancellationException? = null
             try {
                 val config = settings.current()
                 if (config.sessionToken.isBlank()) {
-                    synchronized(this) {
-                        coroutine.ensureActive()
-                        link.error = R.string.terminal_no_address
-                        link.detail = "sign in to open a terminal"
-                        link.setState(TermState.CLOSED)
-                    }
-                    return
-                }
-                val metadata = JSONObject().put("id", link.id).put("cols", cols).put("rows", rows)
-                val stream = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.TERM, metadata)
-                try {
-                    synchronized(this) {
-                        coroutine.ensureActive()
-                        link.socket = stream
-                        link.detail = "waiting for the shell"
-                        onLinkChanged(link)
-                    }
-                    val opening = withTimeoutOrNull(READY_TIMEOUT) { stream.receive() }
+                    coroutine.ensureActive()
+                    failNoToken(link)
+                    signedOut = true
+                } else {
+                    val metadata = JSONObject().put("id", link.id).put("cols", cols).put("rows", rows)
+                    val opened = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.TERM, metadata)
+                    stream = opened
+                    coroutine.ensureActive()
+                    attachStream(link, opened)
+                    val opening = withTimeoutOrNull(READY_TIMEOUT) { opened.receive() }
                         ?: throw IOException("no answer from the terminal")
                     var message: RoomMessage? = opening
                     while (message != null) {
                         val bytes = message.bytes
                         val event = if (message.kind == RoomKind.TEXT) parseEvent(bytes.utf8()) else null
-                        synchronized(this) {
-                            coroutine.ensureActive()
-                            when (event) {
-                                is TermEvent.Ready -> {
-                                    onReady(link, event)
-                                    readyAt = System.nanoTime()
-                                    sizeToResend(pendingSize, cols, rows)?.let { (latestCols, latestRows) ->
-                                        link.resize(latestCols, latestRows)
-                                    }
-                                }
-                                is TermEvent.Exit, is TermEvent.Failed -> {
-                                    link.lastEvent = event
-                                    link.setState(TermState.ENDED)
-                                    _events.trySend(TabEvent(link.id, checkNotNull(event)))
-                                    return
-                                }
-                                null -> if (message.kind == RoomKind.BINARY) {
-                                    link.output.trySend(bytes.toByteArray())
-                                } else {
-                                    Log.w(TAG, "unreadable terminal frame: ${bytes.utf8().take(120)}")
-                                }
-                            }
+                        coroutine.ensureActive()
+                        val applied = applyFrame(link, message, event, cols, rows)
+                        if (applied.readyAt != null) readyAt = applied.readyAt
+                        if (applied.ended) {
+                            ended = true
+                            break
                         }
                         if (readyAt == null) throw IOException("invalid terminal greeting")
-                        message = stream.receive()
+                        message = opened.receive()
                     }
-                    throw IOException("terminal stream closed")
-                } finally {
-                    stream.close()
-                    synchronized(this) { if (link.socket === stream) link.socket = null }
+                    if (!ended) throw IOException("terminal stream closed")
                 }
             } catch (e: CancellationException) {
-                throw e
+                cancelled = e
             } catch (e: Exception) {
                 Log.w(TAG, "terminal ${link.id}: ${e.message}")
-                synchronized(this) {
-                    coroutine.ensureActive()
-                    link.error = if (e is RoomUpgradeException && isAuthFailure(e.status)) R.string.offline_auth else 0
-                    link.detail = e.message.orEmpty()
-                    link.setState(TermState.CONNECTING)
-                    onLinkChanged(link)
-                }
+                markDialFailed(link, e)
             }
+            stream?.let { closeStream(link, it) }
+            cancelled?.let { throw it }
+            if (signedOut || ended) return
             val held = readyAt?.let { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - it) } ?: 0L
             val (wait, next) = redialWaits(held, backoff)
             backoff = next
@@ -834,9 +842,71 @@ class TerminalSocket(
         }
     }
 
+    /** Not signed in: there is nothing to dial, and no redial. */
+    private fun failNoToken(link: TabLink) {
+        lock.withLock {
+            link.error = R.string.terminal_no_address
+            link.detail = "sign in to open a terminal"
+            link.setState(TermState.CLOSED)
+        }
+    }
+
+    private fun attachStream(link: TabLink, stream: RoomSocket) {
+        lock.withLock {
+            link.socket = stream
+            link.detail = "waiting for the shell"
+            onLinkChanged(link)
+        }
+    }
+
+    /** One frame applied under [lock]: when the shell said ready, and whether it ended there. */
+    private class FrameApplied(val readyAt: Long?, val ended: Boolean)
+
+    private fun applyFrame(link: TabLink, message: RoomMessage, event: TermEvent?, cols: Int, rows: Int): FrameApplied {
+        var readyAt: Long? = null
+        var ended = false
+        lock.withLock {
+            when (event) {
+                is TermEvent.Ready -> {
+                    onReady(link, event)
+                    readyAt = System.nanoTime()
+                    sizeToResend(pendingSize, cols, rows)?.let { (latestCols, latestRows) ->
+                        link.resize(latestCols, latestRows)
+                    }
+                }
+                is TermEvent.Exit, is TermEvent.Failed -> {
+                    link.lastEvent = event
+                    link.setState(TermState.ENDED)
+                    _events.trySend(TabEvent(link.id, checkNotNull(event)))
+                    ended = true
+                }
+                null -> if (message.kind == RoomKind.BINARY) {
+                    link.output.trySend(message.bytes.toByteArray())
+                } else {
+                    Log.w(TAG, "unreadable terminal frame: ${message.bytes.utf8().take(120)}")
+                }
+            }
+        }
+        return FrameApplied(readyAt, ended)
+    }
+
+    private fun closeStream(link: TabLink, stream: RoomSocket) {
+        stream.close()
+        lock.withLock { if (link.socket === stream) link.socket = null }
+    }
+
+    private fun markDialFailed(link: TabLink, e: Exception) {
+        lock.withLock {
+            link.error = if (e is RoomUpgradeException && isAuthFailure(e.status)) R.string.offline_auth else 0
+            link.detail = e.message.orEmpty()
+            link.setState(TermState.CONNECTING)
+            onLinkChanged(link)
+        }
+    }
+
     private fun onReady(link: TabLink, ev: TermEvent.Ready) {
         val newId = ev.id
-        synchronized(this) {
+        lock.withLock {
             if (newId.isNotBlank() && link.id != newId) {
                 val old = link.id
                 if (old.isNotBlank() && links[old] === link) links.remove(old)

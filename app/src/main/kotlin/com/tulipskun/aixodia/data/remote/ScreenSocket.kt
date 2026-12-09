@@ -7,6 +7,7 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.locks.ReentrantLock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.concurrent.withLock
 import kotlin.random.Random
 
 /**
@@ -165,6 +167,17 @@ class ScreenSocket(
     @Volatile private var socket: RoomSocket? = null
     private var job: Job? = null
 
+    /**
+     * Guards [socket], [job] and [target].
+     *
+     * A lock rather than `synchronized`: `synchronized` compiles to a monitor,
+     * and ART's verifier rejects a monitor-held instruction that sits in a
+     * suspend function's try range without a catch-all. A lock emits no monitor
+     * opcodes, so neither the source shape nor R8 inlining a helper into the
+     * dial loop can bring the monitor back.
+     */
+    private val lock = ReentrantLock()
+
     private val _state = MutableStateFlow(State.CLOSED)
     val state: StateFlow<State> = _state.asStateFlow()
 
@@ -196,88 +209,114 @@ class ScreenSocket(
     enum class State { CLOSED, CONNECTING, OPEN }
 
     /** Opens the screen stream and restores it after a room disconnect. */
-    @Synchronized
     fun connect(baseUrl: String, profile: Profile = Profile()) {
-        close()
-        target = baseUrl.trim()
-        this.profile = profile
-        if (RoomClient.roomUrl(target) == null) {
-            events.trySend(Event.Failed("no engine address"))
-            return
+        lock.withLock {
+            close()
+            target = baseUrl.trim()
+            this.profile = profile
+            if (RoomClient.roomUrl(target) == null) {
+                events.trySend(Event.Failed("no engine address"))
+                return
+            }
+            _state.value = State.CONNECTING
+            job = scope.launch { dialLoop(baseUrl) }
         }
-        _state.value = State.CONNECTING
-        job = scope.launch { dialLoop(baseUrl) }
     }
 
     /** Redials the last address, if there was one. */
-    @Synchronized
     fun reconnect() {
-        if (target.isBlank()) return
-        connect(target, profile)
+        lock.withLock {
+            if (target.isBlank()) return
+            connect(target, profile)
+        }
     }
 
+    /**
+     * Dials the screen and pumps frames until the room drops or the window ends.
+     *
+     * The guarded updates live in plain helpers rather than in this method, and
+     * the guard is [lock] rather than `synchronized`: a monitor held inside a
+     * suspend function's try/catch/finally is emitted without a catch-all over
+     * the monitor-held range, and ART's verifier then rejects the whole class
+     * (VerifyError) the first time the screen is opened.
+     */
     private suspend fun dialLoop(base: String) {
         val coroutine = currentCoroutineContext()
         var backoff = FIRST_RETRY_MS
         while (coroutine.isActive) {
             var opened = false
+            var cancelled: CancellationException? = null
+            var link: RoomSocket? = null
             try {
                 val config = settings.current()
                 if (RoomClient.roomUrl(config.daemonUrl) != RoomClient.roomUrl(base)) return
                 val metadata = JSONObject().put("query", queryFor(profile))
-                val link = room.socket(base, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
-                try {
-                    synchronized(this) {
-                        coroutine.ensureActive()
-                        socket = link
-                    }
-                    val opening = withTimeoutOrNull(READY_TIMEOUT_MS) { link.receive() }
-                        ?: throw IOException("no answer from the engine screen")
-                    val greeting = if (opening.kind == RoomKind.TEXT) JSONObject(opening.bytes.utf8()) else null
-                    if (greeting?.optString("type") != "hello") {
-                        throw IOException(greeting?.optString("reason", "invalid screen greeting") ?: "invalid screen greeting")
-                    }
-                    val hello = Hello(
-                        width = greeting.optInt("width"),
-                        height = greeting.optInt("height"),
-                        fps = greeting.optInt("fps"),
-                        tile = greeting.optInt("tile"),
-                        quality = greeting.optInt("quality"),
-                        sharedMemory = greeting.optBoolean("shm"),
-                        codec = greeting.optString("codec", "jpeg"),
-                    )
-                    synchronized(this) {
-                        coroutine.ensureActive()
-                        drainEvents()
-                        cursorRole = ROLE_POINTER
-                        _state.value = State.OPEN
-                        events.trySend(Event.Ready(hello))
-                    }
-                    opened = true
-                    readFrames(link, hello)
-                    synchronized(this) {
-                        coroutine.ensureActive()
-                        events.trySend(Event.Closed)
-                    }
-                } finally {
-                    link.close()
-                    synchronized(this) { if (socket === link) socket = null }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                synchronized(this) {
-                    coroutine.ensureActive()
-                    events.trySend(Event.Failed(e.message ?: "the screen link failed"))
-                }
-            }
-            synchronized(this) {
+                val dialled = room.socket(base, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
+                link = dialled
                 coroutine.ensureActive()
-                _state.value = State.CONNECTING
+                attach(dialled)
+                val opening = withTimeoutOrNull(READY_TIMEOUT_MS) { dialled.receive() }
+                    ?: throw IOException("no answer from the engine screen")
+                val greeting = if (opening.kind == RoomKind.TEXT) JSONObject(opening.bytes.utf8()) else null
+                if (greeting?.optString("type") != "hello") {
+                    throw IOException(greeting?.optString("reason", "invalid screen greeting") ?: "invalid screen greeting")
+                }
+                val hello = Hello(
+                    width = greeting.optInt("width"),
+                    height = greeting.optInt("height"),
+                    fps = greeting.optInt("fps"),
+                    tile = greeting.optInt("tile"),
+                    quality = greeting.optInt("quality"),
+                    sharedMemory = greeting.optBoolean("shm"),
+                    codec = greeting.optString("codec", "jpeg"),
+                )
+                coroutine.ensureActive()
+                markOpen(hello)
+                opened = true
+                readFrames(dialled, hello)
+                coroutine.ensureActive()
+                markClosed()
+            } catch (e: CancellationException) {
+                cancelled = e
+            } catch (e: Exception) {
+                markFailed(e)
             }
+            link?.let(::closeLink)
+            cancelled?.let { throw it }
+            markConnecting()
             delay(if (opened) REDIAL_MS else jitteredBackoff(backoff, Random.nextDouble()))
             backoff = if (opened) FIRST_RETRY_MS else minOf(backoff * 2, MAX_RETRY_MS)
         }
+    }
+
+    private fun attach(link: RoomSocket) {
+        lock.withLock { socket = link }
+    }
+
+    private fun markOpen(hello: Hello) {
+        lock.withLock {
+            drainEvents()
+            cursorRole = ROLE_POINTER
+            _state.value = State.OPEN
+            events.trySend(Event.Ready(hello))
+        }
+    }
+
+    private fun markClosed() {
+        lock.withLock { events.trySend(Event.Closed) }
+    }
+
+    private fun closeLink(link: RoomSocket) {
+        link.close()
+        lock.withLock { if (socket === link) socket = null }
+    }
+
+    private fun markFailed(e: Exception) {
+        lock.withLock { events.trySend(Event.Failed(e.message ?: "the screen link failed")) }
+    }
+
+    private fun markConnecting() {
+        lock.withLock { _state.value = State.CONNECTING }
     }
 
     /** Credits bound the incoming queue while this reader decodes a frame. */
@@ -289,7 +328,7 @@ class ScreenSocket(
             if (message.kind == RoomKind.TEXT) {
                 val parsed = JSONObject(message.bytes.utf8())
                 when (parsed.optString("type")) {
-                    "cursor" -> synchronized(this) {
+                    "cursor" -> lock.withLock {
                         coroutine.ensureActive()
                         cursorRole = parsed.optString("role", ROLE_POINTER)
                         events.trySend(Event.Cursor(cursorRole))
@@ -299,7 +338,7 @@ class ScreenSocket(
                 continue
             }
             val frame = decodeFrame(message.bytes.toByteArray(), hello)
-            synchronized(this) {
+            lock.withLock {
                 coroutine.ensureActive()
                 if (frame != null) {
                     val seq = frameSeq(frame)
@@ -318,14 +357,15 @@ class ScreenSocket(
         else -> -1L
     }
 
-    @Synchronized
     fun close() {
-        job?.cancel()
-        job = null
-        socket?.close()
-        socket = null
-        drainEvents()
-        _state.value = State.CLOSED
+        lock.withLock {
+            job?.cancel()
+            job = null
+            socket?.close()
+            socket = null
+            drainEvents()
+            _state.value = State.CLOSED
+        }
     }
 
     private fun drainEvents() {
