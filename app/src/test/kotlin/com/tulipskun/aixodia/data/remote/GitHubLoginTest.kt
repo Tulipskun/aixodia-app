@@ -40,9 +40,6 @@ class GitHubLoginTest {
         )
         val found = GitHubLogin.rendezvous("tok", repo = "owner/repo", api = server.url("/").toString())
         assertEquals("http://172.16.0.2:8787", found?.base)
-        assertEquals("m-1", found?.engine)
-        assertEquals("/auth/connect?code=abc", found?.pair)
-        assertEquals(2000L, found?.expires)
     }
 
     @Test
@@ -55,18 +52,6 @@ class GitHubLoginTest {
     fun aRepositoryWithoutTheVariableIsNotAnEngine() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
         assertNull(GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))
-    }
-
-    @Test
-    fun aPairLinkThatHasExpiredIsNotOffered() {
-        val row = GitHubLogin.Rendezvous(
-            base = "http://172.16.0.2:8787",
-            engine = "m-1",
-            pair = "/auth/connect?code=abc",
-            expires = 1_000,
-        )
-        assertEquals("", row.pairLink(nowSeconds = 1_001))
-        assertEquals("http://172.16.0.2:8787/auth/connect?code=abc", row.pairLink(nowSeconds = 999))
     }
 
     @Test

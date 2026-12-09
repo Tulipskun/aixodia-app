@@ -177,20 +177,43 @@ fun SetupNeeded(
                 modifier = Modifier.widthIn(max = 420.dp),
             )
             Spacer(Modifier.size(20.dp))
-            // One button: the Worker mints the code, the browser proves the
-            // account, and the app only waits. Disabled while in flight so a
-            // double tap cannot open two approvals.
+            // One button. If a GitHub token from an earlier sign-in is still on
+            // disk, it is used silently: the engine's session expires, its LAN
+            // address changes, and neither is a reason to make the owner walk
+            // through a browser again. Only when that fails does the device
+            // flow run. Disabled while in flight so a double tap cannot open
+            // two approvals.
             Button(
                 enabled = !busy,
                 onClick = {
                     error = ""
                     busy = true
                     scope.launch {
+                        val login = com.tulipskun.aixodia.data.remote.GitHubLogin
+                        val stored = runCatching { store.githubToken() }.getOrDefault("")
+                        if (stored.isNotBlank()) {
+                            try {
+                                val where = login.findEngine(stored)
+                                val (who, session) = login.engineSession(where.base, stored)
+                                android.util.Log.i("SignIn", "renewed the session for $who at ${where.base}")
+                                store.saveDaemon(where.base)
+                                store.saveAccessCookie(session)
+                                busy = false
+                                onSignedIn()
+                                return@launch
+                            } catch (refused: com.tulipskun.aixodia.data.remote.GitHubLogin.Refused) {
+                                // The saved token is stale or the account lost
+                                // access: say it in the log and let the browser
+                                // prove the account again.
+                                android.util.Log.i("SignIn", "saved token unusable: ${refused.code}")
+                            } catch (failure: Throwable) {
+                                android.util.Log.w("SignIn", "saved token attempt failed", failure)
+                            }
+                        }
                         try {
                             // 1. The user approves this phone on GitHub, and the
                             //    phone receives a GitHub token. No password is
                             //    typed here; the browser does the proving.
-                            val login = com.tulipskun.aixodia.data.remote.GitHubLogin
                             val code = login.requestCode()
                             userCode = code.userCode
                             android.util.Log.i(
