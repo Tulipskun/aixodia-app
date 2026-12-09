@@ -84,10 +84,11 @@ One credential, three paths:
    `https://github.com/login/device`, and polls until the user approves. No
    password is typed in the app.
 2. The resulting GitHub token does two things. It **finds the engine**: the
-   engine publishes its LAN address into the `AIXODIA_RENDEZVOUS` variable of
-   `Tulipskun/aixodia-pair` (override with `AIXODIA_PAIR_REPO` on the engine), and
-   the app reads it with the signed-in token. So the two meet through the GitHub
-   account they share, without either needing a public address.
+   app asks GitHub who it is, then reads the `AIXODIA_RENDEZVOUS` variable of
+   `<that login>/aixodia-pair` — a private repository the engine created under
+   the same account. Every install publishes into its own account's namespace,
+   so two people using this never see one another's engine, and neither needs a
+   public address.
 3. It then **signs in to that engine**: `POST /auth/token` carries the GitHub
    token once, the engine asks GitHub who it belongs to, checks the login against
    its owner file, and answers with the engine's own signed session value.

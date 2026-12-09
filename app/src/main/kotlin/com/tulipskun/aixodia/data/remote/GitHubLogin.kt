@@ -153,8 +153,9 @@ object GitHubLogin {
     }
 
     /** The login a GitHub token belongs to. */
-    suspend fun whoAmI(token: String): String? = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(USER)
+    suspend fun whoAmI(token: String, api: String = "https://api.github.com"): String? =
+        withContext(Dispatchers.IO) {
+        val request = Request.Builder().url("${api.trimEnd('/')}/user")
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", "Bearer $token")
             .get().build()
@@ -177,7 +178,7 @@ object GitHubLogin {
      */
     suspend fun rendezvous(
         token: String,
-        repo: String = DEFAULT_PAIR_REPO,
+        repo: String,
         api: String = "https://api.github.com",
     ): Rendezvous? =
         withContext(Dispatchers.IO) {
@@ -237,6 +238,32 @@ object GitHubLogin {
             login to session
         }
 
-    /** Where the rendezvous variable lives unless the build names another. */
-    const val DEFAULT_PAIR_REPO = "Tulipskun/aixodia-pair"
+    /**
+     * The repository an engine publishes into: `aixodia-pair` under the account
+     * that is signed in.
+     *
+     * There is no fixed owner. Every engine and every phone belongs to whoever
+     * signed in, and the rendezvous happens inside that account's own private
+     * repository — so a second person who installs this never reads, or writes
+     * to, the first person's announcement.
+     */
+    fun rendezvousRepo(login: String): String = "${login.trim()}/aixodia-pair"
+
+    /**
+     * Finds the engine: asks who this token belongs to, then reads that
+     * account's rendezvous. The login comes from GitHub, not from the phone, so
+     * the address cannot be pointed at another person's repository.
+     */
+    suspend fun findEngine(token: String): Rendezvous {
+        val login = whoAmI(token)?.trim().orEmpty()
+        if (login.isBlank()) {
+            throw Refused("NO_ACCOUNT", "GitHub did not say who this token belongs to")
+        }
+        return rendezvous(token, rendezvousRepo(login))
+            ?: throw Refused(
+                "NO_ENGINE",
+                "No engine is published for $login yet. On the engine run " +
+                    "'aixodia pair', then try again.",
+            )
+    }
 }

@@ -46,6 +46,12 @@ class GitHubLoginTest {
     }
 
     @Test
+    fun theRepositoryIsUnderTheAccountThatSignedIn() {
+        assertEquals("alice/aixodia-pair", GitHubLogin.rendezvousRepo("alice"))
+        assertEquals("bob/aixodia-pair", GitHubLogin.rendezvousRepo(" bob "))
+    }
+
+    @Test
     fun aRepositoryWithoutTheVariableIsNotAnEngine() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
         assertNull(GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))

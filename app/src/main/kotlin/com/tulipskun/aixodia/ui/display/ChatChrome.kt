@@ -210,12 +210,7 @@ fun SetupNeeded(
                             // 2. The engine signed in with the same account
                             //    published its LAN address. Read it, dial it,
                             //    and trade the token for the engine's session.
-                            val rendezvous = login.rendezvous(token)
-                                ?: throw com.tulipskun.aixodia.data.remote.GitHubLogin.Refused(
-                                    "NO_ENGINE",
-                                    "No engine is published for this account yet. " +
-                                        "On the engine run 'aixodia pair', then try again.",
-                                )
+                            val rendezvous = login.findEngine(token)
                             val (sessionLogin, session) = login.engineSession(rendezvous.base, token)
                             android.util.Log.i("SignIn", "engine accepted $sessionLogin at ${rendezvous.base}")
                             store.saveDaemon(rendezvous.base)
