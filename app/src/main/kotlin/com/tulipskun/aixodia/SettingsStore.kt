@@ -32,17 +32,6 @@ private val Context.ds by preferencesDataStore(
 const val DEFAULT_DAEMON_URL = "https://engine.aixodia.dpdns.org"
 
 /**
- * Where the device authorization flow lives.
- *
- * Deliberately not [DEFAULT_DAEMON_URL]: the engine is not the sign-in
- * authority and serves none of the device routes at all — asking it there gets
- * an Access redirect, which is how a sign-in silently became an HTML page
- * instead of a token. The auth Worker answers these routes directly, with no
- * Access in front of them, so the app can talk to it before anyone signs in.
- */
-const val DEFAULT_AUTH_URL = "https://aixodia-auth.aixodia.workers.dev"
-
-/**
  * Expiry stamped on a token that has none.
  *
  * Device-flow tokens live until revoked, not until a clock passes. Storing a
@@ -71,6 +60,12 @@ class SettingsStore(private val ctx: Context) {
     private val refreshToken = stringPreferencesKey("refresh_token")
     private val refreshExpiresAt = stringPreferencesKey("refresh_expires_at")
     private val legacyGithubToken = stringPreferencesKey("github_token")
+    // The GitHub token the account signed in with, sealed by the Android
+    // Keystore. It is what finds the engine (reading the rendezvous variable)
+    // and what proves the owner to it on the next launch, so it has to outlive
+    // the process; it is never logged and never leaves the phone except in the
+    // two calls that need it.
+    private val githubAccess = stringPreferencesKey("github_token_sealed")
     private val sessionId = stringPreferencesKey("session_id")
     private val terminalSessionId = stringPreferencesKey("terminal_session_id")
     private val terminalSessionIds = stringPreferencesKey("terminal_session_ids")
@@ -361,6 +356,17 @@ class SettingsStore(private val ctx: Context) {
                 it[sessionToken] = TokenCipher.seal(trimmed)
                 it[sessionExpiresAt] = NEVER_EXPIRES.toString()
             }
+        }
+    }
+
+    /** The GitHub token this phone signed in with, or blank. */
+    suspend fun githubToken(): String =
+        TokenCipher.open(ctx.ds.data.first()[githubAccess].orEmpty())
+
+    /** Remembers the GitHub token, sealed by the Android Keystore. */
+    suspend fun saveGithubToken(token: String) {
+        ctx.ds.edit {
+            if (token.isBlank()) it.remove(githubAccess) else it[githubAccess] = TokenCipher.seal(token.trim())
         }
     }
 

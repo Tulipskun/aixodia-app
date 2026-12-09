@@ -77,24 +77,29 @@ One credential, three paths:
   rather than the long-lived API token.
 - **Offline history** — Room retains the pages already synchronized from the Engine. The Android client makes no direct D1 or Workers KV REST calls. Nothing the phone edits lives in D1; chat writes always go to the Engine.
 
-## Authentication — GitHub Device Flow
+## Authentication — GitHub Device Flow, then pairing
 
-1. The app requests a device code from GitHub using the same public OAuth App
-   client id as `aixodia-dashboard` (`Ov23lieKSrKCRs5YKwdO`). It opens
-   `https://github.com/login/device` and displays the user code while polling.
-2. After approval, the app sends the GitHub OAuth access token once to
-   `POST /v1/auth/token`. The Engine verifies `GET https://api.github.com/user`,
-   checks `ALLOWED_GITHUB_USERS`, and returns a short-lived opaque session token
-   (default TTL 900 seconds).
-3. All API and terminal-ticket requests use only the Engine-issued session token.
-   Android Keystore protects that session token and its expiry. The GitHub OAuth
-   access token exists only in memory during the exchange; it is not written to
-   DataStore, Room or disk. When the Engine session expires, the user signs in
-   again. Sign out clears the stored Engine session.
+1. The app requests a device code from GitHub using the public OAuth App client
+   id in `app/build.gradle.kts` (`GITHUB_CLIENT_ID`), opens
+   `https://github.com/login/device`, and polls until the user approves. No
+   password is typed in the app.
+2. The resulting GitHub token does two things. It **finds the engine**: the
+   engine publishes its LAN address into the `AIXODIA_RENDEZVOUS` variable of
+   `Tulipskun/aixodia-pair` (override with `AIXODIA_PAIR_REPO` on the engine), and
+   the app reads it with the signed-in token. So the two meet through the GitHub
+   account they share, without either needing a public address.
+3. It then **signs in to that engine**: `POST /auth/token` carries the GitHub
+   token once, the engine asks GitHub who it belongs to, checks the login against
+   its owner file, and answers with the engine's own signed session value.
+4. From then on every request carries only that session value. The GitHub token
+   is sealed with the Android Keystore so a restart can re-find the engine and
+   re-exchange; it is never logged and never sent anywhere except to GitHub and
+   to the engine's `/auth/token`.
 
-The app uses `https://engine.aixodia.dpdns.org` by default. The Engine must have
-`ALLOWED_GITHUB_USERS` configured and expose `/v1/auth/token`. No PAT or
-Cloudflare API token is entered in the Android app.
+The engine's `/auth/token` and `/auth/connect` routes are the only unauthenticated
+answers besides `/healthz`. `aixodia pair` publishes the address together with a
+five-minute single-use code, so a phone that has just signed in can open the
+pairing link directly instead of typing an address.
 
 ## Reconnecting
 

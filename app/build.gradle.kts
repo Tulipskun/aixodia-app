@@ -106,6 +106,10 @@ dependencies {
     // Android stubs org.json in local unit tests; the real one is needed to
     // exercise the run-event mapper without a device.
     testImplementation("org.json:json:20240303")
+    // A real HTTP answer on a loopback port: the rendezvous read and the engine
+    // exchange are both field-name contracts, and a mock object would not catch
+    // a renamed field.
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.retrofit2:retrofit:2.11.0")

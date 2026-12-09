@@ -187,37 +187,43 @@ fun SetupNeeded(
                     busy = true
                     scope.launch {
                         try {
-                            // The device flow belongs to the auth Worker, not the
-                            // engine: the engine may be down, and it serves no
-                            // /auth/device/* route at all.
-                            val origin = com.tulipskun.aixodia.DEFAULT_AUTH_URL
-                            android.util.Log.i("SignIn", "requesting device code from $origin")
-                            val code = com.tulipskun.aixodia.data.remote.DeviceFlow
-                                .requestCode(origin, android.os.Build.MODEL ?: "Android")
+                            // 1. The user approves this phone on GitHub, and the
+                            //    phone receives a GitHub token. No password is
+                            //    typed here; the browser does the proving.
+                            val login = com.tulipskun.aixodia.data.remote.GitHubLogin
+                            val code = login.requestCode()
                             userCode = code.userCode
                             android.util.Log.i(
                                 "SignIn",
                                 "code ${code.userCode} interval=${code.interval}s expires=${code.expiresIn}s",
                             )
-                            // The browser does the login and the Approve page.
                             context.startActivity(
                                 android.content.Intent(
                                     android.content.Intent.ACTION_VIEW,
                                     android.net.Uri.parse(code.openUrl),
                                 ),
                             )
-                            // Wait for the approval, then keep the token. It is
-                            // delivered exactly once, so it is stored before
-                            // anything else can fail.
-                            val token = com.tulipskun.aixodia.data.remote.DeviceFlow
-                                .awaitToken(origin, code)
-                            android.util.Log.i("SignIn", "got a token, ${token.length} chars")
-                            store.saveAccessCookie(token)
-                            android.util.Log.i("SignIn", "token stored; signed in")
+                            val token = login.awaitToken(code)
+                            android.util.Log.i("SignIn", "GitHub approved; token ${token.length} chars")
+                            store.saveGithubToken(token)
+
+                            // 2. The engine signed in with the same account
+                            //    published its LAN address. Read it, dial it,
+                            //    and trade the token for the engine's session.
+                            val rendezvous = login.rendezvous(token)
+                                ?: throw com.tulipskun.aixodia.data.remote.GitHubLogin.Refused(
+                                    "NO_ENGINE",
+                                    "No engine is published for this account yet. " +
+                                        "On the engine run 'aixodia pair', then try again.",
+                                )
+                            val (sessionLogin, session) = login.engineSession(rendezvous.base, token)
+                            android.util.Log.i("SignIn", "engine accepted $sessionLogin at ${rendezvous.base}")
+                            store.saveDaemon(rendezvous.base)
+                            store.saveAccessCookie(session)
                             userCode = ""
                             busy = false
                             onSignedIn()
-                        } catch (refused: com.tulipskun.aixodia.data.remote.DeviceFlow.Refused) {
+                        } catch (refused: com.tulipskun.aixodia.data.remote.GitHubLogin.Refused) {
                             android.util.Log.w("SignIn", "refused: ${refused.code} ${refused.message}")
                             busy = false
                             userCode = ""
@@ -236,7 +242,7 @@ fun SetupNeeded(
                 },
                 modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
             ) {
-                Text(if (busy) "Signing in…" else "Sign in with browser")
+                Text(if (busy) "Signing in…" else "Sign in with GitHub")
             }
             if (userCode.isNotBlank()) {
                 Spacer(Modifier.size(12.dp))
