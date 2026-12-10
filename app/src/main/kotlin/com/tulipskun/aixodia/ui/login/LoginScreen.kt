@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.util.Log
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -17,6 +18,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
@@ -34,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -43,6 +47,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,6 +57,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -86,6 +93,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/** What the update dialog's leading icon shows for the current phase. */
+private enum class UpdateDialogIcon { Working, Success, Failed }
+
 /**
  * First-launch login screen.
  *
@@ -106,6 +116,8 @@ fun LoginScreen(
     var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
     var updateAttempt by remember { mutableStateOf<Job?>(null) }
     var updateMsg by remember { mutableStateOf("") }
+    var updateFailed by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableStateOf<Float?>(null) }
     val store = remember { SettingsStore(context) }
     // The system animator scale is the platform's reduced-motion switch: at 0 the
     // user has asked for no animation, so card appearances and size changes apply
@@ -188,18 +200,27 @@ fun LoginScreen(
     // screens cannot drift. The public release needs no sign-in to fetch.
     fun checkForUpdate() {
         if (updateAttempt != null) return
+        updateFailed = false
+        updateProgress = null
         updateMsg = "Checking…"
         val job = scope.launch {
             try {
-                val (words, update) = UpdateManager.announce(UpdateManager.check())
+                val result = UpdateManager.check()
+                val (words, update) = UpdateManager.announce(result)
+                updateFailed = result is UpdateManager.Check.Failed
                 updateMsg = words
                 if (update == null) return@launch
-                val apk = UpdateManager.download(context, update) { p -> updateMsg = "Loading $p% (${update.label})" }
+                val apk = UpdateManager.download(context, update) { p ->
+                    updateProgress = p / 100f
+                    updateMsg = "Loading $p% (${update.label})"
+                }
+                updateProgress = 1f
                 updateMsg = "Ready to install ${update.label}"
                 UpdateManager.install(context, apk)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
+                updateFailed = true
                 updateMsg = "Update failed: ${e.message}"
             } finally {
                 updateAttempt = null
@@ -287,7 +308,7 @@ fun LoginScreen(
             ) {
                 if (attempt != null && code == null) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -297,7 +318,7 @@ fun LoginScreen(
                     Icon(
                         Icons.AutoMirrored.Filled.OpenInNew,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.size(Space.s2))
                 }
@@ -365,25 +386,80 @@ fun LoginScreen(
             }
         }
         if (updateMsg.isNotBlank()) {
+            val updateIcon = when {
+                updateAttempt != null -> UpdateDialogIcon.Working
+                updateFailed -> UpdateDialogIcon.Failed
+                else -> UpdateDialogIcon.Success
+            }
             AlertDialog(
                 onDismissRequest = {
                     if (updateAttempt == null) updateMsg = ""
                 },
+                modifier = Modifier.width(320.dp),
                 title = { Text(stringResource(R.string.check_for_updates)) },
                 text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (updateAttempt != null) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            AnimatedContent(
+                                targetState = updateIcon,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    } else {
+                                        fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                                    }
+                                },
+                                label = "update dialog icon",
+                            ) { icon ->
+                                when (icon) {
+                                    UpdateDialogIcon.Working -> CircularProgressIndicator(
+                                        modifier = Modifier.size(24.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    UpdateDialogIcon.Success -> Icon(
+                                        Icons.Default.CheckCircle,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(24.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                    UpdateDialogIcon.Failed -> Icon(
+                                        Icons.Default.Error,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(24.dp),
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
                             Spacer(Modifier.size(Space.s3))
+                            Text(
+                                updateMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
-                        Text(
-                            updateMsg,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Spacer(Modifier.size(Space.s3))
+                        Box(modifier = Modifier.fillMaxWidth().height(4.dp)) {
+                            if (updateAttempt != null) {
+                                if (updateProgress != null) {
+                                    LinearProgressIndicator(
+                                        progress = { updateProgress ?: 0f },
+                                        modifier = Modifier.fillMaxSize(),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxSize(),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
                 confirmButton = {
@@ -434,7 +510,7 @@ fun LoginScreen(
                         Icon(
                             Icons.Default.Settings,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     },
                     onClick = {
@@ -448,7 +524,7 @@ fun LoginScreen(
                         Icon(
                             Icons.Default.SystemUpdate,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     },
                     onClick = {
