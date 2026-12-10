@@ -67,7 +67,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.DeviceEntry
 import com.tulipskun.aixodia.data.remote.DeviceDirectory
 import com.tulipskun.aixodia.ui.display.ConsoleBar
-import com.tulipskun.aixodia.ui.display.ScreenHead
+import com.tulipskun.aixodia.ui.display.ScreenHeader
 import com.tulipskun.aixodia.ui.engines.DrawerNavRow
 import com.tulipskun.aixodia.ui.engines.DrawerSectionLabel
 import com.tulipskun.aixodia.ui.engines.EngineAction
@@ -247,7 +247,7 @@ fun DroidimeScreen(
                 ),
             ) {
                 item(key = "head") {
-                    ScreenHead(
+                    ScreenHeader(
                         title = "Droidime",
                         meta = when {
                             failure.value.isNotBlank() -> "not read"

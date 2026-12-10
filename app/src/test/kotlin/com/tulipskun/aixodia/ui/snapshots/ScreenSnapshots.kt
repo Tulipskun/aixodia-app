@@ -2,8 +2,8 @@ package com.tulipskun.aixodia.ui.snapshots
 
 import app.cash.paparazzi.Paparazzi
 import com.tulipskun.aixodia.data.remote.ConnState
-import com.tulipskun.aixodia.ui.display.ConnDot
-import com.tulipskun.aixodia.ui.display.SetupNeeded
+import com.tulipskun.aixodia.ui.display.ConnectionDot
+import com.tulipskun.aixodia.ui.login.LoginScreen
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import org.junit.Rule
 import org.junit.Test
@@ -14,10 +14,10 @@ class ScreenSnapshots {
     val paparazzi = Paparazzi()
 
     @Test
-    fun setupNeeded() = paparazzi.snapshot {
-        AIxodiaTheme { SetupNeeded(onSignedIn = { }) }
+    fun loginScreen() = paparazzi.snapshot {
+        AIxodiaTheme { LoginScreen(onSignedIn = { }) }
     }
 
     @Test
-    fun connDotOnline() = paparazzi.snapshot { AIxodiaTheme { ConnDot(ConnState.ONLINE) } }
+    fun connectionDotOnline() = paparazzi.snapshot { AIxodiaTheme { ConnectionDot(ConnState.ONLINE) } }
 }

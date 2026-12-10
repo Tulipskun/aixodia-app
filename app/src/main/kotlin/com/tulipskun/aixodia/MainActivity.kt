@@ -21,7 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import com.tulipskun.aixodia.ui.display.SetupNeeded
+import com.tulipskun.aixodia.ui.login.LoginScreen
 import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.files.FilesScreen
@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
                     if (!resolved) {
                         Box(Modifier.fillMaxSize()) {}
                     } else if (!signedIn && nav.current != Place.Settings) {
-                        SetupNeeded(
+                        LoginScreen(
                             onSignedIn = { c.chat.reconnect() },
                             onOpenSettings = { nav.open(Place.Settings) },
                         )

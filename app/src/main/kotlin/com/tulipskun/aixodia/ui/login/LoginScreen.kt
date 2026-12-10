@@ -1,0 +1,326 @@
+package com.tulipskun.aixodia.ui.login
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.util.Log
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tulipskun.aixodia.BuildConfig
+import com.tulipskun.aixodia.R
+import com.tulipskun.aixodia.SettingsStore
+import com.tulipskun.aixodia.data.remote.GitHubLogin
+import com.tulipskun.aixodia.ui.theme.Space
+import com.tulipskun.aixodia.ui.theme.aixodia
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+/**
+ * First-launch login screen.
+ *
+ * One way in: GitHub's device flow proves the account in a browser, the engine
+ * that account published is read from its rendezvous repository, and the GitHub
+ * token is traded once for the engine's own session. There is no password here
+ * and no second app to install.
+ */
+@Composable
+fun LoginScreen(
+    onSignedIn: () -> Unit,
+    onOpenSettings: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var error by remember { mutableStateOf("") }
+    var attempt by remember { mutableStateOf<Job?>(null) }
+    var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
+    val store = remember { SettingsStore(context) }
+    val codeLabel = stringResource(R.string.sign_in_clipboard_label)
+    val noBrowser = stringResource(R.string.sign_in_no_browser)
+    val networkError = stringResource(R.string.sign_in_network_error)
+    val failed = stringResource(R.string.sign_in_failed)
+
+    fun copyAndOpen(code: GitHubLogin.DeviceCode) {
+        error = ""
+        val clip = ClipData.newPlainText(codeLabel, code.userCode)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(code.verificationUrl)))
+        } catch (_: ActivityNotFoundException) {
+            error = noBrowser
+        }
+    }
+
+    suspend fun connect(githubToken: String) {
+        val engine = GitHubLogin.findEngine(githubToken)
+        val session = GitHubLogin.engineSession(engine.base, githubToken)
+        if (store.saveEngineSession(engine, session, githubToken)) onSignedIn()
+    }
+
+    fun signIn() {
+        if (attempt != null) return
+        error = ""
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val savedToken = store.githubToken()
+                if (savedToken.isNotBlank()) {
+                    try {
+                        connect(savedToken)
+                        return@launch
+                    } catch (refused: GitHubLogin.Refused) {
+                        if (!refused.githubTokenRejected) throw refused
+                    }
+                }
+
+                val code = GitHubLogin.requestCode()
+                approval = code
+                copyAndOpen(code)
+                val githubToken = GitHubLogin.awaitToken(code)
+                approval = null
+                error = ""
+                // Keep the approved account if Engine discovery or sign-in needs a retry.
+                store.saveGithubToken(githubToken)
+                connect(githubToken)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (refused: GitHubLogin.Refused) {
+                error = refused.message ?: failed
+            } catch (network: IOException) {
+                Log.w("SignIn", "Sign-in network error", network)
+                error = networkError
+            } catch (failure: Exception) {
+                Log.e("SignIn", "Sign-in failed", failure)
+                error = failed
+            } finally {
+                approval = null
+                attempt = null
+            }
+        }
+        attempt = job
+        job.start()
+    }
+
+    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))) {
+        Column(
+            Modifier.fillMaxSize().animateContentSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = Space.s5, vertical = Space.s5),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.aixodia_mark),
+                contentDescription = null,
+                modifier = Modifier.size(56.dp),
+            )
+            Spacer(Modifier.size(Space.s4))
+            Text(
+                stringResource(R.string.sign_in_title),
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.size(Space.s2))
+            Text(
+                stringResource(R.string.sign_in_same_account),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 420.dp),
+            )
+            Spacer(Modifier.size(Space.s5))
+            AnimatedVisibility(
+                visible = error.isNotBlank(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
+                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+                    ) {
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                                .padding(horizontal = Space.s4, vertical = Space.s3),
+                        )
+                    }
+                    Spacer(Modifier.size(Space.s3))
+                }
+            }
+            val code = approval
+            Button(
+                enabled = attempt == null || code != null,
+                onClick = { approval?.let(::copyAndOpen) ?: signIn() },
+                shape = MaterialTheme.shapes.extraLarge,
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                if (attempt != null && code == null) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.size(Space.s2))
+                }
+                if (code != null) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.size(Space.s2))
+                }
+                Text(stringResource(when {
+                    code != null -> R.string.sign_in_copy_and_open
+                    attempt != null -> R.string.sign_in_working
+                    else -> R.string.sign_in_github
+                }))
+            }
+            AnimatedVisibility(
+                visible = code != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Spacer(Modifier.size(Space.s3))
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
+                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(Space.s4),
+                        ) {
+                            Text(
+                                stringResource(R.string.sign_in_clipboard_label),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.size(Space.s2))
+                            Text(
+                                code?.userCode ?: "",
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 2.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.size(Space.s2))
+                            Text(
+                                stringResource(R.string.sign_in_approval_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.size(Space.s2))
+                            Text(
+                                stringResource(R.string.sign_in_working),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.size(Space.s3))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.s2)) {
+                if (attempt != null) {
+                    TextButton(
+                        onClick = {
+                            attempt?.cancel()
+                            approval = null
+                            error = ""
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text(stringResource(R.string.cancel)) }
+                }
+                // Reachable before sign-in on purpose: updating and setting the
+                // engine address do not need a session, and a broken sign-in
+                // must not trap the user in a screen with no way out.
+                TextButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(stringResource(R.string.settings)) }
+            }
+        }
+        Text(
+            "v${BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(Space.s4),
+        )
+    }
+}

@@ -102,7 +102,7 @@ import com.tulipskun.aixodia.readings.EngineReadings
 import com.tulipskun.aixodia.readings.EngineReadingsStore
 import com.tulipskun.aixodia.readings.MetricShape
 import com.tulipskun.aixodia.ui.display.ConsoleBar
-import com.tulipskun.aixodia.ui.display.ScreenHead
+import com.tulipskun.aixodia.ui.display.ScreenHeader
 import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.theme.aixodia
 import com.tulipskun.aixodia.ui.theme.Space
@@ -125,7 +125,7 @@ private const val ALIAS_MAX = 40
  * The first screen: the engines the gateway knows about.
  *
  * It is a screen of the same console the web draws. The bar is [ConsoleBar], the
- * heading is [ScreenHead], and a card has the console's three bands — who, what
+ * heading is [ScreenHeader], and a card has the console's three bands — who, what
  * it reports, what you can do — separated by hairlines rather than shadows. The
  * phone only has three panes behind a card (chat, terminal, screen), so it draws
  * those three as equal peers the way the console draws its actions; the web's
@@ -372,7 +372,7 @@ fun EnginesScreen(
                 ),
             ) {
                 item(key = "screen-head") {
-                    ScreenHead(
+                    ScreenHeader(
                         title = "Engines",
                          meta = "${snapshot.engines.size} engines",
                     )
