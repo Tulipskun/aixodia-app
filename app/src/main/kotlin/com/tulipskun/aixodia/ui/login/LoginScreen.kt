@@ -32,10 +32,12 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -326,27 +328,30 @@ fun LoginScreen(
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text(stringResource(R.string.cancel)) }
                 }
-                // Reachable before sign-in on purpose: updating and setting the
-                // engine address do not need a session, and a broken sign-in
-                // must not trap the user in a screen with no way out.
-                Button(
-                    onClick = onOpenSettings,
-                    shape = MaterialTheme.shapes.extraLarge,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Icon(
-                        Icons.Default.Settings,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.size(Space.s2))
-                    Text(stringResource(R.string.settings))
-                }
+            }
+        }
+        // Reachable before sign-in on purpose: updating and setting the engine
+        // address do not need a session, and a broken sign-in must not trap the
+        // user in a screen with no way out. It sits in the top corner, out of
+        // the sign-in flow's way, where an app-bar action belongs.
+        Surface(
+            onClick = onOpenSettings,
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(Space.s2)
+                .size(48.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                Icon(
+                    Icons.Default.Settings,
+                    contentDescription = stringResource(R.string.settings),
+                    modifier = Modifier.size(22.dp),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
             }
         }
         Text(
