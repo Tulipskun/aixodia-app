@@ -8,13 +8,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.provider.Settings
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -93,6 +95,12 @@ fun LoginScreen(
     var attempt by remember { mutableStateOf<Job?>(null) }
     var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
     val store = remember { SettingsStore(context) }
+    // The system animator scale is the platform's reduced-motion switch: at 0 the
+    // user has asked for no animation, so card appearances and size changes apply
+    // instantly instead of running the fade below.
+    val reducedMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
     val codeLabel = stringResource(R.string.sign_in_clipboard_label)
     val noBrowser = stringResource(R.string.sign_in_no_browser)
     val networkError = stringResource(R.string.sign_in_network_error)
@@ -165,7 +173,9 @@ fun LoginScreen(
 
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))) {
         Column(
-            Modifier.fillMaxSize().animateContentSize().verticalScroll(rememberScrollState())
+            Modifier.fillMaxSize()
+                .then(if (reducedMotion) Modifier else Modifier.animateContentSize())
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = Space.s5, vertical = Space.s5),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -192,8 +202,8 @@ fun LoginScreen(
             Spacer(Modifier.size(Space.s5))
             AnimatedVisibility(
                 visible = error.isNotBlank(),
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(
@@ -246,8 +256,8 @@ fun LoginScreen(
             }
             AnimatedVisibility(
                 visible = code != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Spacer(Modifier.size(Space.s3))
@@ -263,7 +273,7 @@ fun LoginScreen(
                         ) {
                             Text(
                                 stringResource(R.string.sign_in_clipboard_label),
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                             )
@@ -287,7 +297,7 @@ fun LoginScreen(
                             Spacer(Modifier.size(Space.s2))
                             Text(
                                 stringResource(R.string.sign_in_working),
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                             )
