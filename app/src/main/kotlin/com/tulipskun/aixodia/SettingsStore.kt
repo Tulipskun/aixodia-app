@@ -430,12 +430,16 @@ class SettingsStore(private val ctx: Context) {
         saveSessionCredentials(value, expiresAt, "", 0L)
 
     /**
-     * The phone has signed in and recorded the account's published engine.
-     * Keep the cached app available while discovery renews an expired session.
+     * The phone has signed in. The GitHub token alone is the sign-in: the
+     * account was proven in the browser, and the engine session is only the
+     * credential for reaching that engine, renewed by discovery in the
+     * background. Gating the home screen on the session would trap a signed-in
+     * phone on the login screen whenever the engine is down.
      */
     val isSignedInFlow: Flow<Boolean> = ctx.ds.data.map { prefs ->
-        prefs[engineDiscovered] == true &&
-            TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank()
+        TokenCipher.open(prefs[githubAccess].orEmpty()).isNotBlank() ||
+            (prefs[engineDiscovered] == true &&
+                TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank())
     }.distinctUntilChanged()
 
     suspend fun saveProvidersCache(daemonUrl: String, json: String) {

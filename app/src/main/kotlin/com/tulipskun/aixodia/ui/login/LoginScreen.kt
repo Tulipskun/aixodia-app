@@ -149,6 +149,26 @@ fun LoginScreen(
         if (store.saveEngineSession(engine, session, githubToken)) onSignedIn()
     }
 
+    // The GitHub login is already proven by the time this runs. Reaching the
+    // engine is discovery's job, renewed in the background, so an engine that
+    // is down, unpublished, or refusing the exchange must not trap the user
+    // on this screen: enter the app and let discovery catch up. A rejected
+    // GitHub token is the one failure that is still the login's to report.
+    suspend fun connectOrEnterHome(githubToken: String) {
+        try {
+            connect(githubToken)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refused: GitHubLogin.Refused) {
+            if (refused.githubTokenRejected) throw refused
+            Log.w("SignIn", "Engine sign-in deferred: ${refused.message}")
+            onSignedIn()
+        } catch (e: Exception) {
+            Log.w("SignIn", "Engine sign-in deferred: ${e.message}")
+            onSignedIn()
+        }
+    }
+
     fun signIn() {
         if (attempt != null) return
         error = ""
@@ -158,10 +178,11 @@ fun LoginScreen(
                 val savedToken = store.githubToken()
                 if (savedToken.isNotBlank()) {
                     try {
-                        connect(savedToken)
+                        connectOrEnterHome(savedToken)
                         return@launch
                     } catch (refused: GitHubLogin.Refused) {
-                        if (!refused.githubTokenRejected) throw refused
+                        // The saved token was rejected: fall through to a
+                        // fresh device flow below.
                     }
                 }
 
@@ -173,7 +194,7 @@ fun LoginScreen(
                 error = ""
                 // Keep the approved account if Engine discovery or sign-in needs a retry.
                 store.saveGithubToken(githubToken)
-                connect(githubToken)
+                connectOrEnterHome(githubToken)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (refused: GitHubLogin.Refused) {
