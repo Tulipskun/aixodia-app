@@ -3,6 +3,7 @@ package com.tulipskun.aixodia
 import android.content.Context
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -108,6 +109,11 @@ class SettingsStore(private val ctx: Context) {
     private val enginesJson = stringPreferencesKey("engines_json")
     private val activeEngineId = stringPreferencesKey("active_engine_id")
     private val enginesFetchedAt = stringPreferencesKey("engines_fetched_at")
+    // Engines this phone forgot on purpose, by published base. The catalog is
+    // rebuilt from the rendezvous announcement on every refresh, so without
+    // the base being remembered here a deleted engine would simply reappear
+    // with the next read.
+    private val removedEngineBases = stringPreferencesKey("removed_engine_bases")
     // The folder the file manager was last looking at. It is the machine's path,
     // not the phone's, and the reader expects to come back to where they were.
     private val filesPath = stringPreferencesKey("files_path")
@@ -301,6 +307,15 @@ class SettingsStore(private val ctx: Context) {
         return saved
     }
 
+    /** The published bases this phone forgot on purpose; see [removeEngine]. */
+    private fun Preferences.removedBases(): Set<String> =
+        (this[removedEngineBases] ?: "")
+            .split(",").map { it.trim() }.filter(String::isNotBlank).toSet()
+
+    /** The published bases this phone forgot on purpose; see [removeEngine]. */
+    suspend fun removedEngineBases(): Set<String> =
+        ctx.ds.data.first().removedBases()
+
     /**
      * The whole published catalog, with [activeBase] selected. A name a person
      * gave an engine is local to this phone now and survives the refresh: the
@@ -313,7 +328,10 @@ class SettingsStore(private val ctx: Context) {
     ) {
         val aliases = EngineCatalog.parse(this[enginesJson].orEmpty())
             .associate { it.url to it.alias }
-        val entries = published.map { found ->
+        val excluded = removedBases()
+        val entries = published
+            .filter { it.base !in excluded }
+            .map { found ->
             EngineEntry(
                 id = found.base,
                 name = found.engine.ifBlank { found.base },
@@ -375,15 +393,29 @@ class SettingsStore(private val ctx: Context) {
         }
     }
 
-    /** Forgets one stored engine locally, selecting the next one if it was active. */
+    /**
+     * Forgets one stored engine on this phone, and remembers the forgetting.
+     *
+     * The machine itself is untouched — it still publishes itself and other
+     * phones still find it — but the base joins the removed set, so the next
+     * catalog refresh from the rendezvous announcement does not bring the
+     * row straight back. When the forgotten engine was the active one, no
+     * address is pointed at it any more: the caller selects the next engine
+     * (with its session exchange) when one remains.
+     */
     suspend fun removeEngine(id: String) {
         ctx.ds.edit { prefs ->
-            val entries = EngineCatalog.parse(prefs[enginesJson].orEmpty()).filter { it.id != id }
+            val parsed = EngineCatalog.parse(prefs[enginesJson].orEmpty())
+            val forgotten = parsed.filter { it.id == id }.map { it.url }
+            if (forgotten.isNotEmpty()) {
+                prefs[removedEngineBases] =
+                    (prefs.removedBases() + forgotten).joinToString(",")
+            }
+            val entries = parsed.filter { it.id != id }
             prefs.writeCatalogEntries(entries)
             if (prefs[activeEngineId] == id) {
-                val next = entries.firstOrNull()
-                prefs[activeEngineId] = next?.id.orEmpty()
-                if (next != null) prefs.writeDaemon(next.url)
+                prefs[activeEngineId] = ""
+                prefs.writeDaemon("")
             }
         }
     }
@@ -450,6 +482,8 @@ class SettingsStore(private val ctx: Context) {
             it.remove(refreshToken)
             it.remove(refreshExpiresAt)
             it.remove(engineDiscovered)
+            // A new account must not inherit the last one's forgotten engines.
+            it.remove(removedEngineBases)
         }
     }
 

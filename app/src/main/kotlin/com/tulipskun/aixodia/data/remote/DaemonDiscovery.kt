@@ -116,19 +116,26 @@ class DaemonDiscovery(
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)
+                // An engine this phone forgot stays forgotten: it is neither
+                // listed nor fallen back to as the target.
+                val visible = published.filter { it.base !in settings.removedEngineBases() }
+                if (visible.isEmpty()) {
+                    report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
+                    return
+                }
                 val snapshot = settings.engineSnapshot()
                 val activeEntry = EngineCatalog.select(
                     EngineCatalog.parse(snapshot.json),
                     snapshot.activeId,
                 )
-                val target = published.firstOrNull { it.engine == activeEntry?.name }
-                    ?: published.firstOrNull { normalise(it.base) == normalise(current.daemonUrl) }
-                    ?: published.first()
+                val target = visible.firstOrNull { it.engine == activeEntry?.name }
+                    ?: visible.firstOrNull { normalise(it.base) == normalise(current.daemonUrl) }
+                    ?: visible.first()
                 val moved = normalise(target.base) != normalise(current.daemonUrl)
-                settings.saveEngineCatalog(published, target.base, githubToken, current.daemonUrl)
+                settings.saveEngineCatalog(visible, target.base, githubToken, current.daemonUrl)
                 if (moved || (needsSession && node?.online == true)) {
                     val session = GitHubLogin.engineSession(target.base, githubToken)
-                    if (settings.saveEngineSession(published, target, session, githubToken, current.daemonUrl)) {
+                    if (settings.saveEngineSession(visible, target, session, githubToken, current.daemonUrl)) {
                         lastStartedAt = if (moved) 0L else node?.startedAt ?: lastStartedAt
                         socket.reconnect()
                         report(DiscoveryPhase.CONNECTED, tunnelUrl = target.base)

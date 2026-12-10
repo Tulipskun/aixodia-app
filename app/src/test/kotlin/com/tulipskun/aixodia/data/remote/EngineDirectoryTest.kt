@@ -37,6 +37,7 @@ class EngineDirectoryTest {
             ConnConfig("", daemon, "", "", "", "s", sessionToken = "A"),
         )
         whenever(settings.githubToken()).thenReturn("")
+        whenever(settings.currentEngineId()).thenReturn(activeId)
         return settings
     }
 
@@ -105,6 +106,63 @@ class EngineDirectoryTest {
         val settings = settings()
         assertNull(EngineDirectory(settings).select("gone"))
         verify(settings, never()).selectEngine(any(), any())
+    }
+
+    @Test
+    fun `deleting an engine forgets it locally and writes nothing anywhere else`() = runBlocking {
+        // The list is this phone's mirror of the rendezvous announcement:
+        // there is no registry row to delete. The machine keeps publishing;
+        // this phone forgets, and the forgetting is what must stick.
+        val settings = settings()
+        val answer = EngineDirectory(settings).delete("work-1")
+        verify(settings).removeEngine("work-1")
+        verify(settings, never()).selectEngine(any(), any())
+        verify(settings, never()).saveEngineSession(any(), any(), any(), any(), any())
+        assertEquals(EngineDeleteAnswer.Deleted("work-1"), answer)
+    }
+
+    @Test
+    fun `deleting the active engine moves to the next remaining engine`() = runBlocking {
+        val settings = settings(activeId = "m-8a7d1192")
+        whenever(settings.githubToken()).thenReturn("gh-token")
+        val directory = EngineDirectory(
+            settings,
+            engineSession = { base, _ -> GitHubLogin.Session("me", "tok-$base", 1_800_000_000L) },
+        )
+        val answer = directory.delete("m-8a7d1192")
+        verify(settings).removeEngine("m-8a7d1192")
+        verify(settings).saveEngineSession(
+            any(),
+            eq(GitHubLogin.Rendezvous("https://engine.example.test/work-1", "Work")),
+            any(),
+            eq("gh-token"),
+            isNull(),
+        )
+        assertEquals(EngineDeleteAnswer.Deleted("m-8a7d1192"), answer)
+    }
+
+    @Test
+    fun `deleting an engine that is not listed changes nothing`() = runBlocking {
+        val settings = settings()
+        val answer = EngineDirectory(settings).delete("gone")
+        verify(settings, never()).removeEngine(any())
+        assertEquals(EngineDeleteAnswer.Failed("no such engine on this phone"), answer)
+    }
+
+    @Test
+    fun `renaming writes the caption locally`() = runBlocking {
+        val settings = settings()
+        val answer = EngineDirectory(settings).rename("work-1", "  Bench  ")
+        verify(settings).setEngineAlias("work-1", "Bench")
+        assertEquals(EngineRenameAnswer.Saved("work-1", "Bench"), answer)
+    }
+
+    @Test
+    fun `renaming an engine that is not listed changes nothing`() = runBlocking {
+        val settings = settings()
+        val answer = EngineDirectory(settings).rename("gone", "Bench")
+        verify(settings, never()).setEngineAlias(any(), any())
+        assertEquals("Cannot rename: no engine named gone on this phone", answer.headline())
     }
 
     @Test

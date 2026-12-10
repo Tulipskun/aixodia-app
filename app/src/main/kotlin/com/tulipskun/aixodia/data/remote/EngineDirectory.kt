@@ -1,19 +1,15 @@
 package com.tulipskun.aixodia.data.remote
 
-import android.util.Log
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.SettingsStore
-import com.tulipskun.aixodia.data.runCatchingCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 /**
@@ -27,7 +23,6 @@ import java.util.concurrent.TimeUnit
 class EngineDirectory(
     private val settings: SettingsStore,
     private val client: OkHttpClient = client(),
-    private val clientToken: ClientToken = ClientToken.shared,
     private val engineSession: suspend (base: String, githubToken: String) -> GitHubLogin.Session =
         { base, token -> GitHubLogin.engineSession(base, token) },
 ) {
@@ -184,69 +179,42 @@ class EngineDirectory(
     }
 
     /**
-     * Asks the gateway to forget an engine.
+     * Forgets one engine on this phone.
      *
-     * The registry is written by exactly one Worker, and that is the whole point
-     * of asking it: the row is the one place every client reads, so a delete here
-     * is a delete in the console's switcher and on the sign-in Worker's revocation
-     * list as well. The phone deletes nothing locally — the next [refresh] simply
-     * answers without the row.
-     *
-     * The request carries this phone's session, because a write to the registry is
-     * not something an anonymous caller may do. A gateway that says the engine is
-     * still beating is reported as exactly that: the machine would rewrite its own
-     * row within twenty seconds.
+     * There is no registry row to delete any more: the list is this phone's
+     * mirror of the rendezvous announcement, and the announcement belongs to
+     * the machines. Deleting therefore forgets the engine locally and
+     * persistently (see [SettingsStore.removeEngine]) — the machine keeps
+     * running and keeps publishing, other phones still find it, and its
+     * address is not taken down. When the forgotten engine was the active
+     * one, the phone moves to the next remaining engine through the same
+     * pick a card tap makes, session exchange included.
      */
-    suspend fun delete(id: String): EngineDeleteAnswer = withContext(Dispatchers.IO) {
-        val (base, token) = writeTarget()
-            ?: return@withContext EngineDeleteAnswer.Failed("this phone has no gateway address")
-        if (token.isBlank()) return@withContext EngineDeleteAnswer.Failed("sign in to AIxodia first")
-        val url = "$base/api/engines/$id"
-        val answer = runCatchingCancellable {
-            val request = Request.Builder().url(url)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/json")
-                .delete()
-                .build()
-            client.newCall(request).execute().use { response ->
-                EngineDeleteAnswer.parse(response.body?.string().orEmpty(), response.code)
-            }
-        }.getOrElse {
-            Log.w("Engines", "delete $id: $it")
-            EngineDeleteAnswer.Failed("couldn't reach the gateway")
+    suspend fun delete(id: String): EngineDeleteAnswer {
+        val entry = catalog().firstOrNull { it.id == id.trim() }
+            ?: return EngineDeleteAnswer.Failed("no such engine on this phone")
+        val wasActive = settings.currentEngineId() == entry.id
+        settings.removeEngine(entry.id)
+        if (wasActive) {
+            catalog().firstOrNull { it.id != entry.id }?.let { select(it.id) }
         }
-        if (answer is EngineDeleteAnswer.Deleted) settings.removeEngine(answer.id)
-        answer
+        return EngineDeleteAnswer.Deleted(entry.id)
     }
 
     /**
      * Gives an engine a name, without moving its id.
      *
-     * The id is the machine's own address, so a rename is a caption written into
-     * one column the engine never touches. An empty name clears it, and the card
-     * goes back to drawing the machine's own name.
+     * The alias is a caption on this phone only — the rendezvous carries
+     * addresses, not names a person chose — so this writes the stored
+     * catalog and nothing else. An empty name clears it, and the card goes
+     * back to drawing the machine's own name.
      */
-    suspend fun rename(id: String, alias: String): EngineRenameAnswer = withContext(Dispatchers.IO) {
-        val (base, token) = writeTarget()
-            ?: return@withContext EngineRenameAnswer.Failed("this phone has no gateway address")
-        if (token.isBlank()) return@withContext EngineRenameAnswer.Failed("sign in to AIxodia first")
-        val body = org.json.JSONObject().put("alias", alias).toString()
-        val answer = runCatchingCancellable {
-            val request = Request.Builder().url("$base/api/engines/$id")
-                .header("Authorization", "Bearer $token")
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .patch(body.toRequestBody("application/json".toMediaType()))
-                .build()
-            client.newCall(request).execute().use { response ->
-                EngineRenameAnswer.parse(response.body?.string().orEmpty(), response.code)
-            }
-        }.getOrElse {
-            Log.w("Engines", "rename $id: $it")
-            EngineRenameAnswer.Failed("couldn't reach the gateway")
-        }
-        if (answer is EngineRenameAnswer.Saved) settings.setEngineAlias(answer.id, answer.alias)
-        answer
+    suspend fun rename(id: String, alias: String): EngineRenameAnswer {
+        val entry = catalog().firstOrNull { it.id == id.trim() }
+            ?: return EngineRenameAnswer.Failed("no engine named ${id.trim()} on this phone")
+        val clean = alias.trim()
+        settings.setEngineAlias(entry.id, clean)
+        return EngineRenameAnswer.Saved(entry.id, clean)
     }
 
     /**
@@ -258,7 +226,7 @@ class EngineDirectory(
      */
     companion object {
         /**
-         * The one HTTP client the gateway's lists are read with.
+         * The one HTTP client the engine probes are read with.
          *
          * Shared with the device list rather than built twice: both ask the same
          * host, and a dialler that resolved one name differently from the other
@@ -270,11 +238,5 @@ class EngineDirectory(
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .build()
-    }
-
-    private suspend fun writeTarget(): Pair<String, String>? {
-        val base = EngineCatalog.registryUrl(settings.current().daemonUrl) ?: return null
-        val token = runCatching { clientToken.get(settings.current(), settings) }.getOrDefault("")
-        return base to token
     }
 }

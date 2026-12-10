@@ -95,7 +95,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
-import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
 import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.data.remote.Health
 import com.tulipskun.aixodia.data.remote.HistoryApi
@@ -534,18 +533,18 @@ fun EnginesScreen(
     }
 
     // Deleting is the one irreversible verb in this screen, so it is asked about
-    // in words, with the machine's name in them, and with what it does: the row,
-    // the hostname and the tunnel.
+    // in words, with the machine's name in them, and with what it does: the
+    // engine is forgotten on this phone, and only here.
     deleteEngine.value?.let { engine ->
         AlertDialog(
             onDismissRequest = { deleteEngine.value = null },
             title = { Text("Delete ${engine.displayName}?") },
             text = {
                 Text(
-                    "It is removed from the engine list for every client, and its address is " +
-                        "taken down with it: the DNS record, the tunnel and the keys that made it " +
-                        "reachable. The machine itself is not touched, and an engine that starts " +
-                        "again makes a fresh address for itself.",
+                    "It is forgotten on this phone: it leaves the list here and " +
+                        "stays gone, even though the machine itself keeps running " +
+                        "and publishing. Other phones will still find it, and its " +
+                        "address is not taken down.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -557,21 +556,10 @@ fun EnginesScreen(
                         deleteEngine.value = null
                         menuWorking.value = DELETE
                         menuNote.value = ""
-                        // Whose address this phone is dialling, before the list
-                        // changes under it.
-                         val wasActive = snapshot.active?.id == engine.id
                         scope.launch {
-                            val answer = engines.delete(engine.id)
-                            menuNote.value = answer.headline()
+                            menuNote.value = engines.delete(engine.id).headline()
                             menuWorking.value = ""
                             reload()
-                            if (answer is EngineDeleteAnswer.Deleted && wasActive) {
-                                // A phone pointed at the row that just went away
-                                // has to be pointed somewhere that exists.
-                             engines.snapshot().engines
-                                    .firstOrNull { it.id != engine.id }
-                                    ?.let { engines.select(it.id) }
-                            }
                         }
                     },
                 ) {
