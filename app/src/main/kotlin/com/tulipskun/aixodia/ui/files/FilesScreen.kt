@@ -105,7 +105,8 @@ fun FilesScreen(
     var listing by remember { mutableStateOf<RemoteDirectory?>(null) }
     var loading by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
+    var listError by remember { mutableStateOf("") }
+    var actionError by remember { mutableStateOf("") }
     var transfer by remember { mutableStateOf<Transfer?>(null) }
     var newFolder by remember { mutableStateOf(false) }
     var folderName by remember { mutableStateOf("") }
@@ -129,7 +130,7 @@ fun FilesScreen(
         path = target
         pathInput = target
         loading = true
-        error = ""
+        listError = ""
         scope.launch {
             runCatching { api.list(target) }
                 .onSuccess {
@@ -141,7 +142,7 @@ fun FilesScreen(
                     // folder the next open lands in.
                     settings.saveFilesPath(it.path)
                 }
-                .onFailure { error = it.message ?: "Cannot list folder" }
+                .onFailure { listError = it.message ?: "Cannot list folder" }
             loading = false
         }
     }
@@ -178,7 +179,7 @@ fun FilesScreen(
                 )
                 busy = false
                 transfer = null
-                if (failures.isNotEmpty()) error = failures.joinToString("\n")
+                if (failures.isNotEmpty()) actionError = failures.joinToString("\n")
                 load(target)
             }
         }
@@ -190,7 +191,7 @@ fun FilesScreen(
             .setDataAndType(uri, mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         runCatching { context.startActivity(Intent.createChooser(intent, "Open with")) }
-            .onFailure { error = "No app can open $name" }
+            .onFailure { actionError = "No app can open $name" }
     }
 
     val downloadPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -203,7 +204,7 @@ fun FilesScreen(
                 runCatching {
                     api.download(file.path, uri) { done, total -> transfer = Transfer(file.name, done, total) }
                 }
-                    .onFailure { error = it.message ?: "Download failed" }
+                    .onFailure { actionError = it.message ?: "Download failed" }
                     .onSuccess { if (wanted) openInSystem(uri, file.name) }
                 busy = false
                 transfer = null
@@ -240,7 +241,7 @@ fun FilesScreen(
                     }.onFailure { failures += file.name + ": " + (it.message ?: "download failed") }
                 }
                 busy = false
-                if (failures.isNotEmpty()) error = failures.joinToString("\n")
+                if (failures.isNotEmpty()) actionError = failures.joinToString("\n")
                 selection = emptySet()
             }
         }
@@ -384,8 +385,11 @@ fun FilesScreen(
                     Text("Transferring…", style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (error.isNotBlank()) {
-                Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (listError.isNotBlank()) {
+                Text(listError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            if (actionError.isNotBlank()) {
+                Text(actionError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
             if (loading) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -436,7 +440,7 @@ fun FilesScreen(
                     val target = path.trimEnd('/') + "/" + folderName.trim()
                     busy = true
                     scope.launch {
-                        runCatching { api.mkdir(target) }.onFailure { error = it.message ?: "Create failed" }
+                        runCatching { api.mkdir(target) }.onFailure { actionError = it.message ?: "Create failed" }
                         busy = false
                         newFolder = false
                         load(path)
@@ -458,7 +462,7 @@ fun FilesScreen(
                     val target = file.path.substringBeforeLast('/') + "/" + editName.trim()
                     busy = true
                     scope.launch {
-                        runCatching { api.rename(file.path, target) }.onFailure { error = it.message ?: "Rename failed" }
+                        runCatching { api.rename(file.path, target) }.onFailure { actionError = it.message ?: "Rename failed" }
                         busy = false
                         action = null
                         selected = null
@@ -476,7 +480,7 @@ fun FilesScreen(
                 TextButton(onClick = {
                     busy = true
                     scope.launch {
-                        runCatching { api.chmod(file.path, mode) }.onFailure { error = it.message ?: "chmod failed" }
+                        runCatching { api.chmod(file.path, mode) }.onFailure { actionError = it.message ?: "chmod failed" }
                         busy = false
                         action = null
                         selected = null
@@ -495,7 +499,7 @@ fun FilesScreen(
                     busy = true
                     scope.launch {
                         runCatching { api.delete(file.path, recursive = file.isDirectory) }
-                            .onFailure { error = it.message ?: "Delete failed" }
+                            .onFailure { actionError = it.message ?: "Delete failed" }
                         busy = false
                         action = null
                         selected = null
@@ -525,7 +529,7 @@ fun FilesScreen(
                         }
                         busy = false
                         confirmDeleteSelection = false
-                        if (failures.isNotEmpty()) error = failures.joinToString("\n")
+                        if (failures.isNotEmpty()) actionError = failures.joinToString("\n")
                         load(path)
                     }
                 }, enabled = !busy) {

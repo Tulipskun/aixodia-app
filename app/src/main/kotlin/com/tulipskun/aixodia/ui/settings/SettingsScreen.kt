@@ -127,9 +127,13 @@ fun SettingsScreen(
     val tokenFields by settings.tokenFieldsFlow(curEndpoint).collectAsStateWithLifecycle(initialValue = emptyList<TokenField>())
 
     var address by rememberSaveable(curEndpoint) { mutableStateOf(curEndpoint) }
-    var msg by remember { mutableStateOf("") }
+    var providersMsg by remember { mutableStateOf("") }
+    var connectionMsg by remember { mutableStateOf("") }
     // Set where the outcome is known, never inferred from the wording later.
-    var msgIsError by remember { mutableStateOf(false) }
+    var connectionMsgIsError by remember { mutableStateOf(false) }
+    var agentMsg by remember { mutableStateOf("") }
+    var agentMsgIsError by remember { mutableStateOf(false) }
+    var tokenMsg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var providers by remember { mutableStateOf<List<ProviderStatus>>(emptyList()) }
@@ -188,8 +192,7 @@ fun SettingsScreen(
             }
         } else {
             Log.w("Settings", "providers: ${loaded.exceptionOrNull()}")
-            msg = "Couldn't load providers. Check the connection and try again."
-            msgIsError = true
+            providersMsg = "Couldn't load providers. Check the connection and try again."
         }
         runCatchingCancellable { history.models() }.getOrNull()?.let {
             catalogue = it.providers
@@ -253,7 +256,7 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-            if (msg.isNotBlank()) StatusBanner(msg, msgIsError)
+            if (providersMsg.isNotBlank()) StatusBanner(providersMsg, true)
 
             if (page == SettingsPage.Main) {
                 SettingsNavRow("Connection", "") { page = SettingsPage.Connection }
@@ -263,6 +266,7 @@ fun SettingsScreen(
 
             if (page == SettingsPage.Connection) {
                 val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle(initialValue = false)
+                if (connectionMsg.isNotBlank()) StatusBanner(connectionMsg, connectionMsgIsError)
                 SectionCard("Account", "") {
                     if (isSignedIn) {
                         Text("Signed in with GitHub", style = MaterialTheme.typography.bodyMedium)
@@ -294,12 +298,12 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
-                                busy = true; msg = ""
+                                busy = true; connectionMsg = ""
                                 scope.launch {
                                     settings.saveDaemon(address)
                                     val result = runCatching { history.ping() }
-                                    msg = result.fold({ "Connected — ${it} sessions" }, { "Connection failed: ${it.message}" })
-                                    msgIsError = result.isFailure
+                                    connectionMsg = result.fold({ "Connected — ${it} sessions" }, { "Connection failed: ${it.message}" })
+                                    connectionMsgIsError = result.isFailure
                                     busy = false
                                 }
                             },
@@ -330,8 +334,8 @@ fun SettingsScreen(
                             scope.launch {
                                 settings.saveDaemon(engine)
                                 address = engine
-                                msg = "Using Engine URL"
-                                msgIsError = false
+                                connectionMsg = "Using Engine URL"
+                                connectionMsgIsError = false
                             }
                         },
                     )
@@ -339,6 +343,7 @@ fun SettingsScreen(
             }
 
             if (page == SettingsPage.Agent) {
+            if (agentMsg.isNotBlank()) StatusBanner(agentMsg, agentMsgIsError)
             SectionCard("Agent default models (global)", "") {
                 Button(onClick = { showAgentDialog = true }, modifier = Modifier.fillMaxWidth()) {
                     Text("Open agent model settings")
@@ -368,12 +373,14 @@ fun SettingsScreen(
                     onClick = {
                         busy = true
                         scope.launch {
-                            msg = history.saveAgentSettings(
+                            val result = history.saveAgentSettings(
                                 SettingsView(
                                     main = AgentSettings(mainRoute.provider, mainRoute.model, mainGeneration),
                                 ),
                                 clearMain = clearedMain,
                             )
+                            agentMsg = result
+                            agentMsgIsError = result != "Agent settings saved"
                             clearedMain = emptyList()
                             load(false)
                             busy = false
@@ -409,8 +416,7 @@ fun SettingsScreen(
                         onClick = {
                             val parsed = TokenField.parse(fieldSpec)
                             if (parsed.isEmpty()) {
-                                msgIsError = true
-                                msg = "Unknown field name — allowed: " +
+                                tokenMsg = "Unknown field name — allowed: " +
                                     TokenField.entries.joinToString(", ") { it.name }
                                 return@Button
                             }
@@ -431,6 +437,7 @@ fun SettingsScreen(
                         enabled = curEndpoint.isNotBlank(),
                     ) { Text("Use with this provider only") }
                 }
+                if (tokenMsg.isNotBlank()) StatusBanner(tokenMsg, true)
                 if (curEndpoint.isNotBlank()) {
                     Text(
                         "provider: $curEndpoint",
@@ -507,8 +514,8 @@ fun SettingsScreen(
                     // select() writes id+url; the probe already checked health,
                     // and the returned version is shown for feedback only.
                     address = chosen.url
-                    msg = "Using ${chosen.name}${probe.version.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""}"
-                    msgIsError = false
+                    connectionMsg = "Using ${chosen.name}${probe.version.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""}"
+                    connectionMsgIsError = false
                     engineMsg = ""
                     engineSnapshot = engines.snapshot()
                     // The sockets read daemonUrl from settings, so reconnect

@@ -11,7 +11,6 @@ import android.os.PersistableBundle
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateContentSize
@@ -112,6 +111,7 @@ fun LoginScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf("") }
+    var browserError by remember { mutableStateOf("") }
     var attempt by remember { mutableStateOf<Job?>(null) }
     var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
     var updateAttempt by remember { mutableStateOf<Job?>(null) }
@@ -131,7 +131,7 @@ fun LoginScreen(
     val failed = stringResource(R.string.sign_in_failed)
 
     fun copyAndOpen(code: GitHubLogin.DeviceCode) {
-        error = ""
+        browserError = ""
         val clip = ClipData.newPlainText(codeLabel, code.userCode)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras = PersistableBundle().apply {
@@ -142,7 +142,7 @@ fun LoginScreen(
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(code.verificationUrl)))
         } catch (_: ActivityNotFoundException) {
-            error = noBrowser
+            browserError = noBrowser
         }
     }
 
@@ -155,6 +155,7 @@ fun LoginScreen(
     fun signIn() {
         if (attempt != null) return
         error = ""
+        browserError = ""
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val savedToken = store.githubToken()
@@ -264,20 +265,22 @@ fun LoginScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Start,
-                modifier = Modifier.widthIn(max = 420.dp),
+                modifier = Modifier.widthIn(max = 360.dp),
             )
-            Spacer(Modifier.size(Space.s5))
-            AnimatedVisibility(
-                visible = error.isNotBlank(),
-                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
-                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
+            Spacer(Modifier.size(Space.s3))
+            Box(
+                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().heightIn(min = 60.dp),
             ) {
-                Column(horizontalAlignment = Alignment.Start) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = error.isNotBlank(),
+                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
+                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
+                ) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer,
                         border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
-                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             error,
@@ -289,7 +292,6 @@ fun LoginScreen(
                                 .padding(horizontal = Space.s4, vertical = Space.s3),
                         )
                     }
-                    Spacer(Modifier.size(Space.s3))
                 }
             }
             val code = approval
@@ -304,7 +306,7 @@ fun LoginScreen(
                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
                 border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
-                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 52.dp),
+                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().heightIn(min = 52.dp),
             ) {
                 if (attempt != null && code == null) {
                     CircularProgressIndicator(
@@ -328,18 +330,20 @@ fun LoginScreen(
                     else -> R.string.sign_in_github
                 }))
             }
-            AnimatedVisibility(
-                visible = code != null,
-                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
-                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
+            Spacer(Modifier.size(Space.s3))
+            Box(
+                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().heightIn(min = 112.dp),
             ) {
-                Column(horizontalAlignment = Alignment.Start) {
-                    Spacer(Modifier.size(Space.s3))
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = code != null,
+                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
+                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
+                ) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
-                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
                             horizontalAlignment = Alignment.Start,
@@ -361,6 +365,15 @@ fun LoginScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Start,
                             )
+                            if (browserError.isNotBlank()) {
+                                Spacer(Modifier.size(Space.s2))
+                                Text(
+                                    browserError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Start,
+                                )
+                            }
                         }
                     }
                 }
@@ -373,6 +386,7 @@ fun LoginScreen(
                             attempt?.cancel()
                             approval = null
                             error = ""
+                            browserError = ""
                         },
                         shape = MaterialTheme.shapes.extraLarge,
                         colors = ButtonDefaults.buttonColors(
