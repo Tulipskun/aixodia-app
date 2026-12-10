@@ -294,6 +294,57 @@ class DaemonDiscoveryTest {
         }
     }
 
+    @Test
+    fun `a forced refresh reads the announcement while the current engine is answering`() { runBlocking {
+        val oldUrl = "https://old-tunnel.example.com"
+        val newUrl = "https://new-tunnel.example.com"
+        val published = listOf(
+            GitHubLogin.Rendezvous(oldUrl, "work-1"),
+            GitHubLogin.Rendezvous(newUrl, "work-2"),
+        )
+        val announcementReads = java.util.concurrent.atomic.AtomicInteger(0)
+        val settings: SettingsStore = mock()
+        whenever(settings.current()).thenReturn(
+            ConnConfig(oldUrl, oldUrl, "", sessionId = "s", sessionToken = "old-session"),
+        )
+        whenever(settings.isConfigured()).thenReturn(true)
+        whenever(settings.githubToken()).thenReturn("github-oauth")
+        whenever(settings.engineSnapshot()).thenReturn(
+            SettingsStore.EngineSnapshot(
+                json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
+                activeId = oldUrl,
+                fetchedAt = 0L,
+            ),
+        )
+        whenever(settings.saveEngineCatalog(published, oldUrl, "github-oauth", oldUrl)).thenReturn(true)
+        val history: HistoryApi = mock()
+        whenever(history.node()).thenReturn(node(oldUrl, online = true))
+        val transport = FakeTransport()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val discovery = DaemonDiscovery(settings, history, transport, scope) {
+            announcementReads.incrementAndGet()
+            published
+        }
+        try {
+            discovery.start()
+            assertTrue(
+                "the answering engine is reported without any announcement read",
+                awaitUntil { discovery.state.value.tunnelUrl == oldUrl },
+            )
+            assertEquals(0, announcementReads.get())
+            discovery.refreshNow()
+            assertTrue(
+                "a forced refresh reads the announcement anyway",
+                awaitUntil { announcementReads.get() > 0 },
+            )
+            // Reaching the announcement at all is the assertion: the catalog
+            // is saved from it unconditionally on that path, and verifying a
+            // suspend call on this mock is what used to NPE here.
+        } finally {
+            scope.cancel()
+        }
+    } }
+
     private suspend fun awaitUntil(millis: Long = 3_000, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < deadline) {

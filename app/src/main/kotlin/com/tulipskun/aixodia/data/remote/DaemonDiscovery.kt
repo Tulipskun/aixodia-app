@@ -50,7 +50,7 @@ class DaemonDiscovery(
     private val findEngines: suspend (String) -> List<GitHubLogin.Rendezvous> = { GitHubLogin.findEngines(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
-    private val checkRequests = Channel<Unit>(Channel.CONFLATED)
+    private val checkRequests = Channel<Boolean>(Channel.CONFLATED)
 
     /** What discovery last saw, for the settings screen to show. */
     val state: StateFlow<DiscoveryState> = _state
@@ -63,7 +63,17 @@ class DaemonDiscovery(
     private var lastStartedAt = 0L
 
     fun checkNow() {
-        checkRequests.trySend(Unit)
+        checkRequests.trySend(false)
+    }
+
+    /**
+     * A check the user asked for: reads the rendezvous announcement even when
+     * the current engine is answering and its session is still good, which is
+     * the case the routine poll skips — so a second engine published since
+     * the last visit appears on this tap instead of on some later failure.
+     */
+    fun refreshNow() {
+        checkRequests.trySend(true)
     }
 
     fun start() {
@@ -78,21 +88,22 @@ class DaemonDiscovery(
             socket.state.collect { lastRow?.let { _state.value = shownFor(it) } }
         }
         scope.launch {
+            var forceNext = false
             while (isActive) {
                 try {
-                    checkEngine()
+                    checkEngine(forceNext)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
                     Log.w(TAG, "Engine discovery failed: ${e.message}")
                     report(DiscoveryPhase.UNREACHABLE, error = e.message?.take(120).orEmpty())
                 }
-                withTimeoutOrNull(30_000L) { checkRequests.receive() }
+                forceNext = withTimeoutOrNull(30_000L) { checkRequests.receive() } ?: false
             }
         }
     }
 
-    private suspend fun checkEngine() {
+    private suspend fun checkEngine(force: Boolean) {
         val current = settings.current()
         if (current.sessionToken.isBlank() && !settings.isConfigured()) {
             report(DiscoveryPhase.NO_TOKEN)
@@ -101,7 +112,7 @@ class DaemonDiscovery(
 
         val node = history.node()
         val needsSession = current.sessionToken.isBlank() || socket.state.value == ConnState.AUTH_FAILED
-        if ((node?.online != true || needsSession) && settings.isConfigured()) {
+        if ((force || node?.online != true || needsSession) && settings.isConfigured()) {
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)

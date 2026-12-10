@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
                             onOpenSettings = { nav.open(Place.Settings) },
                             onOpenDroidime = { nav.open(Place.Droidime) },
                             onOpenBackup = { nav.open(Place.Backup) },
-                            onRefresh = c.discovery::checkNow,
+                            onRefresh = c.discovery::refreshNow,
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
