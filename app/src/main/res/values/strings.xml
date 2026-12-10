@@ -35,6 +35,8 @@
     <string name="sign_in_no_browser">Could not open GitHub. Open github.com/login/device in a browser and paste the copied code.</string>
     <string name="sign_in_network_error">Could not reach GitHub. Check your connection and try again.</string>
     <string name="sign_in_failed">Unable to sign in. Try again.</string>
+    <string name="more_options">More options</string>
+    <string name="check_for_updates">Check for updates</string>
     <string name="terminal">Terminal</string>
     <string name="terminal_sessions">Sessions</string>
     <string name="terminal_sessions_hold">Hold a shell to close it</string>

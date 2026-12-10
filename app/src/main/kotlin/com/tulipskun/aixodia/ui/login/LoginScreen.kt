@@ -41,8 +41,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -71,6 +75,7 @@ import com.tulipskun.aixodia.BuildConfig
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.remote.GitHubLogin
+import com.tulipskun.aixodia.update.UpdateManager
 import com.tulipskun.aixodia.ui.theme.Space
 import com.tulipskun.aixodia.ui.theme.aixodia
 import java.io.IOException
@@ -97,6 +102,8 @@ fun LoginScreen(
     var error by remember { mutableStateOf("") }
     var attempt by remember { mutableStateOf<Job?>(null) }
     var approval by remember { mutableStateOf<GitHubLogin.DeviceCode?>(null) }
+    var updateAttempt by remember { mutableStateOf<Job?>(null) }
+    var updateMsg by remember { mutableStateOf("") }
     val store = remember { SettingsStore(context) }
     // The system animator scale is the platform's reduced-motion switch: at 0 the
     // user has asked for no animation, so card appearances and size changes apply
@@ -172,6 +179,31 @@ fun LoginScreen(
         }
         attempt = job
         job.start()
+    }
+
+    // The same check the settings update row runs, through the same manager:
+    // announce/check/download/install, with the wording shared so the two
+    // screens cannot drift. The public release needs no sign-in to fetch.
+    fun checkForUpdate() {
+        if (updateAttempt != null) return
+        updateMsg = "Checking…"
+        val job = scope.launch {
+            try {
+                val (words, update) = UpdateManager.announce(UpdateManager.check())
+                updateMsg = words
+                if (update == null) return@launch
+                val apk = UpdateManager.download(context, update) { p -> updateMsg = "Loading $p% (${update.label})" }
+                updateMsg = "Ready to install ${update.label}"
+                UpdateManager.install(context, apk)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                updateMsg = "Update failed: ${e.message}"
+            } finally {
+                updateAttempt = null
+            }
+        }
+        updateAttempt = job
     }
 
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))) {
@@ -274,6 +306,31 @@ fun LoginScreen(
                 }))
             }
             AnimatedVisibility(
+                visible = updateMsg.isNotBlank(),
+                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
+                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
+            ) {
+                Column(horizontalAlignment = Alignment.Start) {
+                    Spacer(Modifier.size(Space.s3))
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
+                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+                    ) {
+                        Text(
+                            updateMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Start,
+                            modifier = Modifier
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                                .padding(horizontal = Space.s4, vertical = Space.s3),
+                        )
+                    }
+                }
+            }
+            AnimatedVisibility(
                 visible = code != null,
                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
                 exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
@@ -332,25 +389,59 @@ fun LoginScreen(
         }
         // Reachable before sign-in on purpose: updating and setting the engine
         // address do not need a session, and a broken sign-in must not trap the
-        // user in a screen with no way out. It sits in the top corner, out of
-        // the sign-in flow's way, where an app-bar action belongs.
-        Surface(
-            onClick = onOpenSettings,
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
+        // user in a screen with no way out. Both are overflow actions in the
+        // top corner, out of the sign-in flow's way.
+        var menuOpen by remember { mutableStateOf(false) }
+        Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
-                .padding(Space.s2)
-                .size(48.dp),
+                .padding(Space.s2),
         ) {
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                Icon(
-                    Icons.Default.Settings,
-                    contentDescription = stringResource(R.string.settings),
-                    modifier = Modifier.size(22.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
+            Surface(
+                onClick = { menuOpen = true },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
+                modifier = Modifier.size(48.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = stringResource(R.string.more_options),
+                        modifier = Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.settings)) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        onOpenSettings()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.check_for_updates)) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        menuOpen = false
+                        checkForUpdate()
+                    },
                 )
             }
         }
