@@ -47,7 +47,7 @@ class DaemonDiscovery(
     private val history: HistoryApi,
     private val socket: ChatTransport,
     private val scope: CoroutineScope,
-    private val findEngine: suspend (String) -> GitHubLogin.Rendezvous = { GitHubLogin.findEngine(it) },
+    private val findEngines: suspend (String) -> List<GitHubLogin.Rendezvous> = { GitHubLogin.findEngines(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
     private val checkRequests = Channel<Unit>(Channel.CONFLATED)
@@ -104,14 +104,23 @@ class DaemonDiscovery(
         if ((node?.online != true || needsSession) && settings.isConfigured()) {
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
-                val published = findEngine(githubToken)
-                val moved = normalise(published.base) != normalise(current.daemonUrl)
+                val published = findEngines(githubToken)
+                val snapshot = settings.engineSnapshot()
+                val activeEntry = EngineCatalog.select(
+                    EngineCatalog.parse(snapshot.json),
+                    snapshot.activeId,
+                )
+                val target = published.firstOrNull { it.engine == activeEntry?.name }
+                    ?: published.firstOrNull { normalise(it.base) == normalise(current.daemonUrl) }
+                    ?: published.first()
+                val moved = normalise(target.base) != normalise(current.daemonUrl)
+                settings.saveEngineCatalog(published, target.base, githubToken, current.daemonUrl)
                 if (moved || (needsSession && node?.online == true)) {
-                    val session = GitHubLogin.engineSession(published.base, githubToken)
-                    if (settings.saveEngineSession(published, session, githubToken, current.daemonUrl)) {
+                    val session = GitHubLogin.engineSession(target.base, githubToken)
+                    if (settings.saveEngineSession(published, target, session, githubToken, current.daemonUrl)) {
                         lastStartedAt = if (moved) 0L else node?.startedAt ?: lastStartedAt
                         socket.reconnect()
-                        report(DiscoveryPhase.CONNECTED, tunnelUrl = published.base)
+                        report(DiscoveryPhase.CONNECTED, tunnelUrl = target.base)
                     }
                     return
                 }

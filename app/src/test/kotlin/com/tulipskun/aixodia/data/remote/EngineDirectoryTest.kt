@@ -62,12 +62,10 @@ class EngineDirectoryTest {
     }
 
     @Test
-    fun `a registry that cannot be reached leaves the stored list standing`() = runBlocking {
-        // Port 1 on the loopback refuses immediately: this is the offline case,
-        // not a slow one.
+    fun `refresh shows the stored list without asking the network`() = runBlocking {
         val settings = settings(daemon = "https://127.0.0.1:1")
         val snapshot = EngineDirectory(settings).refresh()
         assertEquals(2, snapshot.engines.size)
-        verify(settings, never()).saveEngines(any())
+        assertEquals(listOf("m-8a7d1192", "work-1"), snapshot.engines.map { it.id })
     }
 }

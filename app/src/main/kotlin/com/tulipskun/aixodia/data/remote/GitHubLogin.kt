@@ -178,14 +178,17 @@ object GitHubLogin {
         }
 
     /**
-     * Reads the engine's published address. A 404 means GitHub has no
-     * announcement visible to this account.
+     * Reads every engine's published address. A 404 means GitHub has no
+     * announcement visible to this account. The value is one list holding
+     * each machine's own entry, so several engines under one account all
+     * appear; a value in the legacy single-pointer shape still parses as a
+     * one-engine list while older engines finish upgrading.
      */
     suspend fun rendezvous(
         token: String,
         repo: String,
         api: String = API,
-    ): Rendezvous? =
+    ): List<Rendezvous> =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
                 .url("${api.trimEnd('/')}/repos/$repo/actions/variables/AIXODIA_RENDEZVOUS")
@@ -193,15 +196,24 @@ object GitHubLogin {
                 .header("Authorization", "Bearer $token")
                 .get().build()
             client.newCall(request).execute().use { response ->
-                if (response.code == 404) return@withContext null
+                if (response.code == 404) return@withContext emptyList()
                 checkGitHub(response.code)
                 val pointer = runCatching {
                     val body = JSONObject(response.body?.string().orEmpty())
                     JSONObject(body.getString("value"))
-                }.getOrNull()
-                val base = (pointer?.opt("base") as? String)?.let(::engineBase)
-                    ?: throw Refused("NO_ADDRESS", "The Engine repo does not contain a usable address.")
-                Rendezvous(base, (pointer?.opt("engine") as? String).orEmpty().trim())
+                }.getOrNull() ?: return@withContext emptyList()
+                val entries = pointer.optJSONArray("engines")
+                if (entries != null) {
+                    (0 until entries.length()).mapNotNull { index ->
+                        val item = entries.optJSONObject(index) ?: return@mapNotNull null
+                        val base = (item.opt("base") as? String)?.let(::engineBase) ?: return@mapNotNull null
+                        Rendezvous(base, (item.opt("engine") as? String).orEmpty().trim())
+                    }
+                } else {
+                    val base = (pointer.opt("base") as? String)?.let(::engineBase)
+                        ?: return@withContext emptyList()
+                    listOf(Rendezvous(base, (pointer.opt("engine") as? String).orEmpty().trim()))
+                }
             }
         }
 
@@ -263,17 +275,20 @@ object GitHubLogin {
     fun rendezvousRepo(login: String): String = "${login.trim()}/aixodia-pair"
 
     /**
-     * Finds the engine: asks who this token belongs to, then reads that
+     * Finds the engines: asks who this token belongs to, then reads that
      * account's rendezvous. The login comes from GitHub, not from the phone, so
      * the address cannot be pointed at another person's repository.
      */
-    suspend fun findEngine(token: String, api: String = API): Rendezvous {
+    suspend fun findEngines(token: String, api: String = API): List<Rendezvous> {
         val login = whoAmI(token, api)
-        return rendezvous(token, rendezvousRepo(login), api)
-            ?: throw Refused(
+        val published = rendezvous(token, rendezvousRepo(login), api)
+        if (published.isEmpty()) {
+            throw Refused(
                 "NO_ENGINE",
                 "No engine is published for $login yet. On the machine that runs " +
                     "it, run 'aixodia start', then try again.",
             )
+        }
+        return published
     }
 }

@@ -144,9 +144,10 @@ fun LoginScreen(
     }
 
     suspend fun connect(githubToken: String) {
-        val engine = GitHubLogin.findEngine(githubToken)
-        val session = GitHubLogin.engineSession(engine.base, githubToken)
-        if (store.saveEngineSession(engine, session, githubToken)) onSignedIn()
+        val published = GitHubLogin.findEngines(githubToken)
+        val target = published.first()
+        val session = GitHubLogin.engineSession(target.base, githubToken)
+        if (store.saveEngineSession(published, target, session, githubToken)) onSignedIn()
     }
 
     // The GitHub login is already proven by the time this runs. Reaching the

@@ -253,7 +253,14 @@ class DaemonDiscoveryTest {
             )
             whenever(settings.isConfigured()).thenReturn(true)
             whenever(settings.githubToken()).thenReturn("github-oauth")
-            whenever(settings.saveEngineSession(published, session, "github-oauth", oldUrl)).thenReturn(true)
+            whenever(settings.saveEngineSession(listOf(published), published, session, "github-oauth", oldUrl)).thenReturn(true)
+            whenever(settings.engineSnapshot()).thenReturn(
+                SettingsStore.EngineSnapshot(
+                    json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
+                    activeId = oldUrl,
+                    fetchedAt = 0L,
+                ),
+            )
 
             server.enqueue(MockResponse().setBody("""{"login":"owner"}"""))
             val pointer = JSONObject().put("base", newUrl).put("engine", "work-1")
@@ -265,13 +272,13 @@ class DaemonDiscoveryTest {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val transport = FakeTransport()
             val discovery = DaemonDiscovery(settings, mock<HistoryApi>(), transport, scope) { token ->
-                GitHubLogin.findEngine(token, api = newUrl)
+                GitHubLogin.findEngines(token, api = newUrl)
             }
             try {
                 discovery.start()
                 assertTrue("the new address was announced", awaitUntil { discovery.state.value.tunnelUrl == newUrl })
                 assertEquals(1, transport.reconnects)
-                verify(settings).saveEngineSession(published, session, "github-oauth", oldUrl)
+                verify(settings).saveEngineSession(listOf(published), published, session, "github-oauth", oldUrl)
                 verify(settings, never()).healDaemon()
 
                 assertEquals("/user", server.takeRequest().path)

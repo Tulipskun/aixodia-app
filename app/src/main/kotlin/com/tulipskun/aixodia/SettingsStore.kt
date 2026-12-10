@@ -245,20 +245,6 @@ class SettingsStore(private val ctx: Context) {
     }
 
     /**
-     * Replaces the catalog the gateway answered. The selection is left alone
-     * unless it names an engine the list no longer has.
-     */
-    suspend fun saveEngines(json: String) {
-        val clean = json.trim()
-        if (clean.isEmpty()) return
-        ctx.ds.edit {
-            if (it[engineDiscovered] == true) return@edit // This account gets its list from GitHub.
-            it[enginesJson] = clean
-            it[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
-        }
-    }
-
-    /**
      * The address selection, written together with the address it names.
      *
      * Both keys land in one `edit`: a reader must never see a new id next to
@@ -288,12 +274,13 @@ class SettingsStore(private val ctx: Context) {
      * started it; a sign-out or a manual switch can happen while GitHub replies.
      */
     internal suspend fun saveEngineSession(
-        engine: GitHubLogin.Rendezvous,
+        published: List<GitHubLogin.Rendezvous>,
+        selected: GitHubLogin.Rendezvous,
         session: GitHubLogin.Session,
         githubToken: String,
         previousAddress: String? = null,
     ): Boolean {
-        val base = engine.base
+        val base = selected.base
         var saved = false
         ctx.ds.edit {
             if (githubToken != TokenCipher.open(it[githubAccess].orEmpty())) return@edit
@@ -301,13 +288,7 @@ class SettingsStore(private val ctx: Context) {
                 (it[engineDiscovered] != true || it[daemonUrl] != previousAddress)
             ) return@edit
 
-            val entry = JSONObject()
-                .put("id", base)
-                .put("name", engine.engine.ifBlank { base })
-                .put("url", base)
-                .put("online", true)
-            it[enginesJson] = JSONObject().put("engines", JSONArray().put(entry)).toString()
-            it[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
+            it.writeEngineCatalog(published, base)
             it.writeDaemon(base)
             it[activeEngineId] = base
             it[engineDiscovered] = true
@@ -318,6 +299,93 @@ class SettingsStore(private val ctx: Context) {
             saved = true
         }
         return saved
+    }
+
+    /**
+     * The whole published catalog, with [activeBase] selected. A name a person
+     * gave an engine is local to this phone now and survives the refresh: the
+     * rendezvous carries only addresses, so the alias is matched by address
+     * from whatever catalog was stored before.
+     */
+    private fun MutablePreferences.writeEngineCatalog(
+        published: List<GitHubLogin.Rendezvous>,
+        activeBase: String,
+    ) {
+        val aliases = EngineCatalog.parse(this[enginesJson].orEmpty())
+            .associate { it.url to it.alias }
+        val entries = published.map { found ->
+            EngineEntry(
+                id = found.base,
+                name = found.engine.ifBlank { found.base },
+                url = found.base,
+                online = found.base == activeBase,
+                alias = aliases[found.base].orEmpty(),
+            )
+        }
+        writeCatalogEntries(entries)
+        this[activeEngineId] = activeBase
+    }
+
+    private fun MutablePreferences.writeCatalogEntries(entries: List<EngineEntry>) {
+        val array = JSONArray()
+        for (entry in entries) {
+            array.put(
+                JSONObject()
+                    .put("id", entry.id)
+                    .put("name", entry.name)
+                    .put("url", entry.url)
+                    .put("subtitle", entry.subtitle)
+                    .put("tag", entry.tag)
+                    .put("online", entry.online)
+                    .put("version", entry.version)
+                    .put("alias", entry.alias),
+            )
+        }
+        this[enginesJson] = JSONObject().put("engines", array).toString()
+        this[enginesFetchedAt] = (System.currentTimeMillis() / 1000).toString()
+    }
+
+    /**
+     * Refreshes the stored catalog from what discovery published, without
+     * touching the session: an engine that merely moved is repointed here,
+     * and the session exchange that follows writes the credential.
+     */
+    suspend fun saveEngineCatalog(
+        published: List<GitHubLogin.Rendezvous>,
+        activeBase: String,
+        githubToken: String,
+        previousAddress: String? = null,
+    ): Boolean {
+        var saved = false
+        ctx.ds.edit {
+            if (githubToken != TokenCipher.open(it[githubAccess].orEmpty())) return@edit
+            if (previousAddress != null && it[daemonUrl] != previousAddress) return@edit
+            it.writeEngineCatalog(published, activeBase)
+            saved = true
+        }
+        return saved
+    }
+
+    /** Names one stored engine, locally; the machine's own name is untouched. */
+    suspend fun setEngineAlias(id: String, alias: String) {
+        ctx.ds.edit { prefs ->
+            val entries = EngineCatalog.parse(prefs[enginesJson].orEmpty())
+                .map { if (it.id == id) it.copy(alias = alias) else it }
+            prefs.writeCatalogEntries(entries)
+        }
+    }
+
+    /** Forgets one stored engine locally, selecting the next one if it was active. */
+    suspend fun removeEngine(id: String) {
+        ctx.ds.edit { prefs ->
+            val entries = EngineCatalog.parse(prefs[enginesJson].orEmpty()).filter { it.id != id }
+            prefs.writeCatalogEntries(entries)
+            if (prefs[activeEngineId] == id) {
+                val next = entries.firstOrNull()
+                prefs[activeEngineId] = next?.id.orEmpty()
+                if (next != null) prefs.writeDaemon(next.url)
+            }
+        }
     }
 
     suspend fun current(): ConnConfig {

@@ -32,15 +32,31 @@ class GitHubLoginTest {
     }
 
     @Test
-    fun rendezvousReadsTheAddressAndTheEngineThatPublishedIt() = runBlocking {
+    fun rendezvousReadsEveryPublishedEngine() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"http://172.16.0.2:8787\",\"engine\":\"m-1\"},{\"base\":\"https://engine.example.test/work-1\",\"engine\":\"work-1\"}]}"}""",
+            ),
+        )
+        val found = GitHubLogin.rendezvous("tok", repo = "owner/repo", api = server.url("/").toString())
+        assertEquals(
+            listOf(
+                GitHubLogin.Rendezvous("http://172.16.0.2:8787", "m-1"),
+                GitHubLogin.Rendezvous("https://engine.example.test/work-1", "work-1"),
+            ),
+            found,
+        )
+    }
+
+    @Test
+    fun aLegacySinglePointerStillReadsAsOneEngine() = runBlocking {
         server.enqueue(
             MockResponse().setBody(
                 """{"name":"AIXODIA_RENDEZVOUS","value":"{\"base\":\"http://172.16.0.2:8787\",\"engine\":\"m-1\",\"pair\":\"/auth/connect?code=abc\",\"expires\":2000}"}""",
             ),
         )
         val found = GitHubLogin.rendezvous("tok", repo = "owner/repo", api = server.url("/").toString())
-        assertEquals("http://172.16.0.2:8787", found?.base)
-        assertEquals("m-1", found?.engine)
+        assertEquals(listOf(GitHubLogin.Rendezvous("http://172.16.0.2:8787", "m-1")), found)
     }
 
     @Test
@@ -52,7 +68,7 @@ class GitHubLoginTest {
     @Test
     fun aRepositoryWithoutTheVariableIsNotAnEngine() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
-        assertNull(GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))
+        assertEquals(emptyList<GitHubLogin.Rendezvous>(), GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))
     }
 
     @Test

@@ -19,10 +19,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Which engines exist, and which one this phone is on.
  *
- * The list comes from the gateway's `GET /api/engines`, on the host part of the
- * address the phone already has — the engine's own name is a path, so the same
- * host serves the list and every engine behind it. A list that cannot be read is
- * not a failure: the phone keeps the one it stored, because a switcher that
+ * The list is what discovery and sign-in stored from the account's GitHub
+ * rendezvous announcement. A list that cannot be refreshed right now is not
+ * a failure: the phone keeps the one it stored, because a switcher that
  * empties itself when the network is down is worse than a stale list.
  */
 class EngineDirectory(
@@ -52,16 +51,10 @@ class EngineDirectory(
     )
 
     /**
-     * Discovery updates the signed-in account's catalog from GitHub. A manual
-     * gateway connection can still get its list from the configured gateway.
+     * Re-reads the stored catalog. The list itself is maintained by discovery
+     * from the rendezvous announcement; there is no registry request to make.
      */
-    suspend fun refresh(): Snapshot = withContext(Dispatchers.IO) {
-        if (settings.isConfigured()) return@withContext snapshot()
-        val base = EngineCatalog.registryUrl(settings.current().daemonUrl)
-        val fetched = base?.let { read("$it/api/engines") }
-        if (fetched != null) settings.saveEngines(fetched)
-        snapshot()
-    }
+    suspend fun refresh(): Snapshot = snapshot()
 
     /**
      * Moves the phone to one engine: the selection and the address it names are
@@ -71,24 +64,6 @@ class EngineDirectory(
         val entry = catalog().firstOrNull { it.id == id.trim() } ?: return null
         settings.selectEngine(entry.id, entry.url)
         return entry
-    }
-
-    private fun read(url: String): String? {        val request = Request.Builder()
-            .url(url)
-            // The registry answers without a token: it is the one thing a phone
-            // must be able to ask before it has signed in anywhere.
-            .header("Accept", "application/json")
-            .get()
-            .build()
-        return try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return null
-                val body = response.body?.string().orEmpty()
-                if (EngineCatalog.parse(body).isEmpty()) null else body
-            }
-        } catch (_: Exception) {
-            null
-        }
     }
 
     /**
@@ -202,7 +177,7 @@ class EngineDirectory(
             ?: return@withContext EngineDeleteAnswer.Failed("this phone has no gateway address")
         if (token.isBlank()) return@withContext EngineDeleteAnswer.Failed("sign in to AIxodia first")
         val url = "$base/api/engines/$id"
-        runCatchingCancellable {
+        val answer = runCatchingCancellable {
             val request = Request.Builder().url(url)
                 .header("Authorization", "Bearer $token")
                 .header("Accept", "application/json")
@@ -215,6 +190,8 @@ class EngineDirectory(
             Log.w("Engines", "delete $id: $it")
             EngineDeleteAnswer.Failed("couldn't reach the gateway")
         }
+        if (answer is EngineDeleteAnswer.Deleted) settings.removeEngine(answer.id)
+        answer
     }
 
     /**
@@ -229,7 +206,7 @@ class EngineDirectory(
             ?: return@withContext EngineRenameAnswer.Failed("this phone has no gateway address")
         if (token.isBlank()) return@withContext EngineRenameAnswer.Failed("sign in to AIxodia first")
         val body = org.json.JSONObject().put("alias", alias).toString()
-        runCatchingCancellable {
+        val answer = runCatchingCancellable {
             val request = Request.Builder().url("$base/api/engines/$id")
                 .header("Authorization", "Bearer $token")
                 .header("Content-Type", "application/json")
@@ -243,6 +220,8 @@ class EngineDirectory(
             Log.w("Engines", "rename $id: $it")
             EngineRenameAnswer.Failed("couldn't reach the gateway")
         }
+        if (answer is EngineRenameAnswer.Saved) settings.setEngineAlias(answer.id, answer.alias)
+        answer
     }
 
     /**
