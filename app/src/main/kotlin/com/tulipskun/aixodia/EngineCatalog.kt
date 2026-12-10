@@ -111,6 +111,25 @@ object EngineCatalog {
         return if (pathStart < 0) trimmed else trimmed.substring(0, pathStart)
     }
 
+    /**
+     * The scope an address's per-engine state belongs to: the engine's name in
+     * the path when it has one, else the host it answered on.
+     *
+     * The gateway's path name is what tells two engines on one host apart, and
+     * it does not move when the tunnel under the host is re-registered. A bare
+     * host has no name to hold on to, so the host itself is the scope — a moved
+     * quick-tunnel address is then a new scope, and the engine's own list, not
+     * this phone's memory, is what repopulates it.
+     */
+    fun engineScopeOf(url: String): String {
+        val named = engineIdOf(url)
+        if (named.isNotBlank()) return named
+        val trimmed = url.trim().trimEnd('/')
+        if (!isAbsolute(trimmed)) return ""
+        val authorityStart = trimmed.indexOf("//") + 2
+        return trimmed.substring(authorityStart).substringBefore('/')
+    }
+
     private fun isAbsolute(url: String): Boolean =
         url.startsWith("https://") || url.startsWith("http://")
 }

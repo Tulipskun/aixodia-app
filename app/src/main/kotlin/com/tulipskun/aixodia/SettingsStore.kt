@@ -64,16 +64,26 @@ class SettingsStore(private val ctx: Context) {
     // starting on that install would show the retired list instead of asking.
     private val engineDiscovered = booleanPreferencesKey("engine_discovered")
     private val sessionId = stringPreferencesKey("session_id")
-    private val terminalSessionId = stringPreferencesKey("terminal_session_id")
-    private val terminalSessionIds = stringPreferencesKey("terminal_session_ids")
+    // The live shells of one engine, under keys suffixed with that engine's
+    // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
+    // machine that issued them, so one engine's tabs must never be dialled on
+    // another, and switching back finds them where they were left. The scope
+    // is part of the key name, which keeps every value in the plain format it
+    // already had.
+    private fun terminalSessionIdKey(engine: String) =
+        stringPreferencesKey("terminal_session_id@$engine")
+    private fun terminalSessionIdsKey(engine: String) =
+        stringPreferencesKey("terminal_session_ids@$engine")
     // id -> pid of each live shell, so a tab can say which process it is and a
     // reconnect can show the same identity before the engine's ready frame.
-    private val terminalSessionPids = stringPreferencesKey("terminal_session_pids")
+    private fun terminalSessionPidsKey(engine: String) =
+        stringPreferencesKey("terminal_session_pids@$engine")
     // Tabs the user closed that the engine still lists. A close is a DELETE the
     // engine may not hear (it is exactly when it is restarting), and the shell
     // survives that in its holder; this is what makes the retry — and the fact
     // that the tab must stay gone — outlive the process.
-    private val terminalClosedIds = stringPreferencesKey("terminal_closed_ids")
+    private fun terminalClosedIdsKey(engine: String) =
+        stringPreferencesKey("terminal_closed_ids@$engine")
     // The daemon's start time, kept so the header's uptime counter has a number
     // the moment the app opens — before the Engine health check confirms it.
     private val daemonStartedAt = stringPreferencesKey("daemon_started_at")
@@ -201,15 +211,6 @@ class SettingsStore(private val ctx: Context) {
         ctx.ds.edit { it[filesSort] = value.trim().ifBlank { "name:asc" } }
     }
 
-    /** The cached daemon start time (unix second), 0 when never seen. */
-    val terminalSessionIdFlow: Flow<String> = ctx.ds.data.map { it[terminalSessionId] ?: "" }
-    val terminalSessionIdsFlow: Flow<String> = ctx.ds.data.map { it[terminalSessionIds] ?: "" }
-    val terminalClosedIdsFlow: Flow<Set<String>> = ctx.ds.data.map {
-        (it[terminalClosedIds] ?: "").split(",").map(String::trim).filter(String::isNotBlank).toSet()
-    }
-    val terminalSessionPidsFlow: Flow<Map<String, Int>> = ctx.ds.data.map {
-        parseSessionPids(it[terminalSessionPids].orEmpty())
-    }
     val daemonStartedAtFlow: Flow<Long> =
         ctx.ds.data.map { it[daemonStartedAt]?.toLongOrNull() ?: 0L }
     val daemonBootAtFlow: Flow<Long> =
@@ -579,36 +580,40 @@ class SettingsStore(private val ctx: Context) {
         ctx.ds.edit { it[sessionId] = sess.trim() }
     }
 
-    /**
-     * Remembers when the daemon started, for the next open to count from. A
-     * non-positive time is the daemon not saying, and is not worth a write.
-     */
-    suspend fun currentTerminalSessionId(): String = terminalSessionIdFlow.first()
-    suspend fun currentTerminalSessionIds(): List<String> =
-        terminalSessionIdsFlow.first().split(",").map { it.trim() }.filter { it.isNotBlank() }
-    suspend fun currentTerminalSessionPids(): Map<String, Int> = terminalSessionPidsFlow.first()
+    // Every terminal read and write names its engine: the ids of one machine's
+    // shells are meaningless on another, and a switch must find this engine's
+    // tabs exactly as they were left rather than dialling the last engine's.
+    suspend fun currentTerminalSessionId(engine: String): String =
+        ctx.ds.data.first()[terminalSessionIdKey(engine)] ?: ""
 
-    suspend fun saveTerminalSessionId(id: String) {
-        ctx.ds.edit { it[terminalSessionId] = id.trim() }
+    suspend fun currentTerminalSessionIds(engine: String): List<String> =
+        (ctx.ds.data.first()[terminalSessionIdsKey(engine)] ?: "")
+            .split(",").map { it.trim() }.filter { it.isNotBlank() }
+
+    suspend fun currentTerminalSessionPids(engine: String): Map<String, Int> =
+        parseSessionPids(ctx.ds.data.first()[terminalSessionPidsKey(engine)].orEmpty())
+
+    suspend fun saveTerminalSessionId(engine: String, id: String) {
+        ctx.ds.edit { it[terminalSessionIdKey(engine)] = id.trim() }
     }
 
-    suspend fun saveTerminalSessionIds(ids: List<String>) {
-        ctx.ds.edit { it[terminalSessionIds] = ids.joinToString(",") }
+    suspend fun saveTerminalSessionIds(engine: String, ids: List<String>) {
+        ctx.ds.edit { it[terminalSessionIdsKey(engine)] = ids.joinToString(",") }
     }
 
     /** Replaces the whole id -> pid map, as the engine's live list says. */
-    suspend fun saveTerminalSessionPids(pids: Map<String, Int>) {
-        ctx.ds.edit { it[terminalSessionPids] = formatSessionPids(pids) }
+    suspend fun saveTerminalSessionPids(engine: String, pids: Map<String, Int>) {
+        ctx.ds.edit { it[terminalSessionPidsKey(engine)] = formatSessionPids(pids) }
     }
 
     /** Remembers the pid the engine named for one shell. */
-    suspend fun saveTerminalSessionPid(id: String, pid: Int) {
+    suspend fun saveTerminalSessionPid(engine: String, id: String, pid: Int) {
         val clean = id.trim()
         if (clean.isEmpty() || pid <= 0) return
         ctx.ds.edit { prefs ->
-            val pids = parseSessionPids(prefs[terminalSessionPids].orEmpty()).toMutableMap()
+            val pids = parseSessionPids(prefs[terminalSessionPidsKey(engine)].orEmpty()).toMutableMap()
             pids[clean] = pid
-            prefs[terminalSessionPids] = formatSessionPids(pids)
+            prefs[terminalSessionPidsKey(engine)] = formatSessionPids(pids)
         }
     }
 
@@ -617,48 +622,50 @@ class SettingsStore(private val ctx: Context) {
      * land together (a new shell and a reattach), and the old read-modify-write
      * let one of them overwrite the other's tab.
      */
-    suspend fun addTerminalSessionId(id: String) {
+    suspend fun addTerminalSessionId(engine: String, id: String) {
         val clean = id.trim()
         if (clean.isEmpty()) return
         ctx.ds.edit { prefs ->
-            val ids = (prefs[terminalSessionIds] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() }
-            if (clean !in ids) prefs[terminalSessionIds] = (ids + clean).joinToString(",")
+            val ids = (prefs[terminalSessionIdsKey(engine)] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() }
+            if (clean !in ids) prefs[terminalSessionIdsKey(engine)] = (ids + clean).joinToString(",")
         }
     }
 
     /** Drops one shell id and clears "current" only when it was that shell. */
-    suspend fun removeTerminalSessionId(id: String) {
+    suspend fun removeTerminalSessionId(engine: String, id: String) {
         val clean = id.trim()
         if (clean.isEmpty()) return
         ctx.ds.edit { prefs ->
-            val ids = (prefs[terminalSessionIds] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() && it != clean }
-            prefs[terminalSessionIds] = ids.joinToString(",")
-            val pids = parseSessionPids(prefs[terminalSessionPids].orEmpty()).toMutableMap()
+            val ids = (prefs[terminalSessionIdsKey(engine)] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() && it != clean }
+            prefs[terminalSessionIdsKey(engine)] = ids.joinToString(",")
+            val pids = parseSessionPids(prefs[terminalSessionPidsKey(engine)].orEmpty()).toMutableMap()
             pids.remove(clean)
-            prefs[terminalSessionPids] = formatSessionPids(pids)
-            if ((prefs[terminalSessionId] ?: "").trim() == clean) prefs.remove(terminalSessionId)
+            prefs[terminalSessionPidsKey(engine)] = formatSessionPids(pids)
+            if ((prefs[terminalSessionIdKey(engine)] ?: "").trim() == clean) prefs.remove(terminalSessionIdKey(engine))
         }
     }
 
-    suspend fun clearTerminalSessionId() {
-        ctx.ds.edit { it.remove(terminalSessionId) }
+    suspend fun clearTerminalSessionId(engine: String) {
+        ctx.ds.edit { it.remove(terminalSessionIdKey(engine)) }
     }
 
     /** Tabs the user closed that the engine has not stopped listing yet. */
-    suspend fun currentTerminalClosedIds(): Set<String> = terminalClosedIdsFlow.first()
+    suspend fun currentTerminalClosedIds(engine: String): Set<String> =
+        (ctx.ds.data.first()[terminalClosedIdsKey(engine)] ?: "")
+            .split(",").map { it.trim() }.filter(String::isNotBlank).toSet()
 
-    suspend fun addTerminalClosedId(id: String) {
+    suspend fun addTerminalClosedId(engine: String, id: String) {
         val clean = id.trim()
         if (clean.isEmpty()) return
         ctx.ds.edit { prefs ->
-            val ids = (prefs[terminalClosedIds] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() }
-            if (clean !in ids) prefs[terminalClosedIds] = (ids + clean).joinToString(",")
+            val ids = (prefs[terminalClosedIdsKey(engine)] ?: "").split(",").map { it.trim() }.filter { it.isNotBlank() }
+            if (clean !in ids) prefs[terminalClosedIdsKey(engine)] = (ids + clean).joinToString(",")
         }
     }
 
     /** Replaces the set once the engine agrees those shells are gone. */
-    suspend fun saveTerminalClosedIds(ids: Collection<String>) {
-        ctx.ds.edit { it[terminalClosedIds] = ids.filter(String::isNotBlank).joinToString(",") }
+    suspend fun saveTerminalClosedIds(engine: String, ids: Collection<String>) {
+        ctx.ds.edit { it[terminalClosedIdsKey(engine)] = ids.filter(String::isNotBlank).joinToString(",") }
     }
 
     /**

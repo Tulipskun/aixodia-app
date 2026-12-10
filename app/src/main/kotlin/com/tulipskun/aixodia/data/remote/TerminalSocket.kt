@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.data.remote
 
 import android.util.Log
+import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalModes
@@ -20,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -189,6 +191,25 @@ class TerminalSocket(
     @Volatile
     private var pendingSize: Pair<Int, Int>? = null
 
+    // The engine address the live links and the saved tabs belong to, and that
+    // engine's scope in settings. A tab dials the address its iteration reads,
+    // but a room stream that is already open never re-reads it — so when the
+    // stored address moves (another engine is picked, or discovery adopts a
+    // different one), the links have to be hung up and rebound from here, or
+    // the terminal keeps belonging to the machine it dialled while every
+    // other transport has already moved.
+    @Volatile
+    private var boundUrl = ""
+
+    @Volatile
+    private var engineScope = ""
+
+    init {
+        scope.launch {
+            settings.daemonUrlFlow.collect { url -> rebindIfEngineMoved(url) }
+        }
+    }
+
     fun rememberedModes(id: String): TerminalModes? =
         if (id.isBlank()) null else sessionModes[id]
 
@@ -225,30 +246,86 @@ class TerminalSocket(
             if (links.isNotEmpty()) {
                 if (activeLink == null) activeLink = links.values.firstOrNull()
                 publishActive()
+                // The address collector may not have processed a switch yet; the
+                // refresh re-reads the current engine's list, and syncSessions
+                // refuses to reconcile a list fetched under the old binding.
+                refreshSessions()
                 return
             }
-            dialJob?.cancel()
-            _error.value = 0
-            // Events from a previous open are still sitting in the unbounded
-            // channel if nobody was collecting when they arrived. Draining them
-            // keeps a reopened window from instantly showing the old exit.
-            drainEvents()
-            _state.value = TermState.CONNECTING
-            dialJob = scope.launch {
-                loadSavedTabs()
+            startDial()
+        }
+    }
+
+    /**
+     * The one reconcile pass: load this engine's saved tabs, wait until the
+     * engine answers what it holds, then bring the links in line. Call under
+     * [lock].
+     */
+    private fun startDial() {
+        dialJob?.cancel()
+        _error.value = 0
+        // Events from a previous open are still sitting in the unbounded
+        // channel if nobody was collecting when they arrived. Draining them
+        // keeps a reopened window from instantly showing the old exit.
+        drainEvents()
+        _state.value = TermState.CONNECTING
+        dialJob = scope.launch {
+            loadSavedTabs()
+            if (!wanted) return@launch
+            // Nothing is dialed until the engine says what it actually holds. A
+            // stopped or restarting engine answers nothing, and opening the saved
+            // tabs against that silence would start fresh shells under ids that
+            // name shells the user believes are still running.
+            while (!syncSessions()) {
                 if (!wanted) return@launch
-                // Nothing is dialed until the engine says what it actually holds. A
-                // stopped or restarting engine answers nothing, and opening the saved
-                // tabs against that silence would start fresh shells under ids that
-                // name shells the user believes are still running.
-                while (!syncSessions()) {
-                    if (!wanted) return@launch
-                    _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
-                    delay(RETRY_MS)
-                }
-                if (!wanted) return@launch
-                reconcileLinks()
+                _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
+                delay(RETRY_MS)
             }
+            if (!wanted) return@launch
+            reconcileLinks()
+        }
+    }
+
+    /**
+     * The stored address changed under the live links. Hanging up is not
+     * ending the shells — they stay in their holder on the engine just left,
+     * and switching back reattaches them by the ids that engine's scope kept.
+     * The first address seen only records the binding; there is nothing to
+     * hang up yet.
+     */
+    private fun rebindIfEngineMoved(url: String) {
+        val clean = url.trim().trimEnd('/')
+        if (clean.isBlank()) return
+        lock.withLock {
+            if (!engineMoved(boundUrl, clean)) {
+                // The binding was never recorded: recording it is all there
+                // is to do, because nothing is dialled against it yet.
+                if (boundUrl.isBlank()) {
+                    boundUrl = clean
+                    engineScope = EngineCatalog.engineScopeOf(clean)
+                }
+                return
+            }
+            boundUrl = clean
+            engineScope = EngineCatalog.engineScopeOf(clean)
+            Log.i(TAG, "engine address moved to $clean; hanging up its terminal links")
+            links.values.forEach { it.pause() }
+            links.clear()
+            activeLink = null
+            sessionModes.clear()
+            _sessions.value = emptyList()
+            _sessionPids.value = emptyMap()
+            _sessionTitles.value = emptyMap()
+            _activeSessionId.value = ""
+            _error.value = 0
+            _detail.value = ""
+            _state.value = TermState.CLOSED
+            refreshJob?.cancel()
+            refreshJob = null
+            // The dial pass that was loading the old engine's tabs would
+            // otherwise finish against the new binding; startDial cancels it
+            // and loads the new engine's own saved tabs instead.
+            if (wanted) startDial()
         }
     }
 
@@ -373,7 +450,8 @@ class TerminalSocket(
             _error.value = 0
             _detail.value = ""
             _state.value = TermState.CONNECTING
-            scope.launch { settings.clearTerminalSessionId() }
+            val engineKey = engineScope
+            scope.launch { settings.clearTerminalSessionId(engineKey) }
             reconcileLinks()
         }
     }
@@ -436,19 +514,32 @@ class TerminalSocket(
     // =======================================================================
 
     private suspend fun loadSavedTabs() {
+        val config = try {
+            settings.current()
+        } catch (t: Throwable) {
+            Log.w(TAG, "settings unreadable", t)
+            return
+        }
+        // One snapshot for the binding and the reads: the address the tabs
+        // belong to and the scope they are read under are the same decision,
+        // and a switch landing between the two must not load the new engine's
+        // address with the old engine's tabs (or the reverse).
+        boundUrl = config.daemonUrl.trim().trimEnd('/')
+        engineScope = EngineCatalog.engineScopeOf(boundUrl)
+        val engineKey = engineScope
         val savedActive = try {
-            settings.currentTerminalSessionId()
+            settings.currentTerminalSessionId(engineKey)
         } catch (t: Throwable) {
             Log.w(TAG, "settings unreadable", t)
             ""
         }
         val savedIds = try {
-            settings.currentTerminalSessionIds()
+            settings.currentTerminalSessionIds(engineKey)
         } catch (t: Throwable) {
             emptyList()
         }
         val savedPids = try {
-            settings.currentTerminalSessionPids()
+            settings.currentTerminalSessionPids(engineKey)
         } catch (t: Throwable) {
             emptyMap()
         }
@@ -456,7 +547,7 @@ class TerminalSocket(
         // have been lost, and the engine's list is the only thing that can say
         // the shell is gone.
         try {
-            closingIds.addAll(settings.currentTerminalClosedIds())
+            closingIds.addAll(settings.currentTerminalClosedIds(engineKey))
         } catch (t: Throwable) {
             Log.w(TAG, "closed tab ids unreadable", t)
         }
@@ -481,14 +572,26 @@ class TerminalSocket(
      */
     private suspend fun syncSessions(): Boolean {
         var owed: List<String> = emptyList()
+        // The binding this list will be saved under, taken before the call: a
+        // switch during the round trip must not write the new engine's shells
+        // into the old engine's scope (or dial them as the old engine's).
+        val boundAtStart = boundUrl
+        val engineKey = engineScope
+        // Whether the stored address moved while the list was in flight. A
+        // moved-away answer learns nothing usable here — the rebind restarts
+        // the pass against the new binding — so it reads as "not answered".
+        suspend fun movedAway(): Boolean =
+            boundAtStart.isNotBlank() &&
+                settings.current().daemonUrl.trim().trimEnd('/') != boundAtStart
         val answered = sessionSync.withLock {
             val rows = when (val shells = withTimeoutOrNull(5_000) { history.terminalShells() }) {
                 is TerminalShells.Listed -> shells.rows
                 // An engine that cannot list still answered: there is nothing to
                 // learn from it, so the tabs the app already has stay as they are.
-                TerminalShells.Unlisted -> return@withLock true
+                TerminalShells.Unlisted -> return@withLock !movedAway()
                 null, TerminalShells.Unreachable -> return@withLock false
             }
+            if (movedAway()) return@withLock false
 
             val ids = mutableListOf<String>()
             val pids = mutableMapOf<String, Int>()
@@ -512,7 +615,7 @@ class TerminalSocket(
             val (done, stillListed) = splitClosed(ids.toSet(), closingIds.toSet())
             if (done.isNotEmpty()) {
                 closingIds.removeAll(done)
-                settings.saveTerminalClosedIds(closingIds.sorted())
+                settings.saveTerminalClosedIds(engineKey, closingIds.sorted())
             }
             ids.removeAll(closingIds)
             pids.keys.retainAll(ids.toSet())
@@ -521,11 +624,11 @@ class TerminalSocket(
             // The engine's answer is the whole truth: persist it in one edit so
             // a crash between the list and the map cannot leave them
             // disagreeing. Unchanged polls do not write DataStore.
-            if (settings.currentTerminalSessionIds() != ids) {
-                settings.saveTerminalSessionIds(ids)
+            if (settings.currentTerminalSessionIds(engineKey) != ids) {
+                settings.saveTerminalSessionIds(engineKey, ids)
             }
-            if (settings.currentTerminalSessionPids() != pids) {
-                settings.saveTerminalSessionPids(pids)
+            if (settings.currentTerminalSessionPids(engineKey) != pids) {
+                settings.saveTerminalSessionPids(engineKey, pids)
             }
             _sessions.value = ids
             _sessionPids.value = pids
@@ -539,7 +642,7 @@ class TerminalSocket(
                 activeLink?.id == "" && activeLink?.state?.value != TermState.ENDED
             }
             if (!pendingNew) {
-                val active = before.ifBlank { settings.currentTerminalSessionId() }
+                val active = before.ifBlank { settings.currentTerminalSessionId(engineKey) }
                 _activeSessionId.value = when {
                     active.isNotBlank() && active in ids -> active
                     ids.isNotEmpty() -> ids.last()
@@ -649,9 +752,10 @@ class TerminalSocket(
             _activeSessionId.value = link?.id.orEmpty()
             publishActive()
             val id = link?.id.orEmpty()
+            val engineKey = engineScope
             scope.launch {
-                if (id.isBlank()) settings.clearTerminalSessionId()
-                else settings.saveTerminalSessionId(id)
+                if (id.isBlank()) settings.clearTerminalSessionId(engineKey)
+                else settings.saveTerminalSessionId(engineKey, id)
             }
         }
     }
@@ -693,14 +797,15 @@ class TerminalSocket(
         _sessionPids.value = _sessionPids.value - id
         _sessionTitles.value = _sessionTitles.value - id
         sessionModes.remove(id)
+        val engineKey = engineScope
         scope.launch {
-            settings.removeTerminalSessionId(id)
+            settings.removeTerminalSessionId(engineKey, id)
             if (kill) {
                 // Written before the DELETE is even attempted: if the engine is
                 // restarting the DELETE is lost, and the held shell it should
                 // have ended would otherwise come back as a tab after the next
                 // list — or after the next launch.
-                settings.addTerminalClosedId(id)
+                settings.addTerminalClosedId(engineKey, id)
                 history.closeTerminal(id)
             }
         }
@@ -715,6 +820,13 @@ class TerminalSocket(
      * reconnects; the panel owns the emulator that drains it.
      */
     private inner class TabLink(var id: String) {
+        /**
+         * The scope this link dialled, so a ready frame is saved under the
+         * engine that issued it even if the binding has since moved.
+         */
+        @Volatile
+        var engineScope: String = ""
+
         val output = Channel<ByteArray>(Channel.UNLIMITED)
         private val _state = MutableStateFlow(TermState.CLOSED)
         val state: StateFlow<TermState> = _state
@@ -798,6 +910,7 @@ class TerminalSocket(
             var cancelled: CancellationException? = null
             try {
                 val config = settings.current()
+                link.engineScope = EngineCatalog.engineScopeOf(config.daemonUrl)
                 if (config.sessionToken.isBlank()) {
                     coroutine.ensureActive()
                     failNoToken(link)
@@ -926,14 +1039,24 @@ class TerminalSocket(
             publishActive()
         }
         if (newId.isNotBlank()) {
+            val engineKey = link.engineScope.ifBlank { engineScope }
             scope.launch {
-                settings.saveTerminalSessionId(newId)
-                settings.addTerminalSessionId(newId)
-                if (ev.pid > 0) settings.saveTerminalSessionPid(newId, ev.pid)
+                settings.saveTerminalSessionId(engineKey, newId)
+                settings.addTerminalSessionId(engineKey, newId)
+                if (ev.pid > 0) settings.saveTerminalSessionPid(engineKey, newId, ev.pid)
                 // A tab closed while this frame was in flight must not return
-                // through the saved list.
-                _sessions.value = settings.currentTerminalSessionIds().filter { it !in closingIds }
-                _sessionPids.value = settings.currentTerminalSessionPids()
+                // through the saved list. The flow writes are skipped when the
+                // binding has moved on: they would repaint the new engine's
+                // tabs with the old engine's saved list. The reads happen
+                // before the lock — nothing suspends while it is held.
+                val ids = settings.currentTerminalSessionIds(engineKey).filter { it !in closingIds }
+                val pids = settings.currentTerminalSessionPids(engineKey)
+                lock.withLock {
+                    if (engineKey == engineScope) {
+                        _sessions.value = ids
+                        _sessionPids.value = pids
+                    }
+                }
             }
         }
         link.setState(TermState.OPEN)
@@ -967,6 +1090,19 @@ class TerminalSocket(
         }
 
     }
+}
+
+/**
+ * Whether [newUrl] is a different binding than the one live links were
+ * dialled under. A blank address on either side is no move at all: a blank
+ * new address is discovery not having answered yet, and a blank bound one is
+ * the first recording of the binding, with nothing to hang up.
+ */
+internal fun engineMoved(boundUrl: String, newUrl: String): Boolean {
+    val cleanNew = newUrl.trim().trimEnd('/')
+    val cleanBound = boundUrl.trim().trimEnd('/')
+    if (cleanNew.isBlank() || cleanBound.isBlank()) return false
+    return cleanNew != cleanBound
 }
 
 /**

@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.data.remote
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,6 +71,30 @@ class TerminalSocketTest {
         assertTrue(json, json.contains("\"type\":\"resize\""))
         assertTrue(json, json.contains("\"cols\":100"))
         assertTrue(json, json.contains("\"rows\":30"))
+    }
+
+    @Test
+    fun anEngineAddressMovingIsWhatRebindsTheTerminal() {
+        // The address the links were dialled under against the one now stored:
+        // only a real change hangs them up. A trailing slash is the same
+        // address, and a blank on either side is no move — discovery has not
+        // answered, or nothing was bound yet.
+        assertTrue(
+            engineMoved(
+                "https://host/engine-a",
+                "https://host/engine-b",
+            ),
+        )
+        assertTrue(
+            engineMoved(
+                "https://engine.aixodia.dpdns.org",
+                "https://flat-clip.trycloudflare.com",
+            ),
+        )
+        assertFalse(engineMoved("https://host/engine-a", "https://host/engine-a/"))
+        assertFalse(engineMoved("", "https://host/engine-a"))
+        assertFalse(engineMoved("https://host/engine-a", ""))
+        assertFalse(engineMoved("", ""))
     }
 
     @Test

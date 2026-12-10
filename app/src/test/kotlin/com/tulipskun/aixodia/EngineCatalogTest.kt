@@ -124,6 +124,30 @@ class EngineCatalogTest {
     }
 
     @Test
+    fun `the scope of an address is its engine name, else its host`() {
+        // Two engines on one host never share a scope, and the name does not
+        // move when the host under it does: it is the scope the saved tabs of
+        // one engine are kept under.
+        assertEquals(
+            "m-8a7d1192",
+            EngineCatalog.engineScopeOf("https://engine.example.test/m-8a7d1192"),
+        )
+        assertEquals(
+            "work-1",
+            EngineCatalog.engineScopeOf("https://engine.example.test/work-1/"),
+        )
+        assertEquals("work-1", EngineCatalog.engineScopeOf("https://other.example/work-1"))
+        // The bare host has no name in its path, so the host itself is the scope.
+        assertEquals(
+            "engine.example.test",
+            EngineCatalog.engineScopeOf("https://engine.example.test"),
+        )
+        assertEquals("127.0.0.1:8787", EngineCatalog.engineScopeOf("http://127.0.0.1:8787"))
+        assertEquals("", EngineCatalog.engineScopeOf("nonsense"))
+        assertEquals("", EngineCatalog.engineScopeOf(""))
+    }
+
+    @Test
     fun `a name of its own is drawn instead of the machine's`() {
         val engines = EngineCatalog.parse(
             """{"engines":[

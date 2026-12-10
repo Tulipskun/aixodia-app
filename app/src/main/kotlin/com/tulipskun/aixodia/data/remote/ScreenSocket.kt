@@ -219,15 +219,24 @@ class ScreenSocket(
                 return
             }
             _state.value = State.CONNECTING
-            job = scope.launch { dialLoop(baseUrl) }
+            job = scope.launch { dialLoop() }
         }
     }
 
-    /** Redials the last address, if there was one. */
+    /**
+     * Redials the engine this phone is on now, not the one last dialled: a
+     * return to the foreground after a switch must land on the selected
+     * engine even when the pane's own reconnect-on-open has not run yet. The
+     * captured target is only the fallback for a blank settings read.
+     */
     fun reconnect() {
-        lock.withLock {
-            if (target.isBlank()) return
-            connect(target, profile)
+        scope.launch {
+            val fromSettings = runCatching { settings.current().daemonUrl }
+                .getOrDefault("")
+                .trim().trimEnd('/')
+            val url = fromSettings.ifBlank { lock.withLock { target }.trim().trimEnd('/') }
+            if (url.isBlank()) return@launch
+            connect(url, profile)
         }
     }
 
@@ -240,7 +249,7 @@ class ScreenSocket(
      * the monitor-held range, and ART's verifier then rejects the whole class
      * (VerifyError) the first time the screen is opened.
      */
-    private suspend fun dialLoop(base: String) {
+    private suspend fun dialLoop() {
         val coroutine = currentCoroutineContext()
         var backoff = FIRST_RETRY_MS
         while (coroutine.isActive) {
@@ -248,10 +257,20 @@ class ScreenSocket(
             var cancelled: CancellationException? = null
             var link: RoomSocket? = null
             try {
+                // The address is read at every attempt, not remembered from
+                // connect(): the engine this phone is on can move under a
+                // redialling loop, and dialling the captured address would
+                // keep the screen on the machine the user just left. Refusing
+                // to dial a moved address (the mismatch guard this replaces)
+                // was no better: the loop simply ended, and the screen stayed
+                // black until the caller happened to reconnect it.
                 val config = settings.current()
-                if (RoomClient.roomUrl(config.daemonUrl) != RoomClient.roomUrl(base)) return
+                if (RoomClient.roomUrl(config.daemonUrl) == null) {
+                    throw IOException("no engine address")
+                }
+                lock.withLock { target = config.daemonUrl.trim().trimEnd('/') }
                 val metadata = JSONObject().put("query", queryFor(profile))
-                val dialled = room.socket(base, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
+                val dialled = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
                 link = dialled
                 coroutine.ensureActive()
                 attach(dialled)
