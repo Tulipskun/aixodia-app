@@ -25,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
-import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -97,7 +96,6 @@ internal fun EngineActions(
     note: String,
     onUpdate: () -> Unit,
     onBackup: () -> Unit,
-    onFiles: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
@@ -156,7 +154,7 @@ internal fun EngineActions(
                             busy = tile.working?.let { working == it } ?: false,
                             enabled = idle,
                             destructive = tile.destructive,
-                            onClick = tile.act(onUpdate, onBackup, onFiles, onRename, onDelete),
+                            onClick = tile.act(onUpdate, onBackup, onRename, onDelete),
                         )
                     }
                 }
@@ -194,7 +192,6 @@ private class Tile(
 private val TILES = listOf(
     Tile(Icons.Default.SystemUpdateAlt, "Update", working = UPDATE, verb = UPDATE),
     Tile(Icons.Default.CloudUpload, "Back up", working = BACKUP, verb = BACKUP),
-    Tile(Icons.Default.Folder, "Files", verb = "files"),
     Tile(Icons.Default.DriveFileRenameOutline, "Rename", working = RENAME, verb = RENAME),
     Tile(Icons.Default.DeleteOutline, "Delete", working = DELETE, destructive = true, verb = DELETE),
 )
@@ -203,13 +200,11 @@ private val TILES = listOf(
 private fun Tile.act(
     onUpdate: () -> Unit,
     onBackup: () -> Unit,
-    onFiles: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ): () -> Unit = when (verb) {
     UPDATE -> onUpdate
     BACKUP -> onBackup
-    "files" -> onFiles
     RENAME -> onRename
     DELETE -> onDelete
     else -> error("a tile with no verb")

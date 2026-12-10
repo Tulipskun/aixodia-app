@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Memory
@@ -477,21 +478,6 @@ fun EnginesScreen(
                     menuWorking.value = ""
                 }
             },
-            onFiles = {
-                closeMenu()
-                message.value = engine.id
-                scope.launch {
-                    val probe = engines.probe(engine.url)
-                    message.value = ""
-                    if (probe.ok) {
-                        engines.select(engine.id)
-                        onOpen(engine, probe, Place.Files)
-                    } else {
-                        message.value = "Cannot reach ${engine.displayName}: " +
-                            probe.error.ifBlank { "not an engine" }
-                    }
-                }
-            },
             // A name and a deletion are the gateway's two writes, and both are
             // asked in a dialog rather than done on the tile: one replaces what
             // the reader typed, the other cannot be undone.
@@ -773,8 +759,8 @@ internal fun EngineCard(
         // the list is still fetched only when somebody asks.
         Spacer(Modifier.height(Space.s2))
 
-        // Band three — what you can do. Three peers, none filled: the same
-        // icon-above-label action the console draws. Two open a pane; More
+        // Band three — what you can do. Four peers, none filled: the same
+        // icon-above-label action the console draws. Three open a pane; More
         // opens the sheet of everything a card has no room for.
         Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.aixodia.line))
         Row(
@@ -783,9 +769,10 @@ internal fun EngineCard(
         ) {
             EngineAction(Icons.Default.Terminal, "Terminal", offline || busy) { onOpen(Place.Terminal) }
             EngineAction(Icons.Default.Monitor, "Screen", offline || busy) { onOpen(Place.Screen) }
+            EngineAction(Icons.Default.Folder, "Files", offline || busy) { onOpen(Place.Files) }
             // More stays reachable when the machine is not: a dead engine is the
             // one a person most needs to rename or to delete, and both of those
-            // are the gateway's writes, not the machine's. The two panes above
+            // are the gateway's writes, not the machine's. The three panes above
             // do need it, so they keep the ordinary rule.
             EngineAction(Icons.Default.MoreHoriz, "More", busy, onClick = onMore)
         }
