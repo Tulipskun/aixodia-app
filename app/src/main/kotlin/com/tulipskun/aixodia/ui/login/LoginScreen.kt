@@ -72,9 +72,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -267,33 +264,7 @@ fun LoginScreen(
                 textAlign = TextAlign.Start,
                 modifier = Modifier.widthIn(max = 360.dp),
             )
-            Spacer(Modifier.size(Space.s3))
-            Box(
-                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().heightIn(min = 60.dp),
-            ) {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = error.isNotBlank(),
-                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
-                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
-                ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            error,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            textAlign = TextAlign.Start,
-                            modifier = Modifier
-                                .semantics { liveRegion = LiveRegionMode.Polite }
-                                .padding(horizontal = Space.s4, vertical = Space.s3),
-                        )
-                    }
-                }
-            }
+            Spacer(Modifier.size(Space.s5))
             val code = approval
             Button(
                 enabled = attempt == null || code != null,
@@ -365,15 +336,6 @@ fun LoginScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Start,
                             )
-                            if (browserError.isNotBlank()) {
-                                Spacer(Modifier.size(Space.s2))
-                                Text(
-                                    browserError,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    textAlign = TextAlign.Start,
-                                )
-                            }
                         }
                     }
                 }
@@ -398,6 +360,36 @@ fun LoginScreen(
                     ) { Text(stringResource(R.string.cancel)) }
                 }
             }
+        }
+        if (browserError.isNotBlank()) {
+            AlertDialog(
+                onDismissRequest = { browserError = "" },
+                modifier = Modifier.width(320.dp),
+                text = {
+                    Text(
+                        browserError,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { browserError = "" }) { Text(stringResource(R.string.close)) }
+                },
+            )
+        }
+        if (error.isNotBlank()) {
+            AlertDialog(
+                onDismissRequest = { error = "" },
+                modifier = Modifier.width(320.dp),
+                text = {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { error = "" }) { Text(stringResource(R.string.close)) }
+                },
+            )
         }
         if (updateMsg.isNotBlank()) {
             val updateIcon = when {
