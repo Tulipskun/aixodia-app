@@ -204,6 +204,10 @@ class TerminalSocket(
     @Volatile
     private var engineScope = ""
 
+    /** How the last list read failed, so the waiting text can say which. */
+    @Volatile
+    private var syncFailure: TerminalShells = TerminalShells.Unreachable
+
     init {
         scope.launch {
             settings.daemonUrlFlow.collect { url -> rebindIfEngineMoved(url) }
@@ -278,7 +282,13 @@ class TerminalSocket(
             // name shells the user believes are still running.
             while (!syncSessions()) {
                 if (!wanted) return@launch
-                _detail.value = "engine has not answered /api/terminals; waiting before opening shells"
+                val authFailed = syncFailure == TerminalShells.AuthFailed
+                _detail.value = if (authFailed) {
+                    "engine refused this sign-in; waiting for discovery to renew it"
+                } else {
+                    "engine has not answered /api/terminals; waiting before opening shells"
+                }
+                _error.value = if (authFailed) R.string.offline_auth else 0
                 delay(RETRY_MS)
             }
             if (!wanted) return@launch
@@ -589,7 +599,17 @@ class TerminalSocket(
                 // An engine that cannot list still answered: there is nothing to
                 // learn from it, so the tabs the app already has stay as they are.
                 TerminalShells.Unlisted -> return@withLock !movedAway()
-                null, TerminalShells.Unreachable -> return@withLock false
+                // The engine answered and refused the credential. That is not
+                // silence: discovery has to trade a fresh session for this
+                // engine, and the waiting text must say so.
+                TerminalShells.AuthFailed -> {
+                    syncFailure = TerminalShells.AuthFailed
+                    return@withLock false
+                }
+                null, TerminalShells.Unreachable -> {
+                    syncFailure = TerminalShells.Unreachable
+                    return@withLock false
+                }
             }
             if (movedAway()) return@withLock false
 

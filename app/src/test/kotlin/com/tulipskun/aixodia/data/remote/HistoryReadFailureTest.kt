@@ -64,4 +64,42 @@ class HistoryReadFailureTest {
         val api = api(body = "{\"turns\":[]}")
         assertEquals(emptyList<TurnRow>(), api.turns("A", 100, 60))
     }
+
+    @Test
+    fun `a refused sign-in is told apart from a silent engine`() = runTest {
+        // 401/403 means the engine answered and rejected the stored session:
+        // another engine's token, or an expired one. Reporting it as
+        // unreachable sends the reader to check a machine that is in fact
+        // up and waiting for a fresh session.
+        assertEquals(TerminalShells.AuthFailed, api(code = 401).terminalShells())
+        assertEquals(TerminalShells.AuthFailed, api(code = 403).terminalShells())
+    }
+
+    @Test
+    fun `a refused room upgrade is a refused sign-in too`() = runTest {
+        val api = api()
+        whenever(requests.execute(any(), any())).doSuspendableAnswer {
+            throw RoomUpgradeException(401)
+        }
+        assertEquals(TerminalShells.AuthFailed, api.terminalShells())
+    }
+
+    @Test
+    fun `a silent engine stays unreachable`() = runTest {
+        assertEquals(TerminalShells.Unreachable, api(code = 502).terminalShells())
+        val api = api()
+        whenever(requests.execute(any(), any())).doSuspendableAnswer {
+            throw java.io.IOException("no route to engine")
+        }
+        assertEquals(TerminalShells.Unreachable, api.terminalShells())
+    }
+
+    @Test
+    fun `an engine with no list route is unlisted, and a listing engine lists`() = runTest {
+        assertEquals(TerminalShells.Unlisted, api(code = 404).terminalShells())
+        val listed = api(body = "{\"terminals\":[{\"id\":\"t-1\",\"pid\":4242,\"alive\":true}]}")
+            .terminalShells()
+        assertTrue(listed is TerminalShells.Listed)
+        assertEquals(1, (listed as TerminalShells.Listed).rows.size)
+    }
 }

@@ -203,9 +203,10 @@ fun SessionUsageRow.toStoredTotals(): StoredTotals = StoredTotals(
 )
 
 /**
- * The result of reading the engine's live shells, keeping the three outcomes the
- * terminal must not confuse: what it holds, an engine with no list to give, and
- * an engine that was not there to ask.
+ * The result of reading the engine's live shells, keeping the outcomes the
+ * terminal must not confuse: what it holds, an engine with no list to give,
+ * an engine that was not there to ask, and an engine that answered by
+ * refusing this phone's sign-in.
  */
 sealed interface TerminalShells {
     /** The engine answered. This is every shell it holds, possibly none. */
@@ -216,6 +217,15 @@ sealed interface TerminalShells {
 
     /** Nothing was answered: the daemon, its tunnel, or the network is down. */
     data object Unreachable : TerminalShells
+
+    /**
+     * The engine answered, and refused the credential: the session stored
+     * for it is another engine's, expired, or revoked. Waiting alone does
+     * not fix this one — discovery has to trade a fresh session — and
+     * telling the reader the engine "has not answered" would send them
+     * looking at the wrong machine.
+     */
+    data object AuthFailed : TerminalShells
 }
 
 /**
@@ -1267,6 +1277,7 @@ class HistoryApi internal constructor(
                 // older build), which is information; 502/503 from the tunnel is
                 // the engine not being there.
                 if (r.code == 404 || r.code == 405) return@use TerminalShells.Unlisted
+                if (isAuthFailure(r.code)) return@use TerminalShells.AuthFailed
                 if (!r.isSuccessful) return@use TerminalShells.Unreachable
                 val array = runCatching {
                     JSONObject(r.body?.string().orEmpty()).optJSONArray("terminals")
@@ -1277,7 +1288,13 @@ class HistoryApi internal constructor(
                 }
                 TerminalShells.Listed(rows)
             }
-        }.getOrDefault(TerminalShells.Unreachable)
+        }.getOrElse { failure ->
+            if (failure is RoomUpgradeException && isAuthFailure(failure.status)) {
+                TerminalShells.AuthFailed
+            } else {
+                TerminalShells.Unreachable
+            }
+        }
     }
 
     /**
