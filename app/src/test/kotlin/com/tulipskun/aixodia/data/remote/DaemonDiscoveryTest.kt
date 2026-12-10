@@ -44,9 +44,9 @@ class DaemonDiscoveryTest {
     fun `a configured endpoint at a new url is adopted`() {
         val action = DaemonDiscovery.decide(
             currentUrl = "https://old.example.com",
-            node = node("https://aixodia.dpdns.org", online = true),
+            node = node("https://engine.example.test", online = true),
         )
-        assertEquals(Discovery.Adopt("https://aixodia.dpdns.org"), action)
+        assertEquals(Discovery.Adopt("https://engine.example.test"), action)
     }
 
     @Test
@@ -54,8 +54,8 @@ class DaemonDiscoveryTest {
         // Writing it again would reset the socket's backoff on every poll and
         // make the connection flap for no reason.
         val action = DaemonDiscovery.decide(
-            currentUrl = "https://aixodia.dpdns.org",
-            node = node("https://aixodia.dpdns.org", online = true),
+            currentUrl = "https://engine.example.test",
+            node = node("https://engine.example.test", online = true),
         )
         assertEquals(Discovery.Keep, action)
     }
@@ -63,8 +63,8 @@ class DaemonDiscoveryTest {
     @Test
     fun `a trailing slash is the same address`() {
         val action = DaemonDiscovery.decide(
-            currentUrl = "https://aixodia.dpdns.org",
-            node = node("https://aixodia.dpdns.org/", online = true),
+            currentUrl = "https://engine.example.test",
+            node = node("https://engine.example.test/", online = true),
         )
         assertEquals(Discovery.Keep, action)
     }
@@ -118,8 +118,8 @@ class DaemonDiscoveryTest {
         // hostname serves them all: the name in the path is the only thing that
         // says whose announcement this is.
         val action = DaemonDiscovery.decide(
-            currentUrl = "https://engine.aixodia.dpdns.org/work-1",
-            node = node("https://engine.aixodia.dpdns.org/m-8a7d1192", online = true),
+            currentUrl = "https://engine.example.test/work-1",
+            node = node("https://engine.example.test/m-8a7d1192", online = true),
         )
         assertEquals(Discovery.Wait, action)
     }
@@ -127,7 +127,7 @@ class DaemonDiscoveryTest {
     @Test
     fun `the engine this phone is on may still move its own address`() {
         val action = DaemonDiscovery.decide(
-            currentUrl = "https://engine.aixodia.dpdns.org/work-1",
+            currentUrl = "https://engine.example.test/work-1",
             node = node("https://work.example.net/work-1", online = true),
         )
         assertEquals(Discovery.Adopt("https://work.example.net/work-1"), action)
@@ -138,8 +138,8 @@ class DaemonDiscoveryTest {
         assertEquals(
             Discovery.Keep,
             DaemonDiscovery.decide(
-                currentUrl = "https://engine.aixodia.dpdns.org",
-                node = node("https://engine.aixodia.dpdns.org/", online = true),
+                currentUrl = "https://engine.example.test",
+                node = node("https://engine.example.test/", online = true),
             ),
         )
         // The bare host and a named engine are not the same engine, so a named
@@ -147,8 +147,8 @@ class DaemonDiscoveryTest {
         assertEquals(
             Discovery.Wait,
             DaemonDiscovery.decide(
-                currentUrl = "https://engine.aixodia.dpdns.org",
-                node = node("https://engine.aixodia.dpdns.org/m-8a7d1192", online = true),
+                currentUrl = "https://engine.example.test",
+                node = node("https://engine.example.test/m-8a7d1192", online = true),
             ),
         )
     }
@@ -159,8 +159,8 @@ class DaemonDiscoveryTest {
         // is the one in use — that is all the row can ever say — and the
         // transport decides whether to call it connected.
         val action = DaemonDiscovery.decide(
-            currentUrl = "https://aixodia.dpdns.org",
-            node = node("https://aixodia.dpdns.org", online = true),
+            currentUrl = "https://engine.example.test",
+            node = node("https://engine.example.test", online = true),
         )
         assertEquals(Discovery.Keep, action)
         assertEquals(
@@ -200,10 +200,10 @@ class DaemonDiscoveryTest {
         // now, so the socket's own state is what redraws it.
         val settings: SettingsStore = mock()
         whenever(settings.current()).thenReturn(
-            ConnConfig("", "https://aixodia.dpdns.org", "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", "https://engine.example.test", "", "", "", "s", sessionToken = "A"),
         )
         val history: HistoryApi = mock()
-        whenever(history.node()).thenReturn(node("https://aixodia.dpdns.org", online = true))
+        whenever(history.node()).thenReturn(node("https://engine.example.test", online = true))
         val transport = FakeTransport()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val discovery = DaemonDiscovery(settings, history, transport, scope)
@@ -214,7 +214,7 @@ class DaemonDiscoveryTest {
                 "the row was read; the phone was not",
                 awaitUntil { discovery.state.value.phase == DiscoveryPhase.ANNOUNCED },
             )
-            assertEquals("https://aixodia.dpdns.org", discovery.state.value.tunnelUrl)
+            assertEquals("https://engine.example.test", discovery.state.value.tunnelUrl)
             assertEquals("abc1234", discovery.state.value.version)
             assertTrue(
                 "an announced engine this phone cannot dial is not online",

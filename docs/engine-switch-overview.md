@@ -2,15 +2,15 @@
 
 > สถานะ: **ข้อ 1–3 และ 5 ทำแล้ว** (catalog, ตัวชี้เดียว, discovery ไม่แย่งสิทธิ์, UI bottom sheet)
 > — ยังไม่ทำ Room migration (`engineId`) และ terminal/session map ต่อ engine
-> ฝั่ง server พร้อมแล้ว: Worker เป็นเจ้าของ `engine.aixodia.dpdns.org` ทั้ง host และเสิร์ฟ registry
+> ฝั่ง server พร้อมแล้ว: Worker เป็นเจ้าของ host กลาง และเสิร์ฟ registry
 
 ## 1. วันนี้แอพเลือก engine ได้แค่ตัวเดียว
 
 ที่อยู่ engine ถูกเก็บเป็น**ค่าเดียว** ชื่อ `daemon_url` ใน DataStore (`SettingsStore.kt`)
+และแอพไม่มีที่อยู่ built-in มาด้วย — ค่าที่ใช้คือค่าที่ตั้งไว้ หรือค่าว่าง
 
 ```
-DEFAULT_DAEMON_URL = "https://engine.aixodia.dpdns.org"
-current().daemonUrl ──► ทุกอย่างที่คุยกับ engine
+current().daemonUrl ──► ทุกอย่างที่คุยกับ engine   ("" = ยังไม่ได้เลือก engine)
 ```
 
 ทุกช่องทางอ่านจากค่านี้จุดเดียว: REST/chat (`HistoryApi`, `FilesApi`), socket (`ChatTransport`),
@@ -39,9 +39,9 @@ decide()  →  Wait   ที่อยู่ยังว่าง / ไม่ม�
 
 | ของ | ที่อยู่ | หมายเหตุ |
 |---|---|---|
-| registry | `GET https://engine.aixodia.dpdns.org/api/engines` | Worker `aixodia-engine-gateway`, อ่าน D1 ตาราง `engines`, **ไม่มี Access บัง** (ใต้ `/api/*`) |
-| รูปแบบ | `{"engines":[{"id","name","url","subtitle","tag"}]}` | `url` = `https://engine.aixodia.dpdns.org/<id>` |
-| engine แต่ละตัว | `https://engine.aixodia.dpdns.org/<id>/…` | engine ตัด `/<id>` ออกเองก่อน router; ชื่อชนกันถูกแก้ที่ server (`-1`, `-2`) |
+| registry | `GET https://<engine-host>/api/engines` | Worker `aixodia-engine-gateway`, อ่าน D1 ตาราง `engines`, **ไม่มี Access บัง** (ใต้ `/api/*`) |
+| รูปแบบ | `{"engines":[{"id","name","url","subtitle","tag"}]}` | `url` = `https://<engine-host>/<id>` |
+| engine แต่ละตัว | `https://<engine-host>/<id>/…` | engine ตัด `/<id>` ออกเองก่อน router; ชื่อชนกันถูกแก้ที่ server (`-1`, `-2`) |
 
 ฝั่ง console (web) ทำครบแล้ว: catalog + `active_engine_id` ที่จำไว้ + proxy `/engine/by/<id>/…`
 (`aixodia-web/src/client-core.js`, `functions/engine/[[path]].js`) — รูปแบบเดียวกันนี้ย้ายมาแอพได้เลย

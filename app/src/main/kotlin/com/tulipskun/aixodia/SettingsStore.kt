@@ -35,8 +35,6 @@ private val Context.ds by preferencesDataStore(
     corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
 )
 
-const val DEFAULT_DAEMON_URL = "https://engine.aixodia.dpdns.org"
-
 /**
  * Android Keystore protects the GitHub credential used for discovery and the
  * Engine session used for app requests.
@@ -149,10 +147,14 @@ class SettingsStore(private val ctx: Context) {
         }
     }
 
-    val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
-    val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL }
+    // No engine address ships with the app. Until one is saved — typed in
+    // Settings, adopted from a selection, or discovered from the signed-in
+    // account — the empty string is the honest answer, and every caller treats
+    // it as "no engine yet" instead of dialling a host nobody chose.
+    val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank).orEmpty() }
+    val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank).orEmpty() }
     internal val roomSessionFlow = ctx.ds.data
-        .map { (it[daemonUrl] ?: DEFAULT_DAEMON_URL) to it[sessionToken].orEmpty() }
+        .map { it[daemonUrl].orEmpty() to it[sessionToken].orEmpty() }
         .distinctUntilChanged()
         .map { (base, sealed) -> base to TokenCipher.open(sealed) }
     val sessionFlow: Flow<String> = ctx.ds.data.map { it[sessionId] ?: "" }
@@ -267,10 +269,13 @@ class SettingsStore(private val ctx: Context) {
     suspend fun selectEngine(id: String, url: String) {
         val cleanId = id.trim()
         if (cleanId.isEmpty()) return
-        val clean = url.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
+        val clean = url.trim().trimEnd('/')
         ctx.ds.edit {
             if (it[engineDiscovered] == true && it[activeEngineId] != cleanId) return@edit
-            it.writeDaemon(clean)
+            // An entry whose address is unknown must not erase the address in
+            // use: the selection changes, the dial target stays until a real
+            // one is published for it.
+            if (clean.isNotBlank()) it.writeDaemon(clean)
             it[activeEngineId] = cleanId
         }
     }
@@ -357,8 +362,8 @@ class SettingsStore(private val ctx: Context) {
             }
         }
         return ConnConfig(
-            endpoint = prefs[endpoint]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL,
-            daemonUrl = prefs[daemonUrl]?.takeIf(String::isNotBlank) ?: DEFAULT_DAEMON_URL,
+            endpoint = prefs[endpoint]?.takeIf(String::isNotBlank).orEmpty(),
+            daemonUrl = prefs[daemonUrl]?.takeIf(String::isNotBlank).orEmpty(),
             token = "",
             sessionToken = accessToken,
             sessionId = prefs[sessionId].orEmpty(),
@@ -451,7 +456,9 @@ class SettingsStore(private val ctx: Context) {
      * live socket and the provider/model API the running router owns.
      */
     suspend fun saveDaemon(address: String) {
-        val clean = address.trim().trimEnd('/').ifBlank { DEFAULT_DAEMON_URL }
+        // An empty address clears the engine instead of restoring one: the
+        // app has no built-in host to fall back to.
+        val clean = address.trim().trimEnd('/')
         ctx.ds.edit { it.writeDaemon(clean) }
     }
 
@@ -470,9 +477,10 @@ class SettingsStore(private val ctx: Context) {
      * A phone that saved the dashboard host (an app built before the engine got
      * its own hostname) keeps dialling it forever: the host answers /healthz
      * with a page, so discovery had something to call healthy and never adopted
-     * the default. Called only when the address failed to answer as an engine.
-     * The reset goes to the engine the user picked, never to the built-in one:
-     * that would silently move them off the machine they chose.
+     * the engine it should have. Called only when the address failed to answer
+     * as an engine. The reset goes to the engine the user picked, and to nothing
+     * at all when the pick has no address: there is no built-in host to fall
+     * back to, and inventing one would move them off the machine they chose.
      */
     suspend fun healDaemon(): Boolean {
         val prefs = ctx.ds.data.first()
@@ -480,7 +488,9 @@ class SettingsStore(private val ctx: Context) {
         val wanted = EngineCatalog.selectedUrl(
             prefs[enginesJson].orEmpty(),
             prefs[activeEngineId].orEmpty(),
-        ) ?: DEFAULT_DAEMON_URL.trimEnd('/')
+        )?.trimEnd('/').orEmpty()
+        // Nothing to heal to: with no address of record, the stored one stays.
+        if (wanted.isBlank()) return false
         if (stored == wanted) return false
         saveDaemon(wanted)
         return true

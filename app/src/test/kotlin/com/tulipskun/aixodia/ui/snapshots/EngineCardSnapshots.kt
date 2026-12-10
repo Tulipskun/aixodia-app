@@ -20,7 +20,7 @@ class EngineCardSnapshots {
     private val online = EngineEntry(
         id = "m-8a7d1192",
         name = "Primary Engine",
-        url = "https://engine.aixodia.dpdns.org/m-8a7d1192",
+        url = "https://engine.example.test/m-8a7d1192",
         subtitle = "up 12h 40m",
         tag = "primary",
         online = true,

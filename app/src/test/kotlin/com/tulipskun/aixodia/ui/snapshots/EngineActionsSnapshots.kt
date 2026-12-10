@@ -25,7 +25,7 @@ class EngineActionsSnapshots {
     private val engine = EngineEntry(
         id = "m-8a7d1192",
         name = "m-8a7d1192",
-        url = "https://engine.aixodia.dpdns.org/m-8a7d1192",
+        url = "https://engine.example.test/m-8a7d1192",
         online = true,
     )
 

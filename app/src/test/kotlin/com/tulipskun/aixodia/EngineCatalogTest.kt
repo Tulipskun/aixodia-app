@@ -14,11 +14,11 @@ class EngineCatalogTest {
     private val body = """
         {"engines":[
           {"id":"m-8a7d1192","name":"Primary Engine",
-           "url":"https://engine.aixodia.dpdns.org/m-8a7d1192",
-           "origin_host":"m-8a7d1192.aixodia.dpdns.org",
+           "url":"https://engine.example.test/m-8a7d1192",
+           "origin_host":"m-8a7d1192.example.test",
            "subtitle":"Cloudflare Named Tunnel","tag":"PRIMARY",
            "online":true,"version":"v1.177"},
-          {"id":"work-1","name":"Work","url":"https://engine.aixodia.dpdns.org/work-1/",
+          {"id":"work-1","name":"Work","url":"https://engine.example.test/work-1/",
            "subtitle":"","tag":"","online":false,"version":""}
         ]}
     """.trimIndent()
@@ -32,7 +32,7 @@ class EngineCatalogTest {
         assertEquals("v1.177", engines[0].version)
         assertEquals(false, engines[1].online)
         // A trailing slash is not part of the address.
-        assertEquals("https://engine.aixodia.dpdns.org/work-1", engines[1].url)
+        assertEquals("https://engine.example.test/work-1", engines[1].url)
     }
 
     @Test
@@ -42,8 +42,8 @@ class EngineCatalogTest {
         // "null", which a card then captioned as if it were a tag.
         val engines = EngineCatalog.parse(
             """{"engines":[{"id":"m-8a7d1192","name":"m-8a7d1192",
-                "url":"https://engine.aixodia.dpdns.org/m-8a7d1192",
-                "origin_host":"m-8a7d1192.aixodia.dpdns.org","subtitle":null,"tag":null,
+                "url":"https://engine.example.test/m-8a7d1192",
+                "origin_host":"m-8a7d1192.example.test","subtitle":null,"tag":null,
                 "online":true,"version":"v1.177"}]}""",
         )
         assertEquals("", engines[0].tag)
@@ -78,11 +78,11 @@ class EngineCatalogTest {
     @Test
     fun `the address of an engine is its name in the path`() {
         assertEquals(
-            "https://engine.aixodia.dpdns.org/work-1",
+            "https://engine.example.test/work-1",
             EngineCatalog.selectedUrl(body, "work-1"),
         )
         assertEquals(
-            "https://engine.aixodia.dpdns.org/m-8a7d1192",
+            "https://engine.example.test/m-8a7d1192",
             EngineCatalog.selectedUrl(body, ""),
         )
         assertNull(EngineCatalog.selectedUrl("", ""))
@@ -92,29 +92,29 @@ class EngineCatalogTest {
     fun `an address names the engine in its first path segment`() {
         assertEquals(
             "m-8a7d1192",
-            EngineCatalog.engineIdOf("https://engine.aixodia.dpdns.org/m-8a7d1192"),
+            EngineCatalog.engineIdOf("https://engine.example.test/m-8a7d1192"),
         )
         assertEquals(
             "m-8a7d1192",
-            EngineCatalog.engineIdOf("https://engine.aixodia.dpdns.org/m-8a7d1192/"),
+            EngineCatalog.engineIdOf("https://engine.example.test/m-8a7d1192/"),
         )
-        assertEquals("work-1", EngineCatalog.engineIdOf("https://engine.aixodia.dpdns.org/work-1/api?s=1"))
+        assertEquals("work-1", EngineCatalog.engineIdOf("https://engine.example.test/work-1/api?s=1"))
         // The bare host is the first engine: what a phone is given before it has
         // ever asked for a list.
-        assertEquals("", EngineCatalog.engineIdOf("https://engine.aixodia.dpdns.org"))
-        assertEquals("", EngineCatalog.engineIdOf("https://engine.aixodia.dpdns.org/"))
+        assertEquals("", EngineCatalog.engineIdOf("https://engine.example.test"))
+        assertEquals("", EngineCatalog.engineIdOf("https://engine.example.test/"))
         assertEquals("", EngineCatalog.engineIdOf("nonsense"))
     }
 
     @Test
     fun `the list lives on the host, without the engine name`() {
         assertEquals(
-            "https://engine.aixodia.dpdns.org",
-            EngineCatalog.registryUrl("https://engine.aixodia.dpdns.org/m-8a7d1192"),
+            "https://engine.example.test",
+            EngineCatalog.registryUrl("https://engine.example.test/m-8a7d1192"),
         )
         assertEquals(
-            "https://engine.aixodia.dpdns.org",
-            EngineCatalog.registryUrl("https://engine.aixodia.dpdns.org"),
+            "https://engine.example.test",
+            EngineCatalog.registryUrl("https://engine.example.test"),
         )
         assertEquals(
             "http://127.0.0.1:8787",
@@ -128,11 +128,11 @@ class EngineCatalogTest {
         val engines = EngineCatalog.parse(
             """{"engines":[
               {"id":"m-8a7d1192","name":"Primary Engine","alias":"Work bench",
-               "url":"https://engine.aixodia.dpdns.org/m-8a7d1192"},
+               "url":"https://engine.example.test/m-8a7d1192"},
               {"id":"work-1","name":"Work","alias":"",
-               "url":"https://engine.aixodia.dpdns.org/work-1"},
+               "url":"https://engine.example.test/work-1"},
               {"id":"m-900e51e3","name":"m-900e51e3",
-               "url":"https://engine.aixodia.dpdns.org/m-900e51e3"}
+               "url":"https://engine.example.test/m-900e51e3"}
             ]}""",
         )
         assertEquals("Work bench", engines[0].displayName)

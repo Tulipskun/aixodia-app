@@ -22,12 +22,12 @@ class EngineDirectoryTest {
     private val body = """
         {"engines":[
           {"id":"m-8a7d1192","name":"Primary Engine",
-           "url":"https://engine.aixodia.dpdns.org/m-8a7d1192","online":true,"version":"v1.177"},
-          {"id":"work-1","name":"Work","url":"https://engine.aixodia.dpdns.org/work-1"}
+           "url":"https://engine.example.test/m-8a7d1192","online":true,"version":"v1.177"},
+          {"id":"work-1","name":"Work","url":"https://engine.example.test/work-1"}
         ]}
     """.trimIndent()
 
-    private suspend fun settings(json: String = body, activeId: String = "", daemon: String = "https://engine.aixodia.dpdns.org"): SettingsStore {
+    private suspend fun settings(json: String = body, activeId: String = "", daemon: String = "https://engine.example.test"): SettingsStore {
         val settings: SettingsStore = mock()
         whenever(settings.engineSnapshot()).thenReturn(SettingsStore.EngineSnapshot(json, activeId, 1_700_000_000))
         whenever(settings.isConfigured()).thenReturn(false)
@@ -51,7 +51,7 @@ class EngineDirectoryTest {
         val settings = settings()
         val picked = EngineDirectory(settings).select("work-1")
         assertEquals("work-1", picked?.id)
-        verify(settings).selectEngine("work-1", "https://engine.aixodia.dpdns.org/work-1")
+        verify(settings).selectEngine("work-1", "https://engine.example.test/work-1")
     }
 
     @Test

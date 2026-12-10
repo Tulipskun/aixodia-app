@@ -195,7 +195,7 @@ class MainActivity : ComponentActivity() {
      * without hand-typing on a phone:
      *
      *   adb shell am start -n com.tulipskun.aixodia/.MainActivity \
-     *     --es aixodia.address https://engine.aixodia.dpdns.org \
+     *     --es aixodia.address https://your-engine.example \
      *     --es aixodia.session work-1
      *
      * It is compiled out of release builds: BuildConfig.DEBUG is false there,

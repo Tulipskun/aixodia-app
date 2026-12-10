@@ -27,7 +27,7 @@ class EngineProbeTest {
     private suspend fun settings(): SettingsStore {
         val s: SettingsStore = mock()
         whenever(s.current()).thenReturn(
-            ConnConfig("", "https://engine.aixodia.dpdns.org", "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", "https://engine.example.test", "", "", "", "s", sessionToken = "A"),
         )
         return s
     }
@@ -49,7 +49,7 @@ class EngineProbeTest {
     @Test
     fun `a healthy engine is reported with its version`() = runBlocking {
         val directory = EngineDirectory(settings(), client("""{"ok":true,"version":"v1.177"}"""))
-        val probe = directory.probe("https://engine.aixodia.dpdns.org/work-1")
+        val probe = directory.probe("https://engine.example.test/work-1")
         assertTrue(probe.ok)
         assertEquals("v1.177", probe.version)
         assertEquals("", probe.error)
@@ -68,14 +68,14 @@ class EngineProbeTest {
     @Test
     fun `an engine that answers ok false is not switched to`() = runBlocking {
         val directory = EngineDirectory(settings(), client("""{"ok":false}"""))
-        val probe = directory.probe("https://engine.aixodia.dpdns.org/down")
+        val probe = directory.probe("https://engine.example.test/down")
         assertFalse(probe.ok)
     }
 
     @Test
     fun `a non-healthz error is reported`() = runBlocking {
         val directory = EngineDirectory(settings(), client("", code = 503))
-        val probe = directory.probe("https://engine.aixodia.dpdns.org/busy")
+        val probe = directory.probe("https://engine.example.test/busy")
         assertFalse(probe.ok)
         assertTrue(probe.error.contains("503"))
     }

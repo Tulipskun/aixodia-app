@@ -43,7 +43,7 @@ db/             Cloudflare D1 schema + migrations (applied with wrangler, no Wor
    Cloudflare API, nothing is deployed. D1 stores chat history and runtime state,
    not daemon discovery. See `db/README.md`.
 2. **Workers KV**: create namespace `AIXODIA_CONFIG` and set `tunnel_token` to the
-   Named Tunnel connector token and `tunnel_url` to `https://engine.aixodia.dpdns.org`.
+   Named Tunnel connector token and `tunnel_url` to your engine's public host.
    The engine writes `daemon/url` and `daemon/version` only when their values change.
 3. **Daemon**: run `Tulipskun/aixodia-engine` — it serves the run API, the terminal
    WebSocket and `/v1/...`, starts the Named Tunnel from Workers KV, publishes its stable endpoint to KV after
@@ -51,8 +51,9 @@ db/             Cloudflare D1 schema + migrations (applied with wrangler, no Wor
 4. **App**: open in Android Studio and run `app`. Sign in with GitHub using the
    Device Flow (the same OAuth App client id as the dashboard). The app exchanges
    the OAuth token at `POST /v1/auth/token`; it does not ask for a Cloudflare
-   token or access D1/KV directly. The Engine URL defaults to
-   `https://engine.aixodia.dpdns.org`. Providers, write-only key pools and per-agent
+   token or access D1/KV directly. The app ships with no engine address of its
+   own: sign-in discovery adopts the one the account published, and Settings has
+   a field for entering it by hand. Providers, write-only key pools and per-agent
    model routes remain in Settings.
 
 ## Architecture
