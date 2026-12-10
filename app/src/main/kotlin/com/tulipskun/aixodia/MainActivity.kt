@@ -21,14 +21,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import com.tulipskun.aixodia.ui.chat.ChatScreen
 import com.tulipskun.aixodia.ui.display.SetupNeeded
 import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
+import com.tulipskun.aixodia.ui.files.FilesScreen
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
-import com.tulipskun.aixodia.ui.providers.ProvidersScreen
+import com.tulipskun.aixodia.ui.screen.ScreenHost
 import com.tulipskun.aixodia.ui.settings.BackupScreen
+import com.tulipskun.aixodia.ui.settings.SettingsScreen
+import com.tulipskun.aixodia.ui.terminal.TerminalHost
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -73,7 +75,7 @@ class MainActivity : ComponentActivity() {
                     }
                     // The engines list is the front door, as it is on the web.
                     // A card is checked before it is opened and becomes the
-                    // active engine there; the chat is a screen of that choice.
+                    // active engine there; its panes open from that choice.
                     //
                     // Everything above that door is one history, held here and
                     // saved through a rotation: the screen showing is whichever
@@ -102,20 +104,19 @@ class MainActivity : ComponentActivity() {
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
                             onOpenDroidime = { nav.open(Place.Droidime) },
-                            onOpenProviders = { nav.open(Place.Providers) },
                             onOpenBackup = { nav.open(Place.Backup) },
                             onRefresh = c.discovery::checkNow,
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
                         // the two is showing — the console's own two menu entries.
-                        // The machine's own controls are places at this level, not
-                        // corners of one chat: providers and settings were reachable
-                        // from two different drawers at two different depths, and the
+                        // The machine's own controls are places at this level: the
                         // list a reader lands on first had no way to the keys at all.
-                        Place.Providers -> ProvidersScreen(
-                            history = c.historyApi,
-                            onBack = { nav.back() },
+                        Place.Droidime -> DroidimeScreen(
+                            devices = c.devices,
+                            onOpenEngines = { nav.backTo(Place.Engines) },
+                            onOpenSettings = { nav.open(Place.Settings) },
+                            onOpenBackup = { nav.open(Place.Backup) },
                         )
                         // A backup is a control over the machine, not a corner of
                         // one engine's settings: it was the only screen reachable
@@ -125,20 +126,36 @@ class MainActivity : ComponentActivity() {
                             history = c.historyApi,
                             onBack = { nav.back() },
                         )
-                        Place.Droidime -> DroidimeScreen(
-                            devices = c.devices,
-                            onOpenEngines = { nav.backTo(Place.Engines) },
-                            onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenProviders = { nav.open(Place.Providers) },
-                            onOpenBackup = { nav.open(Place.Backup) },
+                        // Every other place is a pane of one engine, and each now
+                        // owns the resources it draws from: the terminal holds its
+                        // socket and grids, the screen closes its socket on the way
+                        // out, and files and settings need nothing retained.
+                        Place.Terminal -> TerminalHost(
+                            settings = c.settings,
+                            history = c.historyApi,
+                            room = c.room,
+                            clientToken = c.clientToken,
+                            onLeave = { nav.back() },
                         )
-                        // Every other place is a pane of one engine, and the
-                        // chat screen is the host of them: it owns the sockets
-                        // and the view model that the panes beside it share.
-                        else -> ChatScreen(
-                            repo = c.repo, settings = c.settings, history = c.historyApi,
-                            socket = c.chat, room = c.room, discovery = c.discovery, engines = c.engines,
-                            nav = nav,
+                        Place.Screen -> ScreenHost(
+                            settings = c.settings,
+                            room = c.room,
+                            clientToken = c.clientToken,
+                            onLeave = { nav.back() },
+                        )
+                        Place.Files -> FilesScreen(
+                            settings = c.settings,
+                            room = c.room,
+                            clientToken = c.clientToken,
+                            onBack = { nav.back() },
+                        )
+                        Place.Settings -> SettingsScreen(
+                            settings = c.settings,
+                            history = c.historyApi,
+                            socket = c.chat,
+                            onBack = { nav.back() },
+                            discovery = c.discovery,
+                            engines = c.engines,
                         )
                     }
                 }

@@ -115,7 +115,6 @@ fun SettingsScreen(
     settings: SettingsStore,
     history: HistoryApi,
     socket: ChatTransport,
-    sessionId: String,
     onBack: () -> Unit,
     discovery: DaemonDiscovery? = null,
     engines: EngineDirectory? = null,
@@ -207,10 +206,7 @@ fun SettingsScreen(
     // The provider list, the model catalogue and the saved agent routes are
     // loaded on entry, so the model picker is never empty just because nobody
     // pressed a refresh button first.
-    // Keyed to the session, not to Unit: the screen is a branch of the chat and
-    // comes back in place on every settings toggle, so a Unit key would load
-    // once and never again.
-    LaunchedEffect(sessionId) { load(false) }
+    LaunchedEffect(Unit) { load(false) }
 
     val modelsByProvider = remember(catalogue) { catalogue.associate { it.id to it.models } }
     val routable = remember(providers) {

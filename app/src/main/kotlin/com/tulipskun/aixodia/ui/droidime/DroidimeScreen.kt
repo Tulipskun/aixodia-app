@@ -102,7 +102,6 @@ fun DroidimeScreen(
     devices: DeviceDirectory,
     onOpenEngines: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenProviders: () -> Unit,
     onOpenBackup: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -211,12 +210,6 @@ fun DroidimeScreen(
                         label = "Backup & restore",
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenBackup() },
-                    )
-                    DrawerNavRow(
-                        icon = Icons.Default.Key,
-                        label = "Providers",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenProviders() },
                     )
                     Spacer(Modifier.weight(1f))
                     DrawerNavRow(

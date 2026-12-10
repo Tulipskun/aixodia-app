@@ -1,7 +1,6 @@
 package com.tulipskun.aixodia
 
 import android.app.Application
-import com.tulipskun.aixodia.data.local.AppDatabase
 import com.tulipskun.aixodia.data.remote.ChatTransport
 import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.DaemonDiscovery
@@ -12,7 +11,6 @@ import com.tulipskun.aixodia.data.remote.HistoryApi
 import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.RunSocket
 import com.tulipskun.aixodia.data.remote.execute
-import com.tulipskun.aixodia.data.repo.ChatRepository
 import com.tulipskun.aixodia.readings.EngineReadingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +40,6 @@ class AixodiaApp : Application() {
 class AppContainer(app: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    val db: AppDatabase = AppDatabase.get(app)
     val settings = SettingsStore(app)
     // One app-wide provider: API calls pass the already-issued Engine session.
     // GitHub OAuth stays with sign-in and discovery.
@@ -50,7 +47,6 @@ class AppContainer(app: Application) {
     val room = RoomClient(app)
     val historyApi = HistoryApi(settings, EngineRequests(room::execute), clientToken)
     val chat: ChatTransport = RunSocket(settings, room, app, clientToken)
-    val repo = ChatRepository(db, historyApi, chat)
     val discovery = DaemonDiscovery(settings, historyApi, chat, scope)
     val engines = EngineDirectory(settings)
     // The phones DroidIME runs on: a list of its own, read from a route of its own.

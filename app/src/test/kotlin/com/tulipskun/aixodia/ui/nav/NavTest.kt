@@ -23,7 +23,7 @@ class NavTest {
 
     @Test
     fun settings_opened_from_the_list_returns_to_the_list() {
-        // The defect this pins: settings used to return to the chat, a screen the
+        // The defect this pins: settings used to return to a screen the
         // reader had never opened.
         val nav = Nav()
         nav.open(Place.Settings)
@@ -33,12 +33,12 @@ class NavTest {
     }
 
     @Test
-    fun settings_opened_from_the_chat_returns_to_the_chat() {
+    fun settings_opened_from_a_pane_returns_to_the_pane() {
         val nav = Nav()
-        nav.open(Place.Chat)
+        nav.open(Place.Screen)
         nav.open(Place.Settings)
         assertTrue(nav.back())
-        assertEquals(Place.Chat, nav.current)
+        assertEquals(Place.Screen, nav.current)
     }
 
     @Test
@@ -52,7 +52,7 @@ class NavTest {
     @Test
     fun a_file_manager_opened_from_settings_returns_to_settings() {
         val nav = Nav()
-        nav.open(Place.Chat)
+        nav.open(Place.Terminal)
         nav.open(Place.Settings)
         nav.open(Place.Files)
         assertTrue(nav.back())
@@ -63,37 +63,37 @@ class NavTest {
     fun opening_the_place_already_showing_is_not_a_step() {
         // A double tap on a card must not need two presses of back to undo.
         val nav = Nav()
-        nav.open(Place.Chat)
-        nav.open(Place.Chat)
-        assertEquals(listOf(Place.Engines, Place.Chat), nav.places)
+        nav.open(Place.Screen)
+        nav.open(Place.Screen)
+        assertEquals(listOf(Place.Engines, Place.Screen), nav.places)
         nav.back()
         assertEquals(Place.Engines, nav.current)
     }
 
     @Test
-    fun closing_a_terminal_lands_in_the_chat_it_was_opened_from() {
+    fun back_to_the_engines_lands_home_from_any_depth() {
         val nav = Nav()
-        nav.open(Place.Chat)
+        nav.open(Place.Screen)
         nav.open(Place.Terminal)
-        assertTrue(nav.backTo(Place.Chat))
-        assertEquals(Place.Chat, nav.current)
-        assertEquals(listOf(Place.Engines, Place.Chat), nav.places)
+        assertTrue(nav.backTo(Place.Engines))
+        assertEquals(Place.Engines, nav.current)
+        assertEquals(listOf(Place.Engines), nav.places)
     }
 
     @Test
-    fun a_terminal_opened_from_a_card_has_no_chat_behind_it() {
-        // Its caller is told so, and closes onto the list instead of leaving a
-        // window with no tabs standing over a screen that has moved on.
+    fun back_to_a_place_the_history_never_held_reports_false() {
+        // Its caller is told so, and decides where that goes instead of being
+        // dumped somewhere the reader has never been.
         val nav = Nav()
         nav.open(Place.Terminal)
-        assertFalse(nav.backTo(Place.Chat))
+        assertFalse(nav.backTo(Place.Backup))
         assertEquals(Place.Terminal, nav.current)
     }
 
     @Test
     fun the_engines_command_returns_home_in_one_step() {
         val nav = Nav()
-        nav.open(Place.Chat)
+        nav.open(Place.Screen)
         nav.open(Place.Settings)
         nav.home()
         assertEquals(Place.Engines, nav.current)
@@ -126,7 +126,7 @@ class NavTest {
     @Test
     fun a_saved_history_survives_a_rotation() {
         val nav = Nav()
-        nav.open(Place.Chat)
+        nav.open(Place.Terminal)
         nav.open(Place.Screen)
         // What a rotation writes down and reads back: the two halves of the
         // history, as names.
@@ -138,7 +138,9 @@ class NavTest {
     @Test
     fun a_saved_history_from_a_newer_build_still_restores_what_it_knows() {
         // A place this build has no name for must not empty the history.
+        // Chat is one such name: the screen was removed, and histories saved
+        // by older builds still have to restore around it.
         val restored = Nav.fromNames(listOf("Engines", "SomethingGone", "Chat"))
-        assertEquals(listOf(Place.Engines, Place.Chat), restored.places)
+        assertEquals(listOf(Place.Engines), restored.places)
     }
 }

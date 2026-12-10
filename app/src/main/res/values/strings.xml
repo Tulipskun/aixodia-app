@@ -7,78 +7,23 @@
          labelled by the word the bar's own legend uses. Lower case, because the
          figure in front of the word is the reading and the word is only there to
          say which count it is. -->
-    <string name="stat_cached">cached</string>
-    <string name="stat_new">new</string>
-    <string name="stat_out">out</string>
 
-    <string name="offline_title">Cannot reach daemon</string>
-    <string name="offline_unknown_host">Host not found — check the daemon and tunnel are still running</string>
     <string name="offline_auth">The daemon refused this token — check the API token in Settings</string>
-    <string name="offline_retry">Retry</string>
 
-    <string name="composer_label">Message</string>
-    <string name="composer_hint">Send a message…</string>
-    <string name="send">Send</string>
-    <string name="attach">Attach</string>
-    <string name="attach_media">Image / video</string>
-    <string name="attach_file">File</string>
-    <string name="stop">Stop</string>
-    <string name="retry">Retry</string>
-    <string name="undo">Undo</string>
-    <string name="dismiss">Dismiss</string>
 
-    <string name="cmd">CMD</string>
-    <string name="clear_draft">Clear draft</string>
-    <string name="new_chat">New chat</string>
     <string name="settings">Settings</string>
-    <string name="providers">Providers</string>
-    <string name="refresh">Refresh latest</string>
-    <string name="load_older">Load older messages</string>
-    <string name="menu">Chat menu</string>
-    <string name="agent_default">Agent default</string>
 
-    <string name="empty_title">Start a conversation with the agent</string>
-    <string name="empty_hint">Type below — the agent keeps working even after the app is closed</string>
 
-    <string name="collapse">Collapse</string>
-    <string name="state_expanded">expanded</string>
-    <string name="state_collapsed">collapsed</string>
-    <string name="expand">Expand</string>
-    <string name="tool_done">Done</string>
-    <string name="tool_failed">Failed</string>
 
     <string name="online">Online</string>
     <string name="connecting">Connecting</string>
     <string name="offline">Offline</string>
     <string name="unauthorised">Not authorised</string>
-    <string name="agent_main">main</string>
-    <string name="agent_worker">WORKER</string>
-    <string name="agent_user">You</string>
-    <string name="live_answering">Answering</string>
-    <string name="live_thinking">Thinking · %1$s</string>
-    <string name="sending">Sending…</string>
-    <string name="confirm">Confirm</string>
-    <string name="sending_request">Sending request to provider…</string>
-    <string name="thinking_title">Thinking…</string>
-    <string name="thought_for">Thought for %1$s</string>
-    <string name="thought">Thought</string>
-    <string name="copy_message">Copy message</string>
-    <string name="retry_turn">Retry</string>
     <string name="copied">Copied</string>
-    <string name="copy_long_press">Long-press to copy</string>
     <string name="token_fields_label">Show token counts</string>
     <string name="token_fields_subtitle">Choose which counts appear and in what order</string>
     <string name="token_fields_help">Comma-separated, in display order.\nAvailable: in out rate model time\nDefault: model,rate,time\n(per-turn in/out are off — the totals are in the bar above the composer)</string>
 
-    <string name="login_title">Welcome to AIxodia</string>
-    <string name="login_subtitle">Enter your Cloudflare API token to get started.</string>
-    <string name="login_token_label">Cloudflare API token</string>
-    <string name="login_token_placeholder">Paste your token here</string>
-    <string name="login_paste">Paste</string>
-    <string name="login_show">Show</string>
-    <string name="login_hide">Hide</string>
-    <string name="login_continue">Continue</string>
-    <string name="login_advanced">Advanced settings</string>
     <string name="sign_in_title">Sign in to AIxodia</string>
     <string name="sign_in_same_account">Use the GitHub account your Engine uses. The app copies the sign-in code and opens GitHub for you.</string>
     <string name="sign_in_github">Sign in with GitHub</string>
@@ -91,7 +36,6 @@
     <string name="sign_in_network_error">Could not reach GitHub. Check your connection and try again.</string>
     <string name="sign_in_failed">Unable to sign in. Try again.</string>
     <string name="terminal">Terminal</string>
-    <string name="screen">Screen</string>
     <string name="terminal_sessions">Sessions</string>
     <string name="terminal_sessions_hold">Hold a shell to close it</string>
     <string name="terminal_new">New</string>
@@ -108,7 +52,6 @@
     <string name="terminal_close_session_title">Close this shell?</string>
     <string name="terminal_close_session_body">The shell and every process running in it will stop. This cannot be undone.</string>
     <string name="terminal_cancel">Cancel</string>
-    <string name="terminal_open_new">Open new shell</string>
     <string name="terminal_connecting">Connecting…</string>
     <string name="terminal_no_address">No daemon address — waiting for the app to find the machine</string>
     <string name="terminal_closed">Connection closed</string>
@@ -118,108 +61,18 @@
     <string name="terminal_select_all">Select all</string>
 
     <!-- Goals card and compact marker. -->
-    <string name="goals_title">Goals &amp; plans</string>
-    <string name="goals_open_count">%1$d open</string>
-    <string name="goals_in_progress">In progress</string>
-    <string name="goals_completed">Completed</string>
-    <string name="goals_dropped">Dropped</string>
-    <string name="goals_none">none</string>
-    <string name="compact_marker">Context trimmed — kept %1$d turns, dropped %2$d</string>
     <!-- The system reminder the engine puts at the head of a request. -->
-    <string name="reminder_role">system</string>
-    <string name="reminder_title">reminder</string>
-    <string name="reminder_goals">Goals</string>
-    <string name="reminder_plans">Plans</string>
 
     <!-- Chat screen. -->
-    <string name="restart_session">Restart session</string>
-    <string name="push_now_title">Restart this session?</string>
-    <string name="push_now_body">The engine backs up this session and starts the next one. Confirm?</string>
-    <string name="push_now_requested">Restart requested</string>
-    <string name="push_now_failed">Restart failed</string>
-    <string name="engines">Engines</string>
 
     <!-- Backup: the engine's own tree, onto a Hugging Face bucket. The phone
          only asks for it; the token it stores never comes back whole. -->
-    <string name="backup_and_restore">Backup &amp; restore</string>
-    <string name="model_label">Model</string>
-    <string name="provider_label">Provider</string>
-    <string name="model_count">Model (%1$d)</string>
-    <string name="no_matching_model">No matching model</string>
-    <string name="use_for_chat">Use for this chat</string>
-    <string name="use_agent_default">Use agent default (clear this chat lock)</string>
-    <string name="check_updates">Check for updates</string>
-    <string name="app_version">App • %1$s</string>
     <!-- The updater is gated behind the GitHub sign-in: a signed-out install
          cannot check for, download or replace itself. -->
     <string name="update_needs_sign_in">Sign in with GitHub to update the app</string>
 
     <!-- Drawer. -->
-    <string name="drawer_chats">Chats</string>
-    <string name="drawer_close">Close menu</string>
-    <string name="drawer_search">Search chats…</string>
-    <string name="drawer_empty_title">No chats yet</string>
-    <string name="drawer_empty_hint">Press "New chat" to start talking to the agent</string>
-    <string name="drawer_no_match">No chats match "%1$s"</string>
-    <string name="group_today">Today</string>
-    <string name="group_yesterday">Yesterday</string>
-    <string name="group_week">Last 7 days</string>
-    <string name="group_older">Older</string>
-    <string name="no_messages_yet">No messages yet</string>
-    <string name="rename">Rename</string>
-    <string name="rename_chat_title">Rename chat</string>
-    <string name="chat_name">Chat name</string>
-    <string name="delete">Delete</string>
-    <string name="close">Close</string>
-    <string name="save">Save</string>
     <string name="cancel">Cancel</string>
-    <string name="delete_chat_title">Delete this chat?</string>
-    <string name="delete_chat_body">Chat "%1$s" and all its history will be deleted locally and on D1</string>
-    <plurals name="drawer_sessions">
-        <item quantity="one">%1$d session</item>
-        <item quantity="other">%1$d sessions</item>
-    </plurals>
 
     <!-- Providers screen. -->
-    <string name="providers_title">Providers</string>
-    <string name="back">Back</string>
-    <string name="test_all">Test all</string>
-    <string name="add_provider">Add provider</string>
-    <string name="loading">Loading…</string>
-    <string name="providers_summary">%1$d providers · %2$d keys · %3$d working</string>
-    <string name="search_providers">Search name, adapter or endpoint</string>
-    <string name="filter_all">All</string>
-    <string name="filter_working">Working</string>
-    <string name="filter_untested">Untested</string>
-    <string name="filter_broken">Broken</string>
-    <string name="providers_no_match">Nothing matches this filter</string>
-    <string name="provider_daemon_no_reply">The daemon did not answer — check that ai-engine is running</string>
-    <string name="providers_tested">Tested %1$d of %2$d usable</string>
-    <string name="provider_status_working_model">Working · %1$s</string>
-    <string name="provider_status_working_count">Working · %1$d models</string>
-    <string name="provider_status_broken">Broken · %1$s</string>
-    <string name="provider_status_unknown">unknown reason</string>
-    <string name="provider_status_untested">Untested</string>
-    <string name="provider_meta_builtin">%1$s · built-in · no key needed</string>
-    <string name="provider_meta_keys">%1$s · %2$d keys</string>
-    <string name="builtin_opencode_note">This provider ships with the engine and cannot be edited or deleted.\nOpenCode opens its free models to its own app only, so this app is usually refused; paste your own key to use a paid model.</string>
-    <string name="builtin_free_note">This provider ships with the engine — no-login mode: usable at once without a key, and it cannot be edited or deleted.\nFree models answer about one message every 30 seconds; if you are rate-limited, wait and send again.</string>
-    <string name="provider_keys_count">%1$d keys</string>
-    <string name="provider_keys_stored">Keys are stored on the daemon and cannot be read back. Deleting one means pasting it again.</string>
-    <string name="key_n">Key %1$d</string>
-    <string name="add_key">Add key</string>
-    <string name="provider_test_failed">Test failed — the daemon did not answer</string>
-    <string name="provider_working_models">Working — %1$d models</string>
-    <string name="provider_broken_reason">Broken: %1$s</string>
-    <string name="testing">Testing…</string>
-    <string name="test_provider">Test this provider</string>
-    <string name="delete_provider">Delete provider</string>
-    <string name="delete_provider_title">Delete %1$s?</string>
-    <string name="delete_provider_body">Deletes the provider and all of its keys; this cannot be undone.</string>
-    <string name="provider_name_label">Name (e.g. nousresearch)</string>
-    <string name="api_shape">API shape</string>
-    <string name="provider_endpoint_label">Endpoint (https://…)</string>
-    <string name="provider_key_optional">Key (optional — leave blank if the provider needs none)</string>
-    <string name="saving">Saving…</string>
-    <string name="provider_added">Added %1$s</string>
 </resources>
