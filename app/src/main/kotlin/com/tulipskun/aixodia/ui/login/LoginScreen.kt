@@ -44,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -53,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -306,31 +308,6 @@ fun LoginScreen(
                 }))
             }
             AnimatedVisibility(
-                visible = updateMsg.isNotBlank(),
-                enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
-                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
-            ) {
-                Column(horizontalAlignment = Alignment.Start) {
-                    Spacer(Modifier.size(Space.s3))
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
-                        modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
-                    ) {
-                        Text(
-                            updateMsg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Start,
-                            modifier = Modifier
-                                .semantics { liveRegion = LiveRegionMode.Polite }
-                                .padding(horizontal = Space.s4, vertical = Space.s3),
-                        )
-                    }
-                }
-            }
-            AnimatedVisibility(
                 visible = code != null,
                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
                 exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
@@ -386,6 +363,42 @@ fun LoginScreen(
                     ) { Text(stringResource(R.string.cancel)) }
                 }
             }
+        }
+        if (updateMsg.isNotBlank()) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (updateAttempt == null) updateMsg = ""
+                },
+                title = { Text(stringResource(R.string.check_for_updates)) },
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (updateAttempt != null) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.size(Space.s3))
+                        }
+                        Text(
+                            updateMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                },
+                confirmButton = {
+                    if (updateAttempt != null) {
+                        TextButton(
+                            onClick = {
+                                updateAttempt?.cancel()
+                                updateMsg = ""
+                            },
+                        ) { Text(stringResource(R.string.cancel)) }
+                    } else {
+                        TextButton(onClick = { updateMsg = "" }) { Text(stringResource(R.string.close)) }
+                    }
+                },
+            )
         }
         // Reachable before sign-in on purpose: updating and setting the engine
         // address do not need a session, and a broken sign-in must not trap the

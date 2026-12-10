@@ -75,6 +75,7 @@
 
     <!-- Drawer. -->
     <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
 
     <!-- Providers screen. -->
 </resources>
