@@ -258,7 +258,6 @@ class SettingsStore(private val ctx: Context) {
         if (cleanId.isEmpty()) return
         val clean = url.trim().trimEnd('/')
         ctx.ds.edit {
-            if (it[engineDiscovered] == true && it[activeEngineId] != cleanId) return@edit
             // An entry whose address is unknown must not erase the address in
             // use: the selection changes, the dial target stays until a real
             // one is published for it.
