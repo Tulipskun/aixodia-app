@@ -39,13 +39,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -178,25 +179,34 @@ fun LoginScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = Space.s5, vertical = Space.s5),
             verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalAlignment = Alignment.Start,
         ) {
-            Image(
-                painter = painterResource(R.drawable.aixodia_mark),
-                contentDescription = null,
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
                 modifier = Modifier.size(56.dp),
-            )
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Image(
+                        painter = painterResource(R.drawable.aixodia_mark),
+                        contentDescription = null,
+                        modifier = Modifier.size(32.dp),
+                    )
+                }
+            }
             Spacer(Modifier.size(Space.s4))
             Text(
                 stringResource(R.string.sign_in_title),
                 style = MaterialTheme.typography.headlineSmall,
-                textAlign = TextAlign.Center,
+                textAlign = TextAlign.Start,
             )
             Spacer(Modifier.size(Space.s2))
             Text(
                 stringResource(R.string.sign_in_same_account),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
+                textAlign = TextAlign.Start,
                 modifier = Modifier.widthIn(max = 420.dp),
             )
             Spacer(Modifier.size(Space.s5))
@@ -205,7 +215,7 @@ fun LoginScreen(
                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
                 exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(horizontalAlignment = Alignment.Start) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -216,7 +226,7 @@ fun LoginScreen(
                             error,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
-                            textAlign = TextAlign.Center,
+                            textAlign = TextAlign.Start,
                             modifier = Modifier
                                 .semantics { liveRegion = LiveRegionMode.Polite }
                                 .padding(horizontal = Space.s4, vertical = Space.s3),
@@ -230,13 +240,20 @@ fun LoginScreen(
                 enabled = attempt == null || code != null,
                 onClick = { approval?.let(::copyAndOpen) ?: signIn() },
                 shape = MaterialTheme.shapes.extraLarge,
-                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+                border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 52.dp),
             ) {
                 if (attempt != null && code == null) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.size(Space.s2))
                 }
@@ -259,7 +276,7 @@ fun LoginScreen(
                 enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),
                 exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(horizontalAlignment = Alignment.Start) {
                     Spacer(Modifier.size(Space.s3))
                     Surface(
                         shape = MaterialTheme.shapes.medium,
@@ -268,16 +285,9 @@ fun LoginScreen(
                         modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
                     ) {
                         Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                            horizontalAlignment = Alignment.Start,
                             modifier = Modifier.padding(Space.s4),
                         ) {
-                            Text(
-                                stringResource(R.string.sign_in_clipboard_label),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(Modifier.size(Space.s2))
                             Text(
                                 code?.userCode ?: "",
                                 style = MaterialTheme.typography.headlineSmall.copy(
@@ -285,21 +295,14 @@ fun LoginScreen(
                                     letterSpacing = 2.sp,
                                 ),
                                 color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center,
+                                textAlign = TextAlign.Start,
                             )
                             Spacer(Modifier.size(Space.s2))
                             Text(
                                 stringResource(R.string.sign_in_approval_hint),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(Modifier.size(Space.s2))
-                            Text(
-                                stringResource(R.string.sign_in_working),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
+                                textAlign = TextAlign.Start,
                             )
                         }
                     }
@@ -308,22 +311,42 @@ fun LoginScreen(
             Spacer(Modifier.size(Space.s3))
             Row(horizontalArrangement = Arrangement.spacedBy(Space.s2)) {
                 if (attempt != null) {
-                    TextButton(
+                    Button(
                         onClick = {
                             attempt?.cancel()
                             approval = null
                             error = ""
                         },
+                        shape = MaterialTheme.shapes.extraLarge,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text(stringResource(R.string.cancel)) }
                 }
                 // Reachable before sign-in on purpose: updating and setting the
                 // engine address do not need a session, and a broken sign-in
                 // must not trap the user in a screen with no way out.
-                TextButton(
+                Button(
                     onClick = onOpenSettings,
+                    shape = MaterialTheme.shapes.extraLarge,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.aixodia.lineStrong),
                     modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.settings)) }
+                ) {
+                    Icon(
+                        Icons.Default.Settings,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.size(Space.s2))
+                    Text(stringResource(R.string.settings))
+                }
             }
         }
         Text(

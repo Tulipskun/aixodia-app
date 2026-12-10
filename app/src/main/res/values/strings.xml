@@ -25,13 +25,13 @@
     <string name="token_fields_help">Comma-separated, in display order.\nAvailable: in out rate model time\nDefault: model,rate,time\n(per-turn in/out are off — the totals are in the bar above the composer)</string>
 
     <string name="sign_in_title">Sign in to AIxodia</string>
-    <string name="sign_in_same_account">Use the GitHub account your Engine uses. The app copies the sign-in code and opens GitHub for you.</string>
+    <string name="sign_in_same_account">Use the same GitHub account as your Engine.</string>
     <string name="sign_in_github">Sign in with GitHub</string>
     <string name="sign_in_copy_and_open">Copy code and open GitHub</string>
     <string name="sign_in_working">Signing in…</string>
     <string name="sign_in_clipboard_label">GitHub sign-in code</string>
     <string name="sign_in_code">Code: %1$s</string>
-    <string name="sign_in_approval_hint">Paste the copied code on GitHub, approve access, then return here.</string>
+    <string name="sign_in_approval_hint">Approve in your browser, then return here.</string>
     <string name="sign_in_no_browser">Could not open GitHub. Open github.com/login/device in a browser and paste the copied code.</string>
     <string name="sign_in_network_error">Could not reach GitHub. Check your connection and try again.</string>
     <string name="sign_in_failed">Unable to sign in. Try again.</string>
