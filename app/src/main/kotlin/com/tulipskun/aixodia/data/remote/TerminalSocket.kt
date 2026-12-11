@@ -4,6 +4,7 @@ import android.util.Log
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
+import com.tulipskun.aixodia.data.runCatchingCancellable
 import com.tulipskun.aixodia.term.TerminalModes
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -931,13 +932,20 @@ class TerminalSocket(
             try {
                 val config = settings.current()
                 link.engineScope = EngineCatalog.engineScopeOf(config.daemonUrl)
-                if (config.sessionToken.isBlank()) {
+                // No credential at all: neither the GitHub token presented
+                // directly nor a traded session. A blank session token alone
+                // proves nothing any more — the GitHub token opens the engine
+                // by itself, so the gate has to ask what would actually be
+                // presented.
+                val credential = runCatchingCancellable { clientToken.get(settings) }
+                    .getOrNull().orEmpty()
+                if (credential.isBlank()) {
                     coroutine.ensureActive()
                     failNoToken(link)
                     signedOut = true
                 } else {
                     val metadata = JSONObject().put("id", link.id).put("cols", cols).put("rows", rows)
-                    val opened = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.TERM, metadata)
+                    val opened = room.socket(config.daemonUrl, credential, RoomChannel.TERM, metadata)
                     stream = opened
                     coroutine.ensureActive()
                     attachStream(link, opened)

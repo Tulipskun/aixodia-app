@@ -105,14 +105,13 @@ class DaemonDiscovery(
 
     private suspend fun checkEngine(force: Boolean) {
         val current = settings.current()
-        if (current.sessionToken.isBlank() && !settings.isConfigured()) {
+        if (!settings.isConfigured()) {
             report(DiscoveryPhase.NO_TOKEN)
             return
         }
 
         val node = history.node()
-        val needsSession = current.sessionToken.isBlank() || socket.state.value == ConnState.AUTH_FAILED
-        if ((force || node?.online != true || needsSession) && settings.isConfigured()) {
+        if ((force || node?.online != true) && settings.isConfigured()) {
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)
@@ -133,18 +132,14 @@ class DaemonDiscovery(
                     ?: visible.first()
                 val moved = normalise(target.base) != normalise(current.daemonUrl)
                 settings.saveEngineCatalog(visible, target.base, githubToken, current.daemonUrl)
-                if (moved || (needsSession && node?.online == true)) {
-                    val session = GitHubLogin.engineSession(target.base, githubToken)
-                    if (settings.saveEngineSession(visible, target, session, githubToken, current.daemonUrl)) {
-                        // Same engine, fresh session: it refused the GitHub
-                        // token presented directly (or the stored session ran
-                        // out), so present this traded session until the next
-                        // manual pick clears the preference.
-                        if (!moved) settings.setPreferEngineSession(true)
-                        lastStartedAt = if (moved) 0L else node?.startedAt ?: lastStartedAt
-                        socket.reconnect()
-                        report(DiscoveryPhase.CONNECTED, tunnelUrl = target.base)
-                    }
+                if (moved) {
+                    // The address moved: point at the new one. No session is
+                    // traded for it — the GitHub token presented directly is
+                    // the credential on every engine the account owns.
+                    settings.saveDaemon(target.base)
+                    lastStartedAt = 0L
+                    socket.reconnect()
+                    report(DiscoveryPhase.CONNECTED, tunnelUrl = target.base)
                     return
                 }
                 report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
@@ -179,7 +174,7 @@ class DaemonDiscovery(
     }
 
     private suspend fun handleNode(node: NodeInfo?, current: ConnConfig) {
-        if (current.sessionToken.isBlank()) {
+        if (settings.githubToken().isBlank()) {
             report(DiscoveryPhase.NO_TOKEN)
             return
         }

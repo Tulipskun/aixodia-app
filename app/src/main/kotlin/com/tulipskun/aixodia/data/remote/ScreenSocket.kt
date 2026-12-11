@@ -270,7 +270,7 @@ class ScreenSocket(
                 }
                 lock.withLock { target = config.daemonUrl.trim().trimEnd('/') }
                 val metadata = JSONObject().put("query", queryFor(profile))
-                val dialled = room.socket(config.daemonUrl, clientToken.get(config, settings), RoomChannel.SCREEN, metadata)
+                val dialled = room.socket(config.daemonUrl, clientToken.get(settings), RoomChannel.SCREEN, metadata)
                 link = dialled
                 coroutine.ensureActive()
                 attach(dialled)

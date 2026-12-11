@@ -96,9 +96,9 @@ private enum class UpdateDialogIcon { Working, Success, Failed }
  * First-launch login screen.
  *
  * One way in: GitHub's device flow proves the account in a browser, the engine
- * that account published is read from its rendezvous repository, and the GitHub
- * token is traded once for the engine's own session. There is no password here
- * and no second app to install.
+ * that account published is read from its rendezvous repository, and that
+ * same GitHub token is then presented to the engine directly. There is no
+ * password here and no second app to install.
  */
 @Composable
 fun LoginScreen(
@@ -146,13 +146,14 @@ fun LoginScreen(
     suspend fun connect(githubToken: String) {
         val published = GitHubLogin.findEngines(githubToken)
         val target = published.first()
-        val session = GitHubLogin.engineSession(target.base, githubToken)
-        if (store.saveEngineSession(published, target, session, githubToken)) onSignedIn()
+        store.saveEngineCatalog(published, target.base, githubToken)
+        store.saveDaemon(target.base)
+        onSignedIn()
     }
 
     // The GitHub login is already proven by the time this runs. Reaching the
     // engine is discovery's job, renewed in the background, so an engine that
-    // is down, unpublished, or refusing the exchange must not trap the user
+    // is down or unpublished must not trap the user
     // on this screen: enter the app and let discovery catch up. A rejected
     // GitHub token is the one failure that is still the login's to report.
     suspend fun connectOrEnterHome(githubToken: String) {

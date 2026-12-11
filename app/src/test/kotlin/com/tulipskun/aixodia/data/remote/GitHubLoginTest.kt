@@ -70,35 +70,4 @@ class GitHubLoginTest {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
         assertEquals(emptyList<GitHubLogin.Rendezvous>(), GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))
     }
-
-    @Test
-    fun theEngineExchangeReturnsTheSessionItWasGiven() = runBlocking {
-        server.enqueue(
-            MockResponse().setBody("""{"login":"owner","token":"owner.123.sig","expires_at":999}"""),
-        )
-        val (login, session, expiresAt) = GitHubLogin.engineSession(server.url("/").toString(), "tok")
-        assertEquals("owner", login)
-        assertEquals("owner.123.sig", session)
-        assertEquals(999L, expiresAt)
-    }
-
-    @Test
-    fun aRefusalCarriesTheEnginesWording() {
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"not the owner","login":"x"}"""))
-        val failure = runCatching {
-            runBlocking { GitHubLogin.engineSession(server.url("/").toString(), "tok") }
-        }.exceptionOrNull()
-        assertTrue("expected a refusal, got $failure", failure is GitHubLogin.Refused)
-        assertEquals("not the owner", (failure as GitHubLogin.Refused).code)
-    }
-
-    @Test
-    fun anAddressThatIsNotAnEngineIsRefusedBeforeDialing() {
-        val failure = runCatching {
-            runBlocking { GitHubLogin.engineSession("not-a-url", "tok") }
-        }.exceptionOrNull()
-        assertTrue("expected a refusal, got $failure", failure is GitHubLogin.Refused)
-        assertEquals("NO_ADDRESS", (failure as GitHubLogin.Refused).code)
-        assertNull(null)
-    }
 }

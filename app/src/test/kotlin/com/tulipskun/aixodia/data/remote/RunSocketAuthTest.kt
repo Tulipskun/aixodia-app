@@ -21,7 +21,7 @@ class RunSocketAuthTest {
                 withTimeout(5_000) { socket.lastError.first { it != 0 } }
                 assertEquals(ConnState.AUTH_FAILED, socket.state.value)
                 assertEquals(R.string.offline_auth, socket.lastError.value)
-                val retry = runCatching { server.client.connect(server.base, "test") }.exceptionOrNull()
+                val retry = runCatching { server.client.connect(server.base, "gh-test-token") }.exceptionOrNull()
                 assertEquals(401, (retry as? RoomUpgradeException)?.status)
                 assertEquals(1, server.upgradeCount)
             }

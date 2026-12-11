@@ -57,8 +57,9 @@ class ScreenSocketReconnectTest {
                 val first = serverA.enqueueRoom()
                 val second = serverB.enqueueRoom()
                 val settings: SettingsStore = mock()
+                whenever(settings.githubToken()).thenReturn("gh-test-token")
                 whenever(settings.current()).thenReturn(
-                    ConnConfig("", serverA.base, "", "", "", "s", sessionToken = "test"),
+                    ConnConfig("", serverA.base, "", "", "", "s"),
                 )
                 val socket = ScreenSocket(settings, serverA.client)
                 val greetings = async(start = CoroutineStart.UNDISPATCHED) {
@@ -71,7 +72,7 @@ class ScreenSocketReconnectTest {
                     first.nextControl("credit")
 
                     whenever(settings.current()).thenReturn(
-                        ConnConfig("", serverB.base, "", "", "", "s", sessionToken = "test"),
+                        ConnConfig("", serverB.base, "", "", "", "s"),
                     )
                     socket.reconnect()
 

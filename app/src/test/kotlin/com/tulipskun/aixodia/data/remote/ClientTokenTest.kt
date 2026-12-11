@@ -1,6 +1,5 @@
 package com.tulipskun.aixodia.data.remote
 
-import com.tulipskun.aixodia.ConnConfig
 import com.tulipskun.aixodia.SettingsStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -10,49 +9,28 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 
 /**
- * Which credential a request presents.
- *
- * The GitHub token the phone signed in with is accepted by every engine
- * directly, so it goes first and no per-engine exchange stands between a
- * pick and a working terminal. The traded session is presented only when
- * discovery marked this engine as one that refused the GitHub token — or
- * when the phone never stored a GitHub token at all.
+ * Which credential a request presents: the GitHub token this phone signed
+ * in with, accepted directly by every engine the account owns. There is no
+ * second, per-engine credential any more — when no GitHub token is stored
+ * there is nothing to present, and that is the sign-in gate not yet passed.
  */
 class ClientTokenTest {
 
-    private suspend fun settings(github: String = "", preferSession: Boolean = false): SettingsStore {
+    private suspend fun settings(github: String = ""): SettingsStore {
         val settings: SettingsStore = mock()
         whenever(settings.githubToken()).thenReturn(github)
-        whenever(settings.preferEngineSession()).thenReturn(preferSession)
         return settings
     }
 
-    private fun config(sessionToken: String = "sess-token") =
-        ConnConfig("", "https://engine.example.test", "", "", "", "s", sessionToken = sessionToken)
-
     @Test
     fun `the github token is presented to every engine`() = runBlocking {
-        val settings = settings(github = "gh-token")
-        assertEquals("gh-token", ClientToken().get(config(), settings))
+        assertEquals("gh-token", ClientToken().get(settings(github = "gh-token")))
     }
 
     @Test
-    fun `a traded session is presented when this engine needs it`() = runBlocking {
-        val settings = settings(github = "gh-token", preferSession = true)
-        assertEquals("sess-token", ClientToken().get(config(), settings))
-    }
-
-    @Test
-    fun `without a github token the stored session is presented`() = runBlocking {
-        val settings = settings(github = "")
-        assertEquals("sess-token", ClientToken().get(config(), settings))
-    }
-
-    @Test
-    fun `with neither credential there is nothing to present`() = runBlocking {
-        val settings = settings(github = "")
+    fun `with no github token there is nothing to present`() = runBlocking {
         assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { ClientToken().get(config(sessionToken = ""), settings) }
+            runBlocking { ClientToken().get(settings(github = "")) }
         }
         Unit
     }

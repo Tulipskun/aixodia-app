@@ -200,8 +200,10 @@ class DaemonDiscoveryTest {
         // now, so the socket's own state is what redraws it.
         val settings: SettingsStore = mock()
         whenever(settings.current()).thenReturn(
-            ConnConfig("", "https://engine.example.test", "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", "https://engine.example.test", "", "", "", "s"),
         )
+        whenever(settings.isConfigured()).thenReturn(true)
+        whenever(settings.githubToken()).thenReturn("gh-token")
         val history: HistoryApi = mock()
         whenever(history.node()).thenReturn(node("https://engine.example.test", online = true))
         val transport = FakeTransport()
@@ -245,16 +247,13 @@ class DaemonDiscoveryTest {
             val oldUrl = "https://old-tunnel.example.com"
             val newUrl = server.url("/").toString().trimEnd('/')
             val published = GitHubLogin.Rendezvous(newUrl, "work-1")
-            val expiresAt = System.currentTimeMillis() / 1000 + 3600
-            val session = GitHubLogin.Session("owner", "engine-session", expiresAt)
             val settings: SettingsStore = mock()
             whenever(settings.current()).thenReturn(
-                ConnConfig(oldUrl, oldUrl, "", sessionId = "s", sessionToken = "old-session"),
+                ConnConfig(oldUrl, oldUrl, "", sessionId = "s"),
             )
             whenever(settings.isConfigured()).thenReturn(true)
             whenever(settings.githubToken()).thenReturn("github-oauth")
             whenever(settings.removedEngineBases()).thenReturn(emptySet())
-            whenever(settings.saveEngineSession(listOf(published), published, session, "github-oauth", oldUrl)).thenReturn(true)
             whenever(settings.engineSnapshot()).thenReturn(
                 SettingsStore.EngineSnapshot(
                     json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
@@ -266,9 +265,6 @@ class DaemonDiscoveryTest {
             server.enqueue(MockResponse().setBody("""{"login":"owner"}"""))
             val pointer = JSONObject().put("base", newUrl).put("engine", "work-1")
             server.enqueue(MockResponse().setBody(JSONObject().put("value", pointer.toString()).toString()))
-            server.enqueue(MockResponse().setBody(
-                """{"login":"owner","token":"engine-session","expires_at":$expiresAt}""",
-            ))
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val transport = FakeTransport()
@@ -279,16 +275,13 @@ class DaemonDiscoveryTest {
                 discovery.start()
                 assertTrue("the new address was announced", awaitUntil { discovery.state.value.tunnelUrl == newUrl })
                 assertEquals(1, transport.reconnects)
-                verify(settings).saveEngineSession(listOf(published), published, session, "github-oauth", oldUrl)
+                verify(settings).saveDaemon(newUrl)
                 verify(settings, never()).healDaemon()
 
                 assertEquals("/user", server.takeRequest().path)
                 val variable = server.takeRequest()
                 assertEquals("/repos/owner/aixodia-pair/actions/variables/AIXODIA_RENDEZVOUS", variable.path)
                 assertEquals("Bearer github-oauth", variable.getHeader("Authorization"))
-                val exchange = server.takeRequest()
-                assertEquals("/auth/token", exchange.path)
-                assertEquals("github-oauth", JSONObject(exchange.body.readUtf8()).getString("token"))
             } finally {
                 scope.cancel()
             }
@@ -306,7 +299,7 @@ class DaemonDiscoveryTest {
         val announcementReads = java.util.concurrent.atomic.AtomicInteger(0)
         val settings: SettingsStore = mock()
         whenever(settings.current()).thenReturn(
-            ConnConfig(oldUrl, oldUrl, "", sessionId = "s", sessionToken = "old-session"),
+            ConnConfig(oldUrl, oldUrl, "", sessionId = "s"),
         )
         whenever(settings.isConfigured()).thenReturn(true)
         whenever(settings.githubToken()).thenReturn("github-oauth")
@@ -359,11 +352,9 @@ class DaemonDiscoveryTest {
             val newUrl = server.url("/").toString().trimEnd('/')
             val forgotten = GitHubLogin.Rendezvous(oldUrl, "work-1")
             val replacement = GitHubLogin.Rendezvous(newUrl, "work-2")
-            val expiresAt = System.currentTimeMillis() / 1000 + 3600
-            val session = GitHubLogin.Session("owner", "engine-session", expiresAt)
             val settings: SettingsStore = mock()
             whenever(settings.current()).thenReturn(
-                ConnConfig(oldUrl, oldUrl, "", sessionId = "s", sessionToken = "old-session"),
+                ConnConfig(oldUrl, oldUrl, "", sessionId = "s"),
             )
             whenever(settings.isConfigured()).thenReturn(true)
             whenever(settings.githubToken()).thenReturn("github-oauth")
@@ -375,10 +366,6 @@ class DaemonDiscoveryTest {
                     fetchedAt = 0L,
                 ),
             )
-            whenever(settings.saveEngineSession(listOf(replacement), replacement, session, "github-oauth", oldUrl)).thenReturn(true)
-            server.enqueue(MockResponse().setBody(
-                """{"login":"owner","token":"engine-session","expires_at":$expiresAt}""",
-            ))
             val history: HistoryApi = mock()
             whenever(history.node()).thenReturn(null)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -389,55 +376,7 @@ class DaemonDiscoveryTest {
             try {
                 discovery.start()
                 assertTrue("the replacement was announced", awaitUntil { discovery.state.value.tunnelUrl == newUrl })
-                verify(settings).saveEngineSession(listOf(replacement), replacement, session, "github-oauth", oldUrl)
-                assertEquals(1, transport.reconnects)
-            } finally {
-                scope.cancel()
-            }
-        }
-    }
-
-    @Test
-    fun `a session traded for the same engine is preferred from then on`() = runBlocking {
-        // The engine refused the GitHub token presented directly, so the
-        // socket sits in AUTH_FAILED and discovery trades a session for this
-        // same engine. From that trade on, the traded session is the one
-        // presented — remembering that is what stops every later request
-        // from being refused the same way.
-        MockWebServer().use { server ->
-            server.start()
-            val url = server.url("/").toString().trimEnd('/')
-            val published = GitHubLogin.Rendezvous(url, "work-1")
-            val expiresAt = System.currentTimeMillis() / 1000 + 3600
-            val session = GitHubLogin.Session("owner", "engine-session", expiresAt)
-            val settings: SettingsStore = mock()
-            whenever(settings.current()).thenReturn(
-                ConnConfig(url, url, "", sessionId = "s", sessionToken = "old-session"),
-            )
-            whenever(settings.isConfigured()).thenReturn(true)
-            whenever(settings.githubToken()).thenReturn("github-oauth")
-            whenever(settings.removedEngineBases()).thenReturn(emptySet())
-            whenever(settings.engineSnapshot()).thenReturn(
-                SettingsStore.EngineSnapshot(
-                    json = """{"engines":[{"id":"$url","name":"work-1","url":"$url","online":true}]}""",
-                    activeId = url,
-                    fetchedAt = 0L,
-                ),
-            )
-            whenever(settings.saveEngineSession(listOf(published), published, session, "github-oauth", url)).thenReturn(true)
-            server.enqueue(MockResponse().setBody(
-                """{"login":"owner","token":"engine-session","expires_at":$expiresAt}""",
-            ))
-            val history: HistoryApi = mock()
-            whenever(history.node()).thenReturn(node(url, online = true))
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val transport = FakeTransport()
-            transport.state.value = ConnState.AUTH_FAILED
-            val discovery = DaemonDiscovery(settings, history, transport, scope) { listOf(published) }
-            try {
-                discovery.start()
-                assertTrue("the traded session was kept", awaitUntil { transport.reconnects == 1 })
-                verify(settings).setPreferEngineSession(true)
+                verify(settings).saveDaemon(newUrl)
                 assertEquals(1, transport.reconnects)
             } finally {
                 scope.cancel()

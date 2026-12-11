@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -43,27 +42,12 @@ private val Context.ds by preferencesDataStore(
 class SettingsStore(private val ctx: Context) {
     private val endpoint = stringPreferencesKey("endpoint")
     private val daemonUrl = stringPreferencesKey("daemon_url")
-    // Opaque Engine-issued session token, protected by Android Keystore. It
-    // lives in the "access_cookie" slot, which held the Cloudflare Access cookie
-    // before sign-in moved to the browser PKCE exchange; the name keeps the key
-    // stable so an existing install keeps working rather than silently signing
-    // everyone out.
-    private val sessionToken = stringPreferencesKey("access_cookie")
-    private val sessionExpiresAt = stringPreferencesKey("session_expires_at")
-    private val refreshToken = stringPreferencesKey("refresh_token")
-    private val refreshExpiresAt = stringPreferencesKey("refresh_expires_at")
-    private val legacyGithubToken = stringPreferencesKey("github_token")
     // The GitHub token the account signed in with, sealed by the Android
     // Keystore. It is what finds the engine (reading the rendezvous variable)
     // and what proves the owner to it on the next launch, so it has to outlive
     // the process; it is never logged and never leaves the phone except in the
     // two calls that need it.
     private val githubAccess = stringPreferencesKey("github_token_sealed")
-    // Set when this phone has recorded the engine its account published. A
-    // session alone is not enough to be "signed in": an install from the old
-    // gateway has a cookie but has never met the engine it now belongs to, and
-    // starting on that install would show the retired list instead of asking.
-    private val engineDiscovered = booleanPreferencesKey("engine_discovered")
     private val sessionId = stringPreferencesKey("session_id")
     // The live shells of one engine, under keys suffixed with that engine's
     // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
@@ -114,12 +98,6 @@ class SettingsStore(private val ctx: Context) {
     // the base being remembered here a deleted engine would simply reappear
     // with the next read.
     private val removedEngineBases = stringPreferencesKey("removed_engine_bases")
-    // Set only when discovery had to trade a session because the current
-    // engine refused the GitHub token presented directly (an engine that
-    // predates accepting it). While set, the stored session is presented
-    // instead; a manual pick clears it, so the next engine gets the GitHub
-    // token first again.
-    private val preferEngineSession = booleanPreferencesKey("prefer_engine_session")
     // The folder the file manager was last looking at. It is the machine's path,
     // not the phone's, and the reader expects to come back to where they were.
     private val filesPath = stringPreferencesKey("files_path")
@@ -176,7 +154,7 @@ class SettingsStore(private val ctx: Context) {
     val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank).orEmpty() }
     val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank).orEmpty() }
     internal val roomSessionFlow = ctx.ds.data
-        .map { it[daemonUrl].orEmpty() to it[sessionToken].orEmpty() }
+        .map { it[daemonUrl].orEmpty() to it[githubAccess].orEmpty() }
         .distinctUntilChanged()
         .map { (base, sealed) -> base to TokenCipher.open(sealed) }
     val sessionFlow: Flow<String> = ctx.ds.data.map { it[sessionId] ?: "" }
@@ -275,46 +253,10 @@ class SettingsStore(private val ctx: Context) {
             // one is published for it.
             if (clean.isNotBlank()) it.writeDaemon(clean)
             it[activeEngineId] = cleanId
-            // A new pick tries the GitHub token first again, even when the
-            // previous engine needed its traded session.
-            it.remove(preferEngineSession)
         }
     }
 
     suspend fun currentEngineId(): String = activeEngineIdFlow.first()
-
-    /**
-     * Updates the published catalog, address and session in the same write.
-     * A background refresh must still belong to the account and address that
-     * started it; a sign-out or a manual switch can happen while GitHub replies.
-     */
-    internal suspend fun saveEngineSession(
-        published: List<GitHubLogin.Rendezvous>,
-        selected: GitHubLogin.Rendezvous,
-        session: GitHubLogin.Session,
-        githubToken: String,
-        previousAddress: String? = null,
-    ): Boolean {
-        val base = selected.base
-        var saved = false
-        ctx.ds.edit {
-            if (githubToken != TokenCipher.open(it[githubAccess].orEmpty())) return@edit
-            if (previousAddress != null &&
-                (it[engineDiscovered] != true || it[daemonUrl] != previousAddress)
-            ) return@edit
-
-            it.writeEngineCatalog(published, base)
-            it.writeDaemon(base)
-            it[activeEngineId] = base
-            it[engineDiscovered] = true
-            it[sessionToken] = TokenCipher.seal(session.token)
-            it[sessionExpiresAt] = session.expiresAt.toString()
-            it.remove(refreshToken)
-            it.remove(refreshExpiresAt)
-            saved = true
-        }
-        return saved
-    }
 
     /** The published bases this phone forgot on purpose; see [removeEngine]. */
     private fun Preferences.removedBases(): Set<String> =
@@ -431,86 +373,25 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun current(): ConnConfig {
         val prefs = ctx.ds.data.first()
-        val now = System.currentTimeMillis() / 1000
-        val accessExpires = prefs[sessionExpiresAt]?.toLongOrNull() ?: 0L
-        val refreshExpires = prefs[refreshExpiresAt]?.toLongOrNull() ?: 0L
-        val rawAccess = prefs[sessionToken].orEmpty()
-        val rawRefresh = prefs[refreshToken].orEmpty()
-        val accessInDate = accessExpires > now
-        val refreshInDate = refreshExpires > now
-        // A token with no recorded expiry is one the Worker issued without one:
-        // device-flow sessions live until revoked. Treating a missing expiry as
-        // "expired" deleted the token on the first read after sign-in, so the app
-        // fell straight back to OFFLINE and signing in again could not fix it —
-        // there was always one read between the write and the next request.
-        val accessNoExpiry = accessExpires == 0L && rawAccess.isNotBlank()
-        val accessUsable = accessInDate || accessNoExpiry
-        val accessToken = if (accessUsable) TokenCipher.open(rawAccess) else ""
-        val storedRefresh = if (refreshInDate) TokenCipher.open(rawRefresh) else ""
-        val unreadableAccess = accessUsable && rawAccess.isNotBlank() && accessToken.isBlank()
-        val unreadableRefresh = refreshInDate && rawRefresh.isNotBlank() && storedRefresh.isBlank()
-        val clearExpiredRefresh = !refreshInDate && rawRefresh.isNotBlank()
-        val clearLegacyGithubCredential = !prefs[legacyGithubToken].isNullOrBlank()
-        if (unreadableAccess || unreadableRefresh || clearExpiredRefresh || clearLegacyGithubCredential) {
-            ctx.ds.edit {
-                if (it[sessionToken] != prefs[sessionToken] || it[refreshToken] != prefs[refreshToken]) return@edit
-                if (unreadableAccess || unreadableRefresh) {
-                    it.remove(sessionToken)
-                    it.remove(sessionExpiresAt)
-                    it.remove(refreshToken)
-                    it.remove(refreshExpiresAt)
-                } else if (clearExpiredRefresh) {
-                    it.remove(refreshToken)
-                    it.remove(refreshExpiresAt)
-                    if (!accessUsable) {
-                        it.remove(sessionToken)
-                        it.remove(sessionExpiresAt)
-                    }
-                }
-                it.remove(legacyGithubToken)
-            }
-        }
         return ConnConfig(
             endpoint = prefs[endpoint]?.takeIf(String::isNotBlank).orEmpty(),
             daemonUrl = prefs[daemonUrl]?.takeIf(String::isNotBlank).orEmpty(),
             token = "",
-            sessionToken = accessToken,
             sessionId = prefs[sessionId].orEmpty(),
-            sessionExpiresAt = accessExpires,
-            refreshToken = storedRefresh,
-            refreshExpiresAt = if (refreshInDate) refreshExpires else 0L,
         )
     }
 
     suspend fun signOut() {
         ctx.ds.edit {
             it.remove(githubAccess)
-            it.remove(legacyGithubToken)
-            it.remove(sessionToken)
-            it.remove(sessionExpiresAt)
-            it.remove(refreshToken)
-            it.remove(refreshExpiresAt)
-            it.remove(engineDiscovered)
             // A new account must not inherit the last one's forgotten engines.
             it.remove(removedEngineBases)
-            it.remove(preferEngineSession)
         }
     }
 
     /** The GitHub token this phone signed in with, or blank. */
     suspend fun githubToken(): String =
         TokenCipher.open(ctx.ds.data.first()[githubAccess].orEmpty())
-
-    /** Whether the stored engine session is presented instead of the GitHub token. */
-    suspend fun preferEngineSession(): Boolean =
-        ctx.ds.data.first()[preferEngineSession] == true
-
-    /** Remembers that the current engine needs its traded session, or clears it. */
-    suspend fun setPreferEngineSession(prefer: Boolean) {
-        ctx.ds.edit {
-            if (prefer) it[preferEngineSession] = true else it.remove(preferEngineSession)
-        }
-    }
 
     /** Remembers the GitHub token, sealed by the Android Keystore. */
     suspend fun saveGithubToken(token: String) {
@@ -519,50 +400,15 @@ class SettingsStore(private val ctx: Context) {
         }
     }
 
-    /** Persist Engine credentials only; both secrets are encrypted by Android Keystore. */
-    suspend fun saveSessionCredentials(
-        accessToken: String,
-        accessExpiresAt: Long,
-        refreshCredential: String,
-        refreshCredentialExpiresAt: Long,
-    ) {
-        ctx.ds.edit { prefs ->
-            prefs.remove(legacyGithubToken)
-            if (accessToken.isBlank() || accessExpiresAt <= System.currentTimeMillis() / 1000) {
-                prefs.remove(sessionToken)
-                prefs.remove(sessionExpiresAt)
-            } else {
-                prefs[sessionToken] = TokenCipher.seal(accessToken.trim())
-                prefs[sessionExpiresAt] = accessExpiresAt.toString()
-            }
-            if (refreshCredential.isBlank() || refreshCredentialExpiresAt <= System.currentTimeMillis() / 1000) {
-                prefs.remove(refreshToken)
-                prefs.remove(refreshExpiresAt)
-            } else {
-                prefs[refreshToken] = TokenCipher.seal(refreshCredential.trim())
-                prefs[refreshExpiresAt] = refreshCredentialExpiresAt.toString()
-            }
-            prefs.remove(stringPreferencesKey("token"))
-            prefs.remove(stringPreferencesKey("account_id"))
-            prefs.remove(stringPreferencesKey("database_id"))
-        }
-    }
-
-    /** Compatibility wrapper for sign-out and older callers. */
-    suspend fun saveSessionToken(value: String, expiresAt: Long) =
-        saveSessionCredentials(value, expiresAt, "", 0L)
-
     /**
      * The phone has signed in. The GitHub token alone is the sign-in: the
-     * account was proven in the browser, and the engine session is only the
-     * credential for reaching that engine, renewed by discovery in the
-     * background. Gating the home screen on the session would trap a signed-in
-     * phone on the login screen whenever the engine is down.
+     * account was proven in the browser, and every engine that belongs to
+     * that account accepts the same token directly. There is no per-engine
+     * session to renew in the background, and nothing about the engine
+     * being down can trap a signed-in phone on the login screen.
      */
     val isSignedInFlow: Flow<Boolean> = ctx.ds.data.map { prefs ->
-        TokenCipher.open(prefs[githubAccess].orEmpty()).isNotBlank() ||
-            (prefs[engineDiscovered] == true &&
-                TokenCipher.open(prefs[sessionToken].orEmpty()).isNotBlank())
+        TokenCipher.open(prefs[githubAccess].orEmpty()).isNotBlank()
     }.distinctUntilChanged()
 
     suspend fun saveProvidersCache(daemonUrl: String, json: String) {
@@ -770,9 +616,4 @@ data class ConnConfig(
     val accountId: String = "",
     val databaseId: String = "",
     val sessionId: String,
-    /** Opaque Engine-issued session token; blank until the user signs in. */
-    val sessionToken: String = "",
-    val sessionExpiresAt: Long = 0L,
-    val refreshToken: String = "",
-    val refreshExpiresAt: Long = 0L,
 )

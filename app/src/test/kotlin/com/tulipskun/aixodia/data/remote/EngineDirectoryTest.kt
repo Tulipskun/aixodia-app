@@ -7,8 +7,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.mockito.kotlin.any
-import org.mockito.kotlin.eq
-import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -34,7 +32,7 @@ class EngineDirectoryTest {
         whenever(settings.engineSnapshot()).thenReturn(SettingsStore.EngineSnapshot(json, activeId, 1_700_000_000))
         whenever(settings.isConfigured()).thenReturn(false)
         whenever(settings.current()).thenReturn(
-            ConnConfig("", daemon, "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", daemon, "", "", "", "s"),
         )
         whenever(settings.githubToken()).thenReturn("")
         whenever(settings.currentEngineId()).thenReturn(activeId)
@@ -59,7 +57,6 @@ class EngineDirectoryTest {
         // token to every engine directly, so there is nothing per-engine to
         // write, and asking an engine for a session here would be work
         // nobody reads.
-        verify(settings, never()).saveEngineSession(any(), any(), any(), any(), any())
         assertEquals("work-1", picked?.id)
     }
 
@@ -79,7 +76,6 @@ class EngineDirectoryTest {
         val answer = EngineDirectory(settings).delete("work-1")
         verify(settings).removeEngine("work-1")
         verify(settings, never()).selectEngine(any(), any())
-        verify(settings, never()).saveEngineSession(any(), any(), any(), any(), any())
         assertEquals(EngineDeleteAnswer.Deleted("work-1"), answer)
     }
 

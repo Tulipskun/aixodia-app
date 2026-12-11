@@ -36,7 +36,8 @@ internal class RoomTestServer(rtc: RoomRtcFactory? = null) : AutoCloseable {
     fun upgradeRequest(): RecordedRequest = checkNotNull(http.takeRequest(5, TimeUnit.SECONDS))
 
     suspend fun settings(): SettingsStore = mock<SettingsStore>().also {
-        whenever(it.current()).thenReturn(ConnConfig("", base, "", "", "", "s", sessionToken = "test"))
+        whenever(it.current()).thenReturn(ConnConfig("", base, "", "", "", "s"))
+        whenever(it.githubToken()).thenReturn("gh-test-token")
     }
 
     override fun close() {

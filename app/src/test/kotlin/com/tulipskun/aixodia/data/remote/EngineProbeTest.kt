@@ -27,7 +27,7 @@ class EngineProbeTest {
     private suspend fun settings(): SettingsStore {
         val s: SettingsStore = mock()
         whenever(s.current()).thenReturn(
-            ConnConfig("", "https://engine.example.test", "", "", "", "s", sessionToken = "A"),
+            ConnConfig("", "https://engine.example.test", "", "", "", "s"),
         )
         return s
     }

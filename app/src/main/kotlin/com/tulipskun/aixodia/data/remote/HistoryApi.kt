@@ -660,7 +660,7 @@ class HistoryApi internal constructor(
         // and a 200 into data, while an exception here made every screen report
         // "Failed to load providers: Sign in to AIxodia to continue" as if the
         // engine were broken.
-        val token = runCatching { clientToken.get(raw, settings) }.getOrDefault("")
+        val token = runCatching { clientToken.get(settings) }.getOrDefault("")
         return raw.copy(token = token)
     }
 

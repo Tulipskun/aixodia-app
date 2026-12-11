@@ -30,7 +30,7 @@ class HistoryReadFailureTest {
     }
 
     private suspend fun api(code: Int = 200, body: String = "{}", url: String = "https://daemon.test"): HistoryApi {
-        whenever(settings.current()).thenReturn(ConnConfig("", url, "", "", "", "A", sessionToken = "test-token"))
+        whenever(settings.current()).thenReturn(ConnConfig("", url, "", "", "", "A"))
         whenever(requests.execute(any(), any())).doSuspendableAnswer { invocation ->
             Response.Builder().request(invocation.getArgument<Request>(1))
                 .protocol(Protocol.HTTP_1_1).code(code).message("test response")

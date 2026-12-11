@@ -47,8 +47,6 @@ object GitHubLogin {
             .callTimeout(30, TimeUnit.SECONDS)
             .build()
     }
-    private val engineClient by lazy { client.newBuilder().followRedirects(false).build() }
-    private val jsonType = "application/json".toMediaType()
 
     /** The code to show the user and the page to open. */
     data class DeviceCode(
@@ -63,8 +61,6 @@ object GitHubLogin {
      * it and proves itself; it never needs the one-time pairing link, because the
      * exchange is the door for a client that holds a GitHub token. */
     data class Rendezvous(val base: String, val engine: String = "")
-
-    data class Session(val login: String, val token: String, val expiresAt: Long)
 
     /** A refusal worth showing, with GitHub's or the engine's own code. */
     class Refused(val code: String, message: String) : Exception(message) {
@@ -229,39 +225,6 @@ object GitHubLogin {
         }
         return url.toString().trimEnd('/')
     }
-
-    /**
-     * Trades a GitHub token for this engine's session value, by asking the
-     * engine itself. The GitHub token is what proves the caller; the answer is
-     * the cookie the app keeps.
-     */
-    suspend fun engineSession(base: String, githubToken: String): Session =
-        withContext(Dispatchers.IO) {
-            val origin = engineBase(base) ?: throw Refused("NO_ADDRESS", "This engine has no address yet")
-            val request = Request.Builder()
-                .url("$origin/auth/token")
-                .header("Accept", "application/json")
-                .post(JSONObject().put("token", githubToken).toString().toRequestBody(jsonType))
-                .build()
-            val (status, text) = try {
-                engineClient.newCall(request).execute().use { it.code to it.body?.string().orEmpty() }
-            } catch (_: IOException) {
-                throw Refused("ENGINE_UNREACHABLE", "Cannot reach the Engine at $origin. Check that it is running.")
-            }
-            val json = runCatching { JSONObject(text) }.getOrNull()
-            if (status !in 200..299) {
-                val code = json?.optString("error").orEmpty().ifBlank { "HTTP_$status" }
-                val message = json?.optString("detail").orEmpty()
-                    .ifBlank { json?.optString("error").orEmpty() }
-                    .ifBlank { "This engine refused the sign-in" }
-                throw Refused(code, message)
-            }
-            val session = (json?.opt("token") as? String).orEmpty()
-            val login = json?.optString("login").orEmpty()
-            val expiresAt = json?.optLong("expires_at") ?: 0L
-            if (session.isBlank() || expiresAt <= 0) throw Refused("NO_SESSION", "The Engine sent no usable session.")
-            Session(login, session, expiresAt)
-        }
 
     /**
      * The repository an engine publishes into: `aixodia-pair` under the account

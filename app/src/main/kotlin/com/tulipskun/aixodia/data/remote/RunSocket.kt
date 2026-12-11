@@ -6,6 +6,7 @@ import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.model.AiOutput
 import com.tulipskun.aixodia.data.model.AttachmentRef
+import com.tulipskun.aixodia.data.runCatchingCancellable
 import java.io.IOException
 import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
@@ -611,10 +612,13 @@ class RunSocket internal constructor(
     private suspend fun config(): Config? {
         val current = settings.current()
         val base = current.daemonUrl.trim().trimEnd('/')
-        if (base.isEmpty() || (current.sessionToken.isBlank())) return null
         if (!base.startsWith("http://") && !base.startsWith("https://")) return null
-        // Every run request authenticates with the Engine session saved at sign-in.
-        return Config(base, clientToken.get(current, settings))
+        // No credential at all — neither the GitHub token presented directly
+        // nor a traded session — means there is nothing to dial with. A
+        // blank stored session alone no longer proves that.
+        val token = runCatchingCancellable { clientToken.get(settings) }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        return Config(base, token)
     }
 
     private data class Config(val base: String, val token: String)

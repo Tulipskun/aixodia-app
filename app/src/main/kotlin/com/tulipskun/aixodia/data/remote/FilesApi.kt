@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.tulipskun.aixodia.SettingsStore
+import com.tulipskun.aixodia.data.runCatchingCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
@@ -55,12 +56,16 @@ class FilesApi(
         val config = settings.current()
         val base = config.daemonUrl.trim().trimEnd('/')
         if (base.isBlank()) throw IllegalStateException("Daemon URL is not configured")
-        if (config.sessionToken.isBlank()) throw IllegalStateException("Sign in to AIxodia first")
+        // No credential at all — neither the GitHub token presented directly
+        // nor a traded session. A blank stored session alone proves nothing.
+        val credential = runCatchingCancellable { clientToken.get(settings) }
+            .getOrNull().orEmpty()
+        if (credential.isBlank()) throw IllegalStateException("Sign in to AIxodia first")
         val request = Request.Builder()
             .url(base + path)
             .header(
                 "Authorization",
-                "Bearer " + clientToken.get(config, settings),
+                "Bearer " + credential,
             )
             .apply(configure)
             .build()
