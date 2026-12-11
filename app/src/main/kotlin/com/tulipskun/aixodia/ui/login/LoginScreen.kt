@@ -191,12 +191,12 @@ fun LoginScreen(
                 val code = GitHubLogin.requestCode()
                 approval = code
                 copyAndOpen(code)
-                val githubToken = GitHubLogin.awaitToken(code)
+                val grant = GitHubLogin.awaitToken(code)
                 approval = null
                 error = ""
                 // Keep the approved account if Engine discovery or sign-in needs a retry.
-                store.saveGithubToken(githubToken)
-                connectOrEnterHome(githubToken)
+                store.saveGithubGrant(grant)
+                connectOrEnterHome(grant.accessToken)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (refused: GitHubLogin.Refused) {

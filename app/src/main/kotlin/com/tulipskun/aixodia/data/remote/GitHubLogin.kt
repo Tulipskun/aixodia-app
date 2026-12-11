@@ -37,8 +37,15 @@ object GitHubLogin {
     /** The public OAuth App the app signs in with. */
     const val CLIENT_ID = com.tulipskun.aixodia.BuildConfig.GITHUB_CLIENT_ID
 
-    /** Reading a repository variable needs this much and no more. */
-    private const val SCOPE = "repo"
+    /**
+     * For a GitHub App the token's permissions come from the app
+     * registration, not from this parameter; `offline_access` is the
+     * documented way to be issued an expiring user token together with
+     * its refresh token (8 hours / 6 months). Without it — and without
+     * keeping the refresh token, as this file used to — every sign-in
+     * silently died eight hours later with a 401.
+     */
+    private const val SCOPE = "offline_access"
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -102,13 +109,25 @@ object GitHubLogin {
     }
 
     /**
-     * Polls GitHub until the user approves, then returns the access token.
+     * What a successful authorization (or a refresh) hands back: the
+     * access token, the refresh token that replaces it when it expires
+     * after eight hours, and how long the access token lives. The
+     * refresh fields are blank/zero only for a token that never expires.
+     */
+    data class Grant(
+        val accessToken: String,
+        val refreshToken: String = "",
+        val expiresInSeconds: Int = 0,
+    )
+
+    /**
+     * Polls GitHub until the user approves, then returns the grant.
      *
      * GitHub's waiting answers are `authorization_pending` and `slow_down`;
      * everything else is either the token (`access_token`) or a refusal worth
      * showing.
      */
-    suspend fun awaitToken(code: DeviceCode): String =
+    suspend fun awaitToken(code: DeviceCode): Grant =
         withTimeoutOrNull(code.expiresIn * 1000L) {
             var interval = code.interval.coerceAtLeast(5).toLong()
             var answer: Poll
@@ -128,10 +147,57 @@ object GitHubLogin {
                     }
                 }
             } while (answer.accessToken.isBlank())
-            answer.accessToken
+            Grant(answer.accessToken, answer.refreshToken, answer.expiresIn)
         } ?: throw Refused("EXPIRED", "The GitHub code expired. Sign in again to get a new one.")
 
-    private data class Poll(val accessToken: String, val error: String, val errorDescription: String)
+    /**
+     * Exchanges a refresh token for a fresh grant at the same token
+     * endpoint the device flow polls. GitHub rotates the refresh token
+     * on every exchange, so the grant carries the replacement (and
+     * falls back to the presented one only if the answer omits it).
+     * Null when the exchange is refused or cannot be asked — the caller
+     * keeps whatever it already holds and surfaces the expiry instead
+     * of pretending a renewal happened.
+     */
+    suspend fun refreshToken(
+        refreshToken: String,
+        tokenEndpoint: String = DEVICE_TOKEN,
+    ): Grant? = withContext(Dispatchers.IO) {
+        if (refreshToken.isBlank()) return@withContext null
+        try {
+            val body = "client_id=" + java.net.URLEncoder.encode(CLIENT_ID, "UTF-8") +
+                "&grant_type=refresh_token" +
+                "&refresh_token=" + java.net.URLEncoder.encode(refreshToken, "UTF-8")
+            val request = Request.Builder()
+                .url(tokenEndpoint)
+                .header("Accept", "application/json")
+                .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                .build()
+            client.newCall(request).execute().use { response ->
+                val json = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                    ?: return@withContext null
+                val access = json.optString("access_token")
+                if (access.isBlank()) return@withContext null
+                Grant(
+                    accessToken = access,
+                    refreshToken = json.optString("refresh_token").ifBlank { refreshToken },
+                    expiresInSeconds = json.optInt("expires_in"),
+                )
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private data class Poll(
+        val accessToken: String,
+        val error: String,
+        val errorDescription: String,
+        val refreshToken: String = "",
+        val expiresIn: Int = 0,
+    )
 
     private suspend fun poll(deviceCode: String): Poll = withContext(Dispatchers.IO) {
         val request = Request.Builder()
@@ -156,6 +222,8 @@ object GitHubLogin {
             accessToken = json.optString("access_token"),
             error = json.optString("error"),
             errorDescription = json.optString("error_description"),
+            refreshToken = json.optString("refresh_token"),
+            expiresIn = json.optInt("expires_in"),
         )
     }
 

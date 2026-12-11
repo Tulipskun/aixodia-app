@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.tulipskun.aixodia.data.remote.GitHubLogin
@@ -14,6 +15,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -48,6 +51,13 @@ class SettingsStore(private val ctx: Context) {
     // the process; it is never logged and never leaves the phone except in the
     // two calls that need it.
     private val githubAccess = stringPreferencesKey("github_token_sealed")
+    // The refresh token issued beside the access token, sealed the same
+    // way, and when the access token runs out (epoch seconds; absent
+    // means a sign-in from before either was kept, which cannot renew).
+    // GitHub App user tokens expire after eight hours; without renewing
+    // from this, the sign-in silently died every day.
+    private val githubRefresh = stringPreferencesKey("github_refresh_sealed")
+    private val githubTokenExpiresAt = longPreferencesKey("github_token_expires_at")
     private val sessionId = stringPreferencesKey("session_id")
     // The live shells of one engine, under keys suffixed with that engine's
     // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
@@ -378,17 +388,68 @@ class SettingsStore(private val ctx: Context) {
     suspend fun signOut() {
         ctx.ds.edit {
             it.remove(githubAccess)
+            it.remove(githubRefresh)
+            it.remove(githubTokenExpiresAt)
         }
     }
 
-    /** The GitHub token this phone signed in with, or blank. */
-    suspend fun githubToken(): String =
-        TokenCipher.open(ctx.ds.data.first()[githubAccess].orEmpty())
+    private val tokenRefreshLock = Mutex()
 
-    /** Remembers the GitHub token, sealed by the Android Keystore. */
-    suspend fun saveGithubToken(token: String) {
+    /**
+     * The GitHub access token, renewed first when it is about to expire.
+     *
+     * The token lives eight hours; the refresh beside it lives six
+     * months. Renewing here — the one funnel every caller already goes
+     * through — means a phone that comes back after a day reconnects
+     * instead of presenting a dead token everywhere. A failed renewal
+     * hands back the held token rather than blanking it: the caller's
+     * own 401 is the honest report, and a transient network dip must
+     * not look like a sign-out. A grant from before refresh tokens
+     * were kept has no expiry recorded and is returned as-is.
+     */
+    suspend fun githubToken(): String {
+        val prefs = ctx.ds.data.first()
+        val access = TokenCipher.open(prefs[githubAccess].orEmpty())
+        if (access.isBlank()) return ""
+        if (!renewalDue(prefs)) return access
+        return tokenRefreshLock.withLock {
+            val held = ctx.ds.data.first()
+            val heldAccess = TokenCipher.open(held[githubAccess].orEmpty())
+            if (heldAccess.isBlank() || !renewalDue(held)) return@withLock heldAccess
+            val refresh = TokenCipher.open(held[githubRefresh].orEmpty())
+            val renewed = GitHubLogin.refreshToken(refresh) ?: return@withLock heldAccess
+            saveGithubGrant(renewed)
+            renewed.accessToken
+        }
+    }
+
+    private fun renewalDue(prefs: Preferences): Boolean {
+        if (TokenCipher.open(prefs[githubRefresh].orEmpty()).isBlank()) return false
+        val expiresAt = prefs[githubTokenExpiresAt] ?: return false
+        return expiresAt - System.currentTimeMillis() / 1000 <= 60
+    }
+
+    /** Remembers a whole grant, sealed by the Android Keystore. */
+    suspend fun saveGithubGrant(grant: GitHubLogin.Grant) {
         ctx.ds.edit {
-            if (token.isBlank()) it.remove(githubAccess) else it[githubAccess] = TokenCipher.seal(token.trim())
+            if (grant.accessToken.isBlank()) {
+                it.remove(githubAccess)
+                it.remove(githubRefresh)
+                it.remove(githubTokenExpiresAt)
+            } else {
+                it[githubAccess] = TokenCipher.seal(grant.accessToken.trim())
+                if (grant.refreshToken.isBlank()) {
+                    it.remove(githubRefresh)
+                } else {
+                    it[githubRefresh] = TokenCipher.seal(grant.refreshToken.trim())
+                }
+                if (grant.expiresInSeconds > 0) {
+                    it[githubTokenExpiresAt] =
+                        System.currentTimeMillis() / 1000 + grant.expiresInSeconds
+                } else {
+                    it.remove(githubTokenExpiresAt)
+                }
+            }
         }
     }
 

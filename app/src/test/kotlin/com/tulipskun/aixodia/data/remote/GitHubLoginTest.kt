@@ -122,6 +122,35 @@ class GitHubLoginTest {
     }
 
     @Test
+    fun refreshingExchangesTheRefreshTokenForANewGrant() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"access_token":"ghu_new","refresh_token":"ghr_new","expires_in":28800}""",
+            ),
+        )
+
+        val grant = GitHubLogin.refreshToken("ghr_old", tokenEndpoint = server.url("/token").toString())
+
+        assertEquals("ghu_new", grant?.accessToken)
+        assertEquals("ghr_new", grant?.refreshToken)
+        assertEquals(28800, grant?.expiresInSeconds)
+        val exchange = server.takeRequest()
+        assertEquals("POST", exchange.method)
+        val sent = exchange.body.readUtf8()
+        assertTrue(sent.contains("grant_type=refresh_token"))
+        assertTrue(sent.contains("refresh_token=ghr_old"))
+    }
+
+    @Test
+    fun aRefusedRefreshReturnsNullInsteadOfAGrant() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"error":"bad_refresh_token"}"""))
+
+        val grant = GitHubLogin.refreshToken("ghr_dead", tokenEndpoint = server.url("/token").toString())
+
+        assertNull(grant)
+    }
+
+    @Test
     fun aRepositoryWithoutTheVariableIsNotAnEngine() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
         assertEquals(emptyList<GitHubLogin.Rendezvous>(), GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))
