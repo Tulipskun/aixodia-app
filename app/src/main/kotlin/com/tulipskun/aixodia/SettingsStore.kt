@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -63,6 +64,10 @@ class SettingsStore(private val ctx: Context) {
     // token — is what the phone presents to an engine, so an engine
     // expiry of the GitHub token can no longer lock the phone out.
     private val sessionTokenKey = stringPreferencesKey("session_token_sealed")
+    // Whether pressing Refresh on the Engines page opens the discovery
+    // debug dialog. On until turned off: the fetch outcome is otherwise
+    // invisible, and a silent failure looks like a working refresh.
+    private val debugMode = booleanPreferencesKey("debug_mode")
     private val sessionId = stringPreferencesKey("session_id")
     // The live shells of one engine, under keys suffixed with that engine's
     // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
@@ -409,6 +414,14 @@ class SettingsStore(private val ctx: Context) {
     /** The shared engine session token from the last announcement, or blank. */
     suspend fun sessionToken(): String =
         TokenCipher.open(ctx.ds.data.first()[sessionTokenKey].orEmpty())
+
+    /** Whether Refresh shows the discovery debug dialog. On until turned off. */
+    val debugModeFlow: Flow<Boolean> =
+        ctx.ds.data.map { it[debugMode] ?: true }
+
+    suspend fun saveDebugMode(on: Boolean) {
+        ctx.ds.edit { it[debugMode] = on }
+    }
 
     private val tokenRefreshLock = Mutex()
 

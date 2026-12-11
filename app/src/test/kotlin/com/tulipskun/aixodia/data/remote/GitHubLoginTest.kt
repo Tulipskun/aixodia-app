@@ -58,6 +58,8 @@ class GitHubLoginTest {
         val published = GitHubLogin.announcement("tok", repo = "owner/repo", api = server.url("/").toString())
         assertEquals(listOf(GitHubLogin.Rendezvous("https://engine.example.test", "m-1")), published.engines)
         assertEquals("shared-secret", published.sessionToken)
+        assertEquals(200, published.httpStatus)
+        assertTrue(published.variablePresent)
     }
 
     @Test

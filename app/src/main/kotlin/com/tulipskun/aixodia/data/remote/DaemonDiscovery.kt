@@ -54,7 +54,8 @@ class DaemonDiscovery(
     private val history: HistoryApi,
     private val socket: ChatTransport,
     private val scope: CoroutineScope,
-    private val findEngines: suspend (String) -> GitHubLogin.Published = { GitHubLogin.findEngines(it) },
+    private val findEngines: suspend (String) -> GitHubLogin.Published =
+        { GitHubLogin.announcementForToken(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
     private val _fetchReport = MutableStateFlow<FetchReport?>(null)
@@ -149,6 +150,14 @@ class DaemonDiscovery(
                     _fetchReport.value = FetchReport(
                         atEpochSec = System.currentTimeMillis() / 1000,
                         ok = false,
+                        sessionTokenPresent = published.sessionToken.isNotBlank(),
+                        sessionTokenHash12 = if (published.sessionToken.isBlank()) {
+                            ""
+                        } else {
+                            sha256Prefix12(published.sessionToken)
+                        },
+                        httpStatus = published.httpStatus,
+                        variablePresent = published.variablePresent,
                         error = "Announcement carried no engines",
                     )
                     report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
@@ -182,6 +191,8 @@ class DaemonDiscovery(
                     },
                     savedToCatalog = saved,
                     movedTo = if (moved) target.base else "",
+                    httpStatus = published.httpStatus,
+                    variablePresent = published.variablePresent,
                     error = if (saved) "" else "Read OK, but the catalog was not saved",
                 )
                 if (moved) {
@@ -379,5 +390,7 @@ data class FetchReport(
     val sessionTokenHash12: String = "",
     val savedToCatalog: Boolean = false,
     val movedTo: String = "",
+    val httpStatus: Int = 0,
+    val variablePresent: Boolean = false,
     val error: String = "",
 )

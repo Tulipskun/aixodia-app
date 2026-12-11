@@ -10,6 +10,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -157,6 +160,7 @@ fun EnginesScreen(
     onOpenBackup: () -> Unit,
     onRefresh: () -> Unit,
     fetchReport: StateFlow<FetchReport?>,
+    debugMode: kotlinx.coroutines.flow.Flow<Boolean>,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -182,6 +186,7 @@ fun EnginesScreen(
     // that silently did nothing looked exactly like one that worked.
     val fetchDebug = remember { mutableStateOf(false) }
     val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
+    val debugOn by debugMode.collectAsStateWithLifecycle(initialValue = true)
 
     fun openMenu(engine: EngineEntry) {
         menuNote.value = ""
@@ -240,7 +245,7 @@ fun EnginesScreen(
 
     fun refresh() {
         onRefresh()
-        fetchDebug.value = true
+        if (debugOn) fetchDebug.value = true
         scope.launch { reload() }
     }
 
@@ -648,71 +653,57 @@ fun EnginesScreen(
     // announcement was read at all used to be invisible from this screen.
     if (fetchDebug.value) {
         val report = lastFetch
+        val clipboard = LocalClipboardManager.current
+        val reportText = if (report == null) {
+            "No fetch yet — waiting for discovery…"
+        } else {
+            val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(report.atEpochSec * 1000))
+            buildString {
+                append("Fetched: ").append(whenText).append("\n")
+                append("Result: ").append(if (report.ok) "OK" else "FAILED").append("\n")
+                append("HTTP: ").append(report.httpStatus).append("\n")
+                append("Variable present: ").append(if (report.variablePresent) "yes" else "no").append("\n")
+                if (report.engines.isEmpty()) {
+                    append("Engines: none\n")
+                } else {
+                    append("Engines:\n")
+                    report.engines.forEach { append("• ").append(it).append("\n") }
+                }
+                append("Session token: ")
+                if (report.sessionTokenPresent) {
+                    append("present (sha256 ").append(report.sessionTokenHash12).append(")\n")
+                } else {
+                    append("ABSENT\n")
+                }
+                append("Catalog saved: ").append(if (report.savedToCatalog) "yes" else "no").append("\n")
+                if (report.movedTo.isNotBlank()) {
+                    append("Active moved to: ").append(report.movedTo).append("\n")
+                }
+                if (report.error.isNotBlank()) {
+                    append("Error: ").append(report.error)
+                }
+            }
+        }
         AlertDialog(
             onDismissRequest = { fetchDebug.value = false },
             title = { Text("Discovery debug") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (report == null) {
-                        Text(
-                            "No fetch yet — waiting for discovery…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                            .format(java.util.Date(report.atEpochSec * 1000))
-                        Text("Fetched: $whenText", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Result: " + if (report.ok) "OK" else "FAILED",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (report.ok) MaterialTheme.colorScheme.onSurfaceVariant
-                            else MaterialTheme.colorScheme.error,
-                        )
-                        if (report.engines.isEmpty()) {
-                            Text("Engines: none", style = MaterialTheme.typography.bodyMedium)
-                        } else {
-                            Text("Engines:", style = MaterialTheme.typography.bodyMedium)
-                            report.engines.forEach { line ->
-                                Text(
-                                    "• $line",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        Text(
-                            "Session token: " + if (report.sessionTokenPresent) {
-                                "present (sha256 ${report.sessionTokenHash12})"
-                            } else {
-                                "ABSENT"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (report.sessionTokenPresent) MaterialTheme.colorScheme.onSurfaceVariant
-                            else MaterialTheme.colorScheme.error,
-                        )
-                        Text(
-                            "Catalog saved: " + if (report.savedToCatalog) "yes" else "no",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        if (report.movedTo.isNotBlank()) {
-                            Text(
-                                "Active moved to: ${report.movedTo}",
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                        if (report.error.isNotBlank()) {
-                            Text(
-                                "Error: ${report.error}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    }
+                SelectionContainer {
+                    Text(
+                        reportText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
+                Row {
+                    TextButton(
+                        onClick = { clipboard.setText(AnnotatedString(reportText)) },
+                    ) { Text("Copy") }
+                    TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { fetchDebug.value = false }) { Text("Close") }

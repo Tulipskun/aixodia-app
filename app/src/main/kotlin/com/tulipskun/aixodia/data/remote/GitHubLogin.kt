@@ -80,6 +80,8 @@ object GitHubLogin {
     data class Published(
         val engines: List<Rendezvous>,
         val sessionToken: String = "",
+        val httpStatus: Int = 0,
+        val variablePresent: Boolean = false,
     )
 
     /** A refusal worth showing, with GitHub's or the engine's own code. */
@@ -280,12 +282,14 @@ object GitHubLogin {
                 .header("Authorization", "Bearer $token")
                 .get().build()
             client.newCall(request).execute().use { response ->
-                if (response.code == 404) return@withContext Published(emptyList())
+                if (response.code == 404) {
+                    return@withContext Published(emptyList(), httpStatus = response.code)
+                }
                 checkGitHub(response.code)
                 val pointer = runCatching {
                     val body = JSONObject(response.body?.string().orEmpty())
                     JSONObject(body.getString("value"))
-                }.getOrNull() ?: return@withContext Published(emptyList())
+                }.getOrNull() ?: return@withContext Published(emptyList(), httpStatus = response.code)
                 val sessionToken = pointer.optString("session_token").trim()
                 val entries = pointer.optJSONArray("engines")
                 val engines = if (entries != null) {
@@ -296,10 +300,20 @@ object GitHubLogin {
                     }
                 } else {
                     val base = (pointer.opt("base") as? String)?.let(::engineBase)
-                        ?: return@withContext Published(emptyList(), sessionToken)
+                        ?: return@withContext Published(
+                            emptyList(),
+                            sessionToken,
+                            httpStatus = response.code,
+                            variablePresent = true,
+                        )
                     listOf(Rendezvous(base, (pointer.opt("engine") as? String).orEmpty().trim()))
                 }
-                Published(engines, sessionToken)
+                Published(
+                    engines,
+                    sessionToken,
+                    httpStatus = response.code,
+                    variablePresent = true,
+                )
             }
         }
 
@@ -332,6 +346,17 @@ object GitHubLogin {
      * account's rendezvous. The login comes from GitHub, not from the phone, so
      * the address cannot be pointed at another person's repository.
      */
+    /**
+     * The announcement for this token's account without the NO_ENGINE
+     * refusal: discovery reports an empty read itself (with the HTTP
+     * status that produced it) instead of having the failure thrown
+     * past the point where it could be shown.
+     */
+    suspend fun announcementForToken(token: String, api: String = API): Published {
+        val login = whoAmI(token, api)
+        return announcement(token, rendezvousRepo(login), api)
+    }
+
     suspend fun findEngines(token: String, api: String = API): Published {
         val login = whoAmI(token, api)
         val published = announcement(token, rendezvousRepo(login), api)

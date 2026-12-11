@@ -50,6 +50,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -296,6 +297,23 @@ fun SettingsScreen(
                                 },
                             )
                         }
+                    }
+                }
+                val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
+                SectionCard(
+                    "Debug",
+                    "Shows what the last announcement fetch returned when Refresh is pressed on the Engines page.",
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Discovery debug dialog", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = debugMode,
+                            onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
+                        )
                     }
                 }
                 SectionCard("App update", "") {
