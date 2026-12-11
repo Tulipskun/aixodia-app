@@ -112,6 +112,13 @@ import kotlinx.coroutines.launch
 /** How often the cards re-read an engine's `/healthz`. */
 private const val HEALTH_MS = 2_000L
 
+/**
+ * How long a successful sample counts as proof the engine answers, so a tap
+ * right after it does not re-probe and flash "checking…" over a card whose
+ * light is already green.
+ */
+private const val PROBE_FRESH_MS = 10_000L
+
 /** The blur's strength while the menu is up. */
 private const val BLUR_DP = 2f
 
@@ -131,8 +138,9 @@ private const val ALIAS_MAX = 40
  * those three as equal peers the way the console draws its actions; the web's
  * fourth, unwired verb is not drawn here because the phone has nothing behind it.
  *
- * Nothing here writes a selection on its own: a card is probed first, and only
- * a healthy engine is handed to the pane that opens.
+ * Nothing here writes a selection on its own: a card is probed first — or
+ * opened on the strength of a health sample from the last few seconds — and
+ * only a healthy engine is handed to the pane that opens.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -200,6 +208,11 @@ fun EnginesScreen(
     // first answer arrives, which is when the registry's lease stops being the
     // word.
     val live = remember { mutableStateMapOf<String, Boolean>() }
+    // When each engine last answered a health read, tap or sample alike. A
+    // tap inside this window opens without re-probing: the sample that just
+    // lit the card green is the proof, and asking again only makes the card
+    // say "checking…" over it.
+    val probedOkAt = remember { mutableStateMapOf<String, Long>() }
 
     suspend fun reload() {
         loading.value = true
@@ -251,7 +264,10 @@ fun EnginesScreen(
                         async {
                             val health = engines.health(engine.url)
                             live[engine.id] = health != null
-                            if (health != null) readings.record(engine.id, health)
+                            if (health != null) {
+                                readings.record(engine.id, health)
+                                probedOkAt[engine.id] = System.currentTimeMillis()
+                            }
                         }
                     }.awaitAll()
                 }
@@ -418,15 +434,31 @@ fun EnginesScreen(
                         busy = message.value == engine.id,
                         readings = windows[engine.id],
                         onOpen = { pane ->
-                            message.value = engine.id
-                            scope.launch {
-                                val probe = engines.probe(engine.url)
-                                message.value = ""
-                                if (probe.ok) {
+                            // A health answer from the last few seconds already
+                            // proved this engine answers, so the tap can open
+                            // straight away. Probe for real — and flash
+                            // "checking…" on the card — only when no fresh
+                            // answer is on hand.
+                            val fresh = probedOkAt[engine.id]?.let {
+                                System.currentTimeMillis() - it < PROBE_FRESH_MS
+                            } == true
+                            if (fresh) {
+                                scope.launch {
                                     engines.select(engine.id)
-                                    onOpen(engine, probe, pane)
-                                } else {
-                                    message.value = "Cannot reach ${engine.displayName}: ${probe.error.ifBlank { "not an engine" }}"
+                                    onOpen(engine, EngineDirectory.Probe(true, "", ""), pane)
+                                }
+                            } else {
+                                message.value = engine.id
+                                scope.launch {
+                                    val probe = engines.probe(engine.url)
+                                    message.value = ""
+                                    if (probe.ok) {
+                                        probedOkAt[engine.id] = System.currentTimeMillis()
+                                        engines.select(engine.id)
+                                        onOpen(engine, probe, pane)
+                                    } else {
+                                        message.value = "Cannot reach ${engine.displayName}: ${probe.error.ifBlank { "not an engine" }}"
+                                    }
                                 }
                             }
                         },
