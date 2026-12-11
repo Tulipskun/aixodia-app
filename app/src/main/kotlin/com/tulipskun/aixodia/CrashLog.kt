@@ -18,7 +18,11 @@ import java.util.Locale
  * plain text, so the operator can send it without adb or root.
  */
 object CrashLog {
-    private const val FILE = "last-crash.txt"
+    // A fresh name, on purpose: the diagnostic build of the blank-reconnect
+    // investigation appended its trace to the old file, and a crash log
+    // should only ever contain crashes. The old file is simply never read
+    // again; the next real crash writes the first entry here.
+    private const val FILE = "crash.txt"
     private const val LIMIT = 64 * 1024
 
     fun install(app: Application) {
