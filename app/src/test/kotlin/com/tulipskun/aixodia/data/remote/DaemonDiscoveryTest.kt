@@ -261,6 +261,7 @@ class DaemonDiscoveryTest {
                     fetchedAt = 0L,
                 ),
             )
+            whenever(settings.saveEngineCatalog(any(), any(), any(), any(), any())).thenReturn(true)
 
             server.enqueue(MockResponse().setBody("""{"login":"owner"}"""))
             val pointer = JSONObject().put("base", newUrl).put("engine", "work-1")
@@ -317,7 +318,7 @@ class DaemonDiscoveryTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val discovery = DaemonDiscovery(settings, history, transport, scope) {
             announcementReads.incrementAndGet()
-            GitHubLogin.Published(published)
+            GitHubLogin.Published(published, "shared-secret")
         }
         try {
             discovery.start()
@@ -334,6 +335,19 @@ class DaemonDiscoveryTest {
             // Reaching the announcement at all is the assertion: the catalog
             // is saved from it unconditionally on that path, and verifying a
             // suspend call on this mock is what used to NPE here.
+            assertTrue(
+                "the debug report records the fetch",
+                awaitUntil { discovery.fetchReport.value?.ok == true },
+            )
+            val report = discovery.fetchReport.value!!
+            assertEquals(2, report.engines.size)
+            assertTrue(report.sessionTokenPresent)
+            val expectedHash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("shared-secret".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+                .take(12)
+            assertEquals(expectedHash, report.sessionTokenHash12)
+            assertTrue(report.savedToCatalog)
         } finally {
             scope.cancel()
         }

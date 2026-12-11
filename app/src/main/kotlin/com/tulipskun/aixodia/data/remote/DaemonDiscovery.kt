@@ -16,6 +16,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "DaemonDiscovery"
 
+/** First twelve hex of the SHA-256 of [value] — an identifier, not a secret. */
+private fun sha256Prefix12(value: String): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }.take(12)
+}
+
 /**
  * What discovery decided to do about the address it just read.
  *
@@ -50,6 +57,10 @@ class DaemonDiscovery(
     private val findEngines: suspend (String) -> GitHubLogin.Published = { GitHubLogin.findEngines(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
+    private val _fetchReport = MutableStateFlow<FetchReport?>(null)
+
+    /** The last announcement read's outcome, for the debug dialog. */
+    val fetchReport: StateFlow<FetchReport?> = _fetchReport
     private val checkRequests = Channel<Boolean>(Channel.CONFLATED)
 
     /** What discovery last saw, for the settings screen to show. */
@@ -95,6 +106,11 @@ class DaemonDiscovery(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
+                    _fetchReport.value = FetchReport(
+                        atEpochSec = System.currentTimeMillis() / 1000,
+                        ok = false,
+                        error = e.message?.take(200).orEmpty(),
+                    )
                     Log.w(TAG, "Engine discovery failed: ${e.message}")
                     if (e is GitHubLogin.Refused && e.githubTokenRejected) {
                         // GitHub itself refused the held token outright. A
@@ -114,6 +130,11 @@ class DaemonDiscovery(
     private suspend fun checkEngine(force: Boolean) {
         val current = settings.current()
         if (!settings.isConfigured()) {
+            _fetchReport.value = FetchReport(
+                atEpochSec = System.currentTimeMillis() / 1000,
+                ok = false,
+                error = "Not signed in",
+            )
             report(DiscoveryPhase.NO_TOKEN)
             return
         }
@@ -125,6 +146,11 @@ class DaemonDiscovery(
                 val published = findEngines(githubToken)
                 val visible = published.engines
                 if (visible.isEmpty()) {
+                    _fetchReport.value = FetchReport(
+                        atEpochSec = System.currentTimeMillis() / 1000,
+                        ok = false,
+                        error = "Announcement carried no engines",
+                    )
                     report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
                     return
                 }
@@ -137,12 +163,26 @@ class DaemonDiscovery(
                     ?: visible.firstOrNull { normalise(it.base) == normalise(current.daemonUrl) }
                     ?: visible.first()
                 val moved = normalise(target.base) != normalise(current.daemonUrl)
-                settings.saveEngineCatalog(
+                val saved = settings.saveEngineCatalog(
                     visible,
                     target.base,
                     githubToken,
                     current.daemonUrl,
                     published.sessionToken,
+                )
+                _fetchReport.value = FetchReport(
+                    atEpochSec = System.currentTimeMillis() / 1000,
+                    ok = true,
+                    engines = visible.map { entry -> "${entry.engine} -> ${entry.base}" },
+                    sessionTokenPresent = published.sessionToken.isNotBlank(),
+                    sessionTokenHash12 = if (published.sessionToken.isBlank()) {
+                        ""
+                    } else {
+                        sha256Prefix12(published.sessionToken)
+                    },
+                    savedToCatalog = saved,
+                    movedTo = if (moved) target.base else "",
+                    error = if (saved) "" else "Read OK, but the catalog was not saved",
                 )
                 if (moved) {
                     // The address moved: point at the new one. No session is
@@ -322,5 +362,22 @@ data class DiscoveryState(
     val tunnelUrl: String = "",
     val version: String = "",
     val online: Boolean = false,
+    val error: String = "",
+)
+
+/**
+ * What the last announcement read actually did, for the debug dialog.
+ * The token itself is never carried here — only that one was present and
+ * the first twelve hex of its SHA-256, enough to tell whether the phone
+ * and the engines are looking at the same credential.
+ */
+data class FetchReport(
+    val atEpochSec: Long = 0,
+    val ok: Boolean = false,
+    val engines: List<String> = emptyList(),
+    val sessionTokenPresent: Boolean = false,
+    val sessionTokenHash12: String = "",
+    val savedToCatalog: Boolean = false,
+    val movedTo: String = "",
     val error: String = "",
 )

@@ -93,6 +93,8 @@ import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.tulipskun.aixodia.data.remote.FetchReport
+import kotlinx.coroutines.flow.StateFlow
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
@@ -154,6 +156,7 @@ fun EnginesScreen(
     onOpenDroidime: () -> Unit,
     onOpenBackup: () -> Unit,
     onRefresh: () -> Unit,
+    fetchReport: StateFlow<FetchReport?>,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -174,6 +177,11 @@ fun EnginesScreen(
     val renameEngine = remember { mutableStateOf<EngineEntry?>(null) }
     val renameText = remember { mutableStateOf("") }
     val deleteEngine = remember { mutableStateOf<EngineEntry?>(null) }
+    // The last announcement read, shown when Refresh is pressed: whether
+    // the variable was fetched at all used to be invisible, so a refresh
+    // that silently did nothing looked exactly like one that worked.
+    val fetchDebug = remember { mutableStateOf(false) }
+    val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
 
     fun openMenu(engine: EngineEntry) {
         menuNote.value = ""
@@ -232,6 +240,7 @@ fun EnginesScreen(
 
     fun refresh() {
         onRefresh()
+        fetchDebug.value = true
         scope.launch { reload() }
     }
 
@@ -631,6 +640,82 @@ fun EnginesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteEngine.value = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // What the last Refresh actually fetched, in the open: whether the
+    // announcement was read at all used to be invisible from this screen.
+    if (fetchDebug.value) {
+        val report = lastFetch
+        AlertDialog(
+            onDismissRequest = { fetchDebug.value = false },
+            title = { Text("Discovery debug") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (report == null) {
+                        Text(
+                            "No fetch yet — waiting for discovery…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                            .format(java.util.Date(report.atEpochSec * 1000))
+                        Text("Fetched: $whenText", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Result: " + if (report.ok) "OK" else "FAILED",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (report.ok) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.error,
+                        )
+                        if (report.engines.isEmpty()) {
+                            Text("Engines: none", style = MaterialTheme.typography.bodyMedium)
+                        } else {
+                            Text("Engines:", style = MaterialTheme.typography.bodyMedium)
+                            report.engines.forEach { line ->
+                                Text(
+                                    "• $line",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Text(
+                            "Session token: " + if (report.sessionTokenPresent) {
+                                "present (sha256 ${report.sessionTokenHash12})"
+                            } else {
+                                "ABSENT"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (report.sessionTokenPresent) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            "Catalog saved: " + if (report.savedToCatalog) "yes" else "no",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (report.movedTo.isNotBlank()) {
+                            Text(
+                                "Active moved to: ${report.movedTo}",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        if (report.error.isNotBlank()) {
+                            Text(
+                                "Error: ${report.error}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
+            },
+            dismissButton = {
+                TextButton(onClick = { fetchDebug.value = false }) { Text("Close") }
             },
         )
     }
