@@ -96,6 +96,14 @@ class DaemonDiscovery(
                     throw cancelled
                 } catch (e: Exception) {
                     Log.w(TAG, "Engine discovery failed: ${e.message}")
+                    if (e is GitHubLogin.Refused && e.githubTokenRejected) {
+                        // GitHub itself refused the held token outright. A
+                        // grant saved before refresh tokens were kept has
+                        // nothing that can renew it, so waiting here only
+                        // loops: clear it and let the sign-in gate offer a
+                        // fresh device flow instead.
+                        settings.signOut()
+                    }
                     report(DiscoveryPhase.UNREACHABLE, error = e.message?.take(120).orEmpty())
                 }
                 forceNext = withTimeoutOrNull(30_000L) { checkRequests.receive() } ?: false
