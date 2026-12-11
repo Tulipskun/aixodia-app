@@ -12,7 +12,7 @@ package com.tulipskun.aixodia.data.remote
  * its deletion is permanent. Nothing is hidden locally instead.
  */
 sealed interface EngineDeleteAnswer {
-    /** The engine is forgotten on this phone. */
+    /** The engine is unpublished and removed from this phone's catalog. */
     data class Deleted(val id: String) : EngineDeleteAnswer
 
     /** Nothing was forgotten, and why. */

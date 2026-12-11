@@ -95,6 +95,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
+import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
 import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.data.remote.Health
 import com.tulipskun.aixodia.data.remote.HistoryApi
@@ -579,17 +580,17 @@ fun EnginesScreen(
 
     // Deleting is the one irreversible verb in this screen, so it is asked about
     // in words, with the machine's name in them, and with what it does: the
-    // engine is forgotten on this phone, and only here.
+    // engine's entry comes out of the published announcement for every phone.
     deleteEngine.value?.let { engine ->
         AlertDialog(
             onDismissRequest = { deleteEngine.value = null },
             title = { Text("Delete ${engine.displayName}?") },
             text = {
                 Text(
-                    "It is forgotten on this phone: it leaves the list here and " +
-                        "stays gone, even though the machine itself keeps running " +
-                        "and publishing. Other phones will still find it, and its " +
-                        "address is not taken down.",
+                    "Its entry is taken out of the published announcement, so " +
+                        "no phone will find it any more. A destroyed machine " +
+                        "stays gone; one that is still running publishes " +
+                        "itself again at its next start.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -602,9 +603,14 @@ fun EnginesScreen(
                         menuWorking.value = DELETE
                         menuNote.value = ""
                         scope.launch {
-                            menuNote.value = engines.delete(engine.id).headline()
+                            val answer = engines.delete(engine.id)
+                            menuNote.value = answer.headline()
                             menuWorking.value = ""
                             reload()
+                            // A deleted engine leaves nothing to act on, so
+                            // the menu closes with it. A failure stays open:
+                            // the note is the error, shown where it happened.
+                            if (answer is EngineDeleteAnswer.Deleted) closeMenu()
                         }
                     },
                 ) {
