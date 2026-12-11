@@ -274,7 +274,18 @@ fun EnginesScreen(
                                 probedOkAt[engine.id] = System.currentTimeMillis()
                                 misses.remove(engine.id)
                             } else {
-                                misses[engine.id] = (misses[engine.id] ?: 0) + 1
+                                val missed = (misses[engine.id] ?: 0) + 1
+                                misses[engine.id] = missed
+                                // The moment a card turns offline, ask
+                                // discovery to re-read the announcement
+                                // once: a quick tunnel changes address on
+                                // every engine restart, so the stored URL
+                                // may simply be dead while the machine is
+                                // up, and only a fresh read can say so.
+                                // Exactly at the threshold, so a machine
+                                // that stays down costs one read per
+                                // offline episode, not one per sample.
+                                if (missed == OFFLINE_MISSES) onRefresh()
                             }
                         }
                     }.awaitAll()
