@@ -13,14 +13,15 @@ import android.text.InputType
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.ActionMode
-import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.R
+import com.tulipskun.aixodia.vibrateHaptic
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -92,6 +93,9 @@ class TerminalView @JvmOverloads constructor(
 
     /** Where the bytes we produce go; the panel wires this to the socket. */
     var inputSink: ((ByteArray) -> Unit)? = null
+
+    /** How hard a long-press kicks back; the panel wires this to the setting. */
+    var hapticStrength: HapticStrength = HapticStrength.LIGHT
 
     /** Called when the grid size changed, so the panel can tell the engine. */
     var onResize: ((cols: Int, rows: Int) -> Unit)? = null
@@ -1019,7 +1023,7 @@ class TerminalView @JvmOverloads constructor(
         selectingHandle = HANDLE_NONE
         setSelecting(true)
         selectingDrag = false
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        vibrateHaptic(hapticStrength, strong = true)
         startSelectionMode()
         invalidate()
     }

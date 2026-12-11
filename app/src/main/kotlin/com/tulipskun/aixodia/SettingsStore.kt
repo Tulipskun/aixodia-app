@@ -116,6 +116,10 @@ class SettingsStore(private val ctx: Context) {
     // are kept here rather than on the engine.
     private val screenInputMode = stringPreferencesKey("screen_input_mode")
     private val screenCodec = stringPreferencesKey("screen_codec")
+    // How hard a key press or a long-press kicks back, as a HapticStrength
+    // name. Kept here beside the other screen choices; unrecognised or
+    // absent reads back as the light default.
+    private val hapticStrength = stringPreferencesKey("haptic_strength")
 
     /** The footer format for a provider, falling back to the shared default. */
     fun tokenFieldsFlow(provider: String) = ctx.ds.data.map { prefs ->
@@ -178,6 +182,16 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun saveScreenInputMode(value: String) {
         ctx.ds.edit { it[screenInputMode] = value }
+    }
+
+    /** How hard key presses and long-presses kick back; light until chosen. */
+    val hapticStrengthFlow: Flow<HapticStrength> =
+        ctx.ds.data.map { HapticStrength.parse(it[hapticStrength]) }
+
+    suspend fun hapticStrength(): HapticStrength = hapticStrengthFlow.first()
+
+    suspend fun saveHapticStrength(value: HapticStrength) {
+        ctx.ds.edit { it[hapticStrength] = value.name }
     }
 
     /** "jpeg" or "h264"; null leaves the engine's own default alone. */

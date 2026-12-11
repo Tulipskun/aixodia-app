@@ -18,6 +18,7 @@ import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.HistoryApi
 import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.TerminalSocket
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalConnections
 import com.tulipskun.aixodia.term.TerminalLiveService
@@ -75,9 +76,13 @@ fun TerminalHost(
         return
     }
     val (socket, ui) = current
+    val haptics by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
+        initialValue = HapticStrength.LIGHT,
+    )
     TerminalWindow(
         socket = socket,
         ui = ui,
         onLeave = onLeave,
+        haptics = haptics,
     )
 }

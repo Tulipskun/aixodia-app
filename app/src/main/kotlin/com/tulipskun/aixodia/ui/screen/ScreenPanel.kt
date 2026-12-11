@@ -37,6 +37,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.data.remote.ScreenSocket
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -60,6 +61,7 @@ fun ScreenPanel(
     baseUrl: String,
     onLeave: () -> Unit,
     modifier: Modifier = Modifier,
+    haptics: HapticStrength = HapticStrength.LIGHT,
 ) {
     var connected by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -351,6 +353,7 @@ fun ScreenPanel(
                 },
                 update = {
                     it.attach(socket, surface)
+                    it.hapticStrength = haptics
                     it.videoTexture = if (videoMode) videoTexture else null
                     if (hasPicture) centreOnce()
                 },

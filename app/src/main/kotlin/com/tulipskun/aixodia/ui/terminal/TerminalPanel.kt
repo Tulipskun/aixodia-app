@@ -117,7 +117,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.rememberUpdatedState
+import com.tulipskun.aixodia.HapticStrength
+import com.tulipskun.aixodia.LocalHapticStrength
 import com.tulipskun.aixodia.R
+import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.data.remote.TermEvent
 import com.tulipskun.aixodia.data.remote.TermState
 import com.tulipskun.aixodia.data.remote.TerminalSocket
@@ -303,6 +308,7 @@ fun TerminalWindow(
     ui: TerminalUiState,
     /** The system back button: leave the window, the shells still running. */
     onLeave: () -> Unit,
+    haptics: HapticStrength = HapticStrength.LIGHT,
 ) {
     val state by socket.state.collectAsStateWithLifecycle()
     val errorRes by socket.error.collectAsStateWithLifecycle()
@@ -321,6 +327,11 @@ fun TerminalWindow(
     // The view is created by Compose, the holder by the screen; each needs the
     // other, so the live view is also stored in the holder the emulators read.
     val terminalView = remember { mutableStateOf<TerminalView?>(null) }
+    // The footer is its own composition inside the AndroidView factory, so
+    // the strength reaches its keys through an updated state rather than
+    // the first composition's capture.
+    val hapticsNow by rememberUpdatedState(haptics)
+    LaunchedEffect(haptics) { terminalView.value?.hapticStrength = haptics }
     val ctrlOn = remember { mutableStateOf(false) }
     val altOn = remember { mutableStateOf(false) }
     val shiftOn = remember { mutableStateOf(false) }
@@ -579,6 +590,7 @@ fun TerminalWindow(
                     val middle = FrameLayout(ctx)
                     val view = TerminalView(ctx).apply {
                         setBackgroundColor(Ink.toArgb())
+                        hapticStrength = haptics
                         setEmulator(ui.active ?: placeholder)
                         inputSink = { socket.send(it) }
                         onResize = { cols, rows ->
@@ -668,6 +680,7 @@ fun TerminalWindow(
                         setContent {
                             AIxodiaTheme {
                                 Column {
+                                    CompositionLocalProvider(LocalHapticStrength provides hapticsNow) {
                                     TerminalKeys(
                                         ctrlOn = ctrlOn.value,
                                         altOn = altOn.value,
@@ -702,6 +715,7 @@ fun TerminalWindow(
                                             view.keepSoftKeyboardIfShown()
                                         },
                                     )
+                                    }
                                     TerminalComposer(
                                         socket = socket,
                                         directInput = directInput.value,
@@ -1382,6 +1396,8 @@ internal fun IconKey(
 ) {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val context = LocalContext.current
+    val haptics = LocalHapticStrength.current
     KeySurface(
         pressed = pressed,
         modifier = Modifier
@@ -1390,7 +1406,10 @@ internal fun IconKey(
                 interactionSource = source,
                 indication = LocalIndication.current,
                 role = Role.Button,
-                onClick = onClick,
+                onClick = {
+                    context.vibrateHaptic(haptics)
+                    onClick()
+                },
             ),
     ) {
         Icon(
@@ -1411,6 +1430,8 @@ internal fun KeyChip(
 ) {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val context = LocalContext.current
+    val haptics = LocalHapticStrength.current
     val labelColor by animateColorAsState(
         targetValue = if (active) KeyActiveText else InkText,
         animationSpec = tween(durationMillis = 200),
@@ -1425,7 +1446,10 @@ internal fun KeyChip(
                 interactionSource = source,
                 indication = LocalIndication.current,
                 role = Role.Button,
-                onClick = onClick,
+                onClick = {
+                    context.vibrateHaptic(haptics)
+                    onClick()
+                },
             ),
     ) {
         Text(
@@ -1455,6 +1479,8 @@ internal fun HoldableKeyChip(
     val currentClick by rememberUpdatedState(onClick)
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
+    val context = LocalContext.current
+    val haptics = LocalHapticStrength.current
     KeySurface(
         pressed = pressed,
         modifier = Modifier
@@ -1463,6 +1489,7 @@ internal fun HoldableKeyChip(
                 role = Role.Button
                 contentDescription = label
                 semanticsOnClick(label = label) {
+                    context.vibrateHaptic(haptics)
                     currentClick()
                     true
                 }
@@ -1473,6 +1500,10 @@ internal fun HoldableKeyChip(
                     val press = PressInteraction.Press(down.position)
                     source.tryEmit(press)
                     try {
+                        // Once, at the touch: the repeats below are the same
+                        // press held, and kicking on each would buzz without
+                        // ever saying anything new.
+                        context.vibrateHaptic(haptics)
                         currentClick()
                         // The first grace is what tells a tap from a hold: after
                         // it the chip fires once per repeat window, and the

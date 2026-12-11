@@ -9,6 +9,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.ScreenSocket
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
 
 /**
@@ -24,6 +25,9 @@ fun ScreenHost(
     onLeave: () -> Unit,
 ) {
     val daemonUrl by settings.daemonUrlFlow.collectAsStateWithLifecycle(initialValue = "")
+    val haptics by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
+        initialValue = HapticStrength.LIGHT,
+    )
     val socket = remember(settings, room, clientToken) {
         ScreenSocket(settings, room, clientToken)
     }
@@ -31,6 +35,7 @@ fun ScreenHost(
         socket = socket,
         baseUrl = daemonUrl,
         onLeave = onLeave,
+        haptics = haptics,
         modifier = Modifier.fillMaxSize(),
     )
 }

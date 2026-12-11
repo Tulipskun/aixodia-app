@@ -14,7 +14,9 @@ import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.data.remote.ScreenSocket
+import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.data.remote.ScrollAxis
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -203,6 +205,9 @@ class ScreenView(context: Context) : View(context) {
             field = value
         }
 
+    /** How hard a held finger kicks back; the panel wires this to the setting. */
+    var hapticStrength: HapticStrength = HapticStrength.LIGHT
+
     /** The left press belongs to this touch until lift or interruption. */
     private var fingerPressed = false
 
@@ -213,6 +218,13 @@ class ScreenView(context: Context) : View(context) {
     private var lastMoveSent = -MOVE_INTERVAL_MS
     private var pendingMove: Pair<Int, Int>? = null
     private val settleRun = Runnable { flushMove() }
+
+    // The held-still acknowledgement: fires once if the finger is still
+    // down and unmoved when the long-press timeout passes, and is taken
+    // away by lifting, canceling or starting to move.
+    private val longPressRun = Runnable {
+        if (maxFingers == 1 && !movedEnough) vibrateHaptic(hapticStrength, strong = true)
+    }
 
     // Keep the tracked pair stable if another finger joins or leaves.
     private var firstPinchId = -1
@@ -556,6 +568,7 @@ class ScreenView(context: Context) : View(context) {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 maxFingers = maxOf(maxFingers, event.pointerCount)
                 if (event.pointerCount == 2) {
+                    removeCallbacks(longPressRun)
                     flushMove()
                     releaseFinger()
                     beginTwoFingers(event, 0, 1)
@@ -589,6 +602,8 @@ class ScreenView(context: Context) : View(context) {
         lastY = event.y
         movedEnough = false
         maxFingers = 1
+        removeCallbacks(longPressRun)
+        postDelayed(longPressRun, ViewConfiguration.getLongPressTimeout().toLong())
         pictureMoved = false
         panelPressDuringTouch = heldButton != null
         owedMoveX = 0f
@@ -612,6 +627,7 @@ class ScreenView(context: Context) : View(context) {
     }
 
     private fun finishTouch(event: MotionEvent) {
+        removeCallbacks(longPressRun)
         val count = maxFingers
         if (count == 1) moveOneFinger(event, lifting = true)
         flushMove()
@@ -636,6 +652,7 @@ class ScreenView(context: Context) : View(context) {
     }
 
     private fun cancelTouch() {
+        removeCallbacks(longPressRun)
         flushMove()
         releaseFinger()
         maxFingers = 0
@@ -698,6 +715,7 @@ class ScreenView(context: Context) : View(context) {
         }
         movedEnough = true
         if (!wasMoving) {
+            removeCallbacks(longPressRun)
             // Lifting can finish a drag but cannot start a new one.
             if (lifting) return
             val heldStill = time - downAt >= ViewConfiguration.getLongPressTimeout()

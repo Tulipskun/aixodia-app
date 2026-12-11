@@ -76,7 +76,9 @@ import androidx.compose.ui.unit.dp
 import com.tulipskun.aixodia.BuildConfig
 import com.tulipskun.aixodia.CrashLog
 import com.tulipskun.aixodia.EngineEntry
+import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
+import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.ui.display.TokenField
 import com.tulipskun.aixodia.data.model.AgentRoute
@@ -262,6 +264,43 @@ fun SettingsScreen(
                 SettingsNavRow("Connection", "") { page = SettingsPage.Connection }
                 SettingsNavRow("Agent defaults", "") { page = SettingsPage.Agent }
                 SettingsNavRow("About", "") { page = SettingsPage.About }
+                val hapticStrength by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
+                    initialValue = HapticStrength.LIGHT,
+                )
+                val hapticsCtx = LocalContext.current
+                SectionCard(
+                    "Haptics",
+                    "Vibration when a terminal key is pressed or a press on the screen is held.",
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (strength in HapticStrength.entries) {
+                            FilterChip(
+                                selected = hapticStrength == strength,
+                                onClick = {
+                                    scope.launch {
+                                        settings.saveHapticStrength(strength)
+                                        // Felt immediately, so the choice is
+                                        // the kick it just bought.
+                                        hapticsCtx.vibrateHaptic(strength)
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        when (strength) {
+                                            HapticStrength.OFF -> "Off"
+                                            HapticStrength.LIGHT -> "Light"
+                                            HapticStrength.MEDIUM -> "Medium"
+                                            HapticStrength.STRONG -> "Strong"
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+                SectionCard("App update", "") {
+                    UpdateRow(settings)
+                }
             }
 
             if (page == SettingsPage.Connection) {
@@ -461,7 +500,6 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                UpdateRow(settings)
                 val ctx = LocalContext.current
                 val crash = remember { CrashLog.latest(ctx) }
                 if (crash != null) {
