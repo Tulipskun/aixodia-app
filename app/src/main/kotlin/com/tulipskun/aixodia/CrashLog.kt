@@ -21,7 +21,11 @@ object CrashLog {
     private const val FILE = "last-crash.txt"
     private const val LIMIT = 64 * 1024
 
+    @Volatile
+    private var appCtx: Context? = null
+
     fun install(app: Application) {
+        appCtx = app.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching { write(app, thread, error) }
@@ -35,6 +39,29 @@ object CrashLog {
             val file = File(context.filesDir, FILE)
             if (!file.isFile) null else file.readText().takeIf { it.isNotBlank() }
         }.getOrNull()
+
+    /**
+     * Temporary diagnostic trace for the blank-after-reconnect investigation,
+     * appended to the same file Settings already offers to share. Remove
+     * with the fix it finds.
+     */
+    fun diag(line: String) {
+        val ctx = appCtx ?: return
+        synchronized(this) {
+            runCatching {
+                val file = File(ctx.filesDir, FILE)
+                val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+                val existing = if (file.isFile && file.length() > 48_000) {
+                    file.readText().takeLast(32_000)
+                } else if (file.isFile) {
+                    file.readText()
+                } else {
+                    ""
+                }
+                file.writeText(existing + stamp + " " + line + "\n")
+            }
+        }
+    }
 
     private fun write(app: Application, thread: Thread, error: Throwable) {
         val whenText = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())

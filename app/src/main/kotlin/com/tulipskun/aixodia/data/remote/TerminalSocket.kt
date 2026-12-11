@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.data.remote
 
 import android.util.Log
+import com.tulipskun.aixodia.CrashLog
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.SettingsStore
@@ -939,6 +940,7 @@ class TerminalSocket(
                 // presented.
                 val credential = runCatchingCancellable { clientToken.get(settings) }
                     .getOrNull().orEmpty()
+                CrashLog.diag("dial id=${link.id} base=${config.daemonUrl} cred=${credential.isNotBlank()}")
                 if (credential.isBlank()) {
                     coroutine.ensureActive()
                     failNoToken(link)
@@ -952,11 +954,19 @@ class TerminalSocket(
                     val opening = withTimeoutOrNull(READY_TIMEOUT) { opened.receive() }
                         ?: throw IOException("no answer from the terminal")
                     var message: RoomMessage? = opening
+                    var replayLogged = false
                     while (message != null) {
                         val bytes = message.bytes
                         val event = if (message.kind == RoomKind.TEXT) parseEvent(bytes.utf8()) else null
                         coroutine.ensureActive()
                         val applied = applyFrame(link, message, event, cols, rows)
+                        if (applied.readyAt != null && readyAt == null) {
+                            CrashLog.diag("ready id=${link.id}")
+                        }
+                        if (!replayLogged && message.kind == RoomKind.BINARY) {
+                            replayLogged = true
+                            CrashLog.diag("replay id=${link.id} bytes=${message.bytes.size}")
+                        }
                         if (applied.readyAt != null) readyAt = applied.readyAt
                         if (applied.ended) {
                             ended = true
@@ -970,6 +980,7 @@ class TerminalSocket(
             } catch (e: CancellationException) {
                 cancelled = e
             } catch (e: Exception) {
+                CrashLog.diag("dial failed id=${link.id} ${e.javaClass.simpleName}: ${e.message}")
                 Log.w(TAG, "terminal ${link.id}: ${e.message}")
                 markDialFailed(link, e)
             }

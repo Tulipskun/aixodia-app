@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.term
 
 import android.content.ClipData
+import com.tulipskun.aixodia.CrashLog
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -218,6 +219,9 @@ class TerminalView @JvmOverloads constructor(
     // kept as a bitmap and reused until the content, the size or the scroll
     // changes; the cursor and the selection draw on top of it.
     private var contentVersion = 0L
+
+    // Temporary diagnostic draw counter (see CrashLog.diag).
+    private var diagDraws = 0
     private var gridCache: Bitmap? = null
     private var cacheVersion = -1L
     private var cacheWidth = 0
@@ -673,9 +677,13 @@ class TerminalView @JvmOverloads constructor(
         val buffer = em.buffer
         val pan = scrollTopPx
         val cache = gridCache
-        if (cache != null && cacheVersion == contentVersion &&
+        val cacheHit = cache != null && cacheVersion == contentVersion &&
             cacheWidth == width && cacheHeight == height && cachePan == pan
-        ) {
+        if (diagDraws < 40) {
+            diagDraws++
+            CrashLog.diag("draw hit=$cacheHit lines=${buffer.lines.size} scroll=${buffer.scrollback.size} alt=${em.alternateScreen} pan=$pan")
+        }
+        if (cacheHit) {
             canvas.drawBitmap(cache, 0f, 0f, null)
         } else {
             val w = width.coerceAtLeast(1)

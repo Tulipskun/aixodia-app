@@ -117,6 +117,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.tulipskun.aixodia.CrashLog
 import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.data.remote.TermEvent
 import com.tulipskun.aixodia.data.remote.TermState
@@ -251,6 +252,7 @@ class TerminalUiState(private val socket: TerminalSocket) {
     suspend fun pump(sessions: List<String>) = coroutineScope {
         sessions.forEach { id ->
             launch {
+                CrashLog.diag("pump start id=$id")
                 var output = socket.outputFor(id)
                 // A tab is listed from the saved state before its link starts.
                 // Wait for the link rather than silently dropping its replay.
@@ -444,6 +446,7 @@ fun TerminalWindow(
         }
         val em = if (id.isBlank()) placeholder else emulatorFor(id)
         ui.active = em
+        CrashLog.diag("bind id=$id lines=${em.buffer.lines.size} scroll=${em.buffer.scrollback.size} alt=${em.alternateScreen} view=${terminalView.value != null}")
         terminalView.value?.setEmulator(em)
         terminalView.value?.scrollToBottom()
     }
@@ -793,6 +796,7 @@ private suspend fun pumpTabOutput(
         }
     }
     try {
+        var firstBatch = true
         while (true) {
             arrived.receive()
             delay(4)
@@ -821,6 +825,10 @@ private suspend fun pumpTabOutput(
                     at = end
                     if (at < batch.size) yield()
                 }
+            }
+            if (firstBatch) {
+                firstBatch = false
+                CrashLog.diag("pump wrote bytes=${batch.size} lines=${emulator.buffer.lines.size} scroll=${emulator.buffer.scrollback.size} alt=${emulator.alternateScreen}")
             }
         }
     } finally {
