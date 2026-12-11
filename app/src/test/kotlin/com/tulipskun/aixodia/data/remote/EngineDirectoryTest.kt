@@ -54,49 +54,11 @@ class EngineDirectoryTest {
     fun `a pick writes the engine and the address it names together`() = runBlocking {
         val settings = settings()
         val picked = EngineDirectory(settings).select("work-1")
-        assertEquals("work-1", picked?.id)
         verify(settings).selectEngine("work-1", "https://engine.example.test/work-1")
-    }
-
-    @Test
-    fun `a pick trades that engine's session and saves address pick and session together`() = runBlocking {
-        // The room is keyed by (address, token): writing the picked address
-        // beside the previous engine's token would dial the new machine with
-        // a credential it refuses. The pick therefore exchanges first and
-        // lands through the one write that carries all three.
-        val settings = settings()
-        whenever(settings.githubToken()).thenReturn("gh-token")
-        val exchangedFor = mutableListOf<String>()
-        val directory = EngineDirectory(
-            settings,
-            engineSession = { base, _ ->
-                exchangedFor += base
-                GitHubLogin.Session("me", "tok-work-1", 1_800_000_000L)
-            },
-        )
-        val picked = directory.select("work-1")
-        assertEquals("work-1", picked?.id)
-        assertEquals(listOf("https://engine.example.test/work-1"), exchangedFor)
-        verify(settings).saveEngineSession(
-            any(),
-            eq(GitHubLogin.Rendezvous("https://engine.example.test/work-1", "Work")),
-            eq(GitHubLogin.Session("me", "tok-work-1", 1_800_000_000L)),
-            eq("gh-token"),
-            isNull(),
-        )
-        verify(settings, never()).selectEngine(any(), any())
-    }
-
-    @Test
-    fun `a refused exchange still writes the pick instead of staying on the old engine`() = runBlocking {
-        val settings = settings()
-        whenever(settings.githubToken()).thenReturn("gh-token")
-        val directory = EngineDirectory(
-            settings,
-            engineSession = { _, _ -> throw GitHubLogin.Refused("HTTP_403", "not this account's engine") },
-        )
-        val picked = directory.select("work-1")
-        verify(settings).selectEngine("work-1", "https://engine.example.test/work-1")
+        // No session is traded for the pick: the phone presents its GitHub
+        // token to every engine directly, so there is nothing per-engine to
+        // write, and asking an engine for a session here would be work
+        // nobody reads.
         verify(settings, never()).saveEngineSession(any(), any(), any(), any(), any())
         assertEquals("work-1", picked?.id)
     }
@@ -124,20 +86,9 @@ class EngineDirectoryTest {
     @Test
     fun `deleting the active engine moves to the next remaining engine`() = runBlocking {
         val settings = settings(activeId = "m-8a7d1192")
-        whenever(settings.githubToken()).thenReturn("gh-token")
-        val directory = EngineDirectory(
-            settings,
-            engineSession = { base, _ -> GitHubLogin.Session("me", "tok-$base", 1_800_000_000L) },
-        )
-        val answer = directory.delete("m-8a7d1192")
+        val answer = EngineDirectory(settings).delete("m-8a7d1192")
         verify(settings).removeEngine("m-8a7d1192")
-        verify(settings).saveEngineSession(
-            any(),
-            eq(GitHubLogin.Rendezvous("https://engine.example.test/work-1", "Work")),
-            any(),
-            eq("gh-token"),
-            isNull(),
-        )
+        verify(settings).selectEngine("work-1", "https://engine.example.test/work-1")
         assertEquals(EngineDeleteAnswer.Deleted("m-8a7d1192"), answer)
     }
 

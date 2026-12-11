@@ -114,6 +114,12 @@ class SettingsStore(private val ctx: Context) {
     // the base being remembered here a deleted engine would simply reappear
     // with the next read.
     private val removedEngineBases = stringPreferencesKey("removed_engine_bases")
+    // Set only when discovery had to trade a session because the current
+    // engine refused the GitHub token presented directly (an engine that
+    // predates accepting it). While set, the stored session is presented
+    // instead; a manual pick clears it, so the next engine gets the GitHub
+    // token first again.
+    private val preferEngineSession = booleanPreferencesKey("prefer_engine_session")
     // The folder the file manager was last looking at. It is the machine's path,
     // not the phone's, and the reader expects to come back to where they were.
     private val filesPath = stringPreferencesKey("files_path")
@@ -269,6 +275,9 @@ class SettingsStore(private val ctx: Context) {
             // one is published for it.
             if (clean.isNotBlank()) it.writeDaemon(clean)
             it[activeEngineId] = cleanId
+            // A new pick tries the GitHub token first again, even when the
+            // previous engine needed its traded session.
+            it.remove(preferEngineSession)
         }
     }
 
@@ -484,12 +493,24 @@ class SettingsStore(private val ctx: Context) {
             it.remove(engineDiscovered)
             // A new account must not inherit the last one's forgotten engines.
             it.remove(removedEngineBases)
+            it.remove(preferEngineSession)
         }
     }
 
     /** The GitHub token this phone signed in with, or blank. */
     suspend fun githubToken(): String =
         TokenCipher.open(ctx.ds.data.first()[githubAccess].orEmpty())
+
+    /** Whether the stored engine session is presented instead of the GitHub token. */
+    suspend fun preferEngineSession(): Boolean =
+        ctx.ds.data.first()[preferEngineSession] == true
+
+    /** Remembers that the current engine needs its traded session, or clears it. */
+    suspend fun setPreferEngineSession(prefer: Boolean) {
+        ctx.ds.edit {
+            if (prefer) it[preferEngineSession] = true else it.remove(preferEngineSession)
+        }
+    }
 
     /** Remembers the GitHub token, sealed by the Android Keystore. */
     suspend fun saveGithubToken(token: String) {

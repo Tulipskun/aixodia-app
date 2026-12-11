@@ -16,6 +16,18 @@ class ClientToken(
     suspend fun get(config: ConnConfig, settings: SettingsStore): String {
         val fixed = fixedValue
         if (fixed != null) return fixed
+        // The GitHub token this phone signed in with is accepted by every
+        // engine directly, so it is presented first and no per-engine
+        // exchange is needed to move between machines. The traded session
+        // remains the fallback for engines that predate accepting it — and
+        // the only credential on installs that never stored a GitHub token —
+        // and is presented when discovery found this engine refusing the
+        // GitHub token and traded one for it.
+        val preferSession = runCatching { settings.preferEngineSession() }.getOrNull() ?: false
+        if (!preferSession) {
+            val github = runCatching { settings.githubToken() }.getOrNull().orEmpty()
+            if (github.isNotBlank()) return github
+        }
         val token = tokenProvider(config).ifBlank { config.sessionToken }
         require(token.isNotBlank()) { "Sign in to AIxodia to continue" }
         return token

@@ -136,6 +136,11 @@ class DaemonDiscovery(
                 if (moved || (needsSession && node?.online == true)) {
                     val session = GitHubLogin.engineSession(target.base, githubToken)
                     if (settings.saveEngineSession(visible, target, session, githubToken, current.daemonUrl)) {
+                        // Same engine, fresh session: it refused the GitHub
+                        // token presented directly (or the stored session ran
+                        // out), so present this traded session until the next
+                        // manual pick clears the preference.
+                        if (!moved) settings.setPreferEngineSession(true)
                         lastStartedAt = if (moved) 0L else node?.startedAt ?: lastStartedAt
                         socket.reconnect()
                         report(DiscoveryPhase.CONNECTED, tunnelUrl = target.base)

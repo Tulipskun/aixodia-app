@@ -23,8 +23,6 @@ import java.util.concurrent.TimeUnit
 class EngineDirectory(
     private val settings: SettingsStore,
     private val client: OkHttpClient = client(),
-    private val engineSession: suspend (base: String, githubToken: String) -> GitHubLogin.Session =
-        { base, token -> GitHubLogin.engineSession(base, token) },
 ) {
     /** The engines as last stored, without asking anyone. */
     suspend fun catalog(): List<EngineEntry> =
@@ -54,35 +52,20 @@ class EngineDirectory(
     suspend fun refresh(): Snapshot = snapshot()
 
     /**
-     * Moves the phone to one engine: the selection, the address it names and
-     * that engine's own session are written together, so no reader ever sees
-     * a new address carrying the previous engine's credential — the room key
-     * is the (address, token) pair, and the pair has to move as one.
+     * Moves the phone to one engine: the selection and the address it names
+     * are written together, so no reader ever sees a new id with the old
+     * address.
      *
-     * The session is traded with the signed-in GitHub token first. Without a
-     * GitHub token there is nothing to trade, so the pick alone is written
-     * and discovery exchanges a session for it in the background. A refused
-     * exchange likewise still writes the pick: silently staying on the
-     * previous engine is worse than landing on the machine the user picked
-     * and showing its refusal.
+     * No session is traded here any more. The phone presents the GitHub
+     * token it signed in with to whichever engine it dials, and every engine
+     * the account owns accepts that same token, so a pick is a change of
+     * address only. An engine that predates accepting the token refuses it,
+     * discovery trades a session for that one engine, and the pick after
+     * that clears the preference again.
      */
     suspend fun select(id: String): EngineEntry? {
-        val entries = catalog()
-        val entry = entries.firstOrNull { it.id == id.trim() } ?: return null
-        val githubToken = settings.githubToken()
-        if (githubToken.isBlank()) {
-            settings.selectEngine(entry.id, entry.url)
-            return entry
-        }
-        try {
-            val session = engineSession(entry.url, githubToken)
-            val published = entries.map { GitHubLogin.Rendezvous(it.url, it.name) }
-            val selected = published.firstOrNull { it.base == entry.url }
-                ?: GitHubLogin.Rendezvous(entry.url, entry.name)
-            settings.saveEngineSession(published, selected, session, githubToken)
-        } catch (e: GitHubLogin.Refused) {
-            settings.selectEngine(entry.id, entry.url)
-        }
+        val entry = catalog().firstOrNull { it.id == id.trim() } ?: return null
+        settings.selectEngine(entry.id, entry.url)
         return entry
     }
 

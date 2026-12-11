@@ -397,6 +397,54 @@ class DaemonDiscoveryTest {
         }
     }
 
+    @Test
+    fun `a session traded for the same engine is preferred from then on`() = runBlocking {
+        // The engine refused the GitHub token presented directly, so the
+        // socket sits in AUTH_FAILED and discovery trades a session for this
+        // same engine. From that trade on, the traded session is the one
+        // presented — remembering that is what stops every later request
+        // from being refused the same way.
+        MockWebServer().use { server ->
+            server.start()
+            val url = server.url("/").toString().trimEnd('/')
+            val published = GitHubLogin.Rendezvous(url, "work-1")
+            val expiresAt = System.currentTimeMillis() / 1000 + 3600
+            val session = GitHubLogin.Session("owner", "engine-session", expiresAt)
+            val settings: SettingsStore = mock()
+            whenever(settings.current()).thenReturn(
+                ConnConfig(url, url, "", sessionId = "s", sessionToken = "old-session"),
+            )
+            whenever(settings.isConfigured()).thenReturn(true)
+            whenever(settings.githubToken()).thenReturn("github-oauth")
+            whenever(settings.removedEngineBases()).thenReturn(emptySet())
+            whenever(settings.engineSnapshot()).thenReturn(
+                SettingsStore.EngineSnapshot(
+                    json = """{"engines":[{"id":"$url","name":"work-1","url":"$url","online":true}]}""",
+                    activeId = url,
+                    fetchedAt = 0L,
+                ),
+            )
+            whenever(settings.saveEngineSession(listOf(published), published, session, "github-oauth", url)).thenReturn(true)
+            server.enqueue(MockResponse().setBody(
+                """{"login":"owner","token":"engine-session","expires_at":$expiresAt}""",
+            ))
+            val history: HistoryApi = mock()
+            whenever(history.node()).thenReturn(node(url, online = true))
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val transport = FakeTransport()
+            transport.state.value = ConnState.AUTH_FAILED
+            val discovery = DaemonDiscovery(settings, history, transport, scope) { listOf(published) }
+            try {
+                discovery.start()
+                assertTrue("the traded session was kept", awaitUntil { transport.reconnects == 1 })
+                verify(settings).setPreferEngineSession(true)
+                assertEquals(1, transport.reconnects)
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
     private suspend fun awaitUntil(millis: Long = 3_000, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + millis
         while (System.currentTimeMillis() < deadline) {
