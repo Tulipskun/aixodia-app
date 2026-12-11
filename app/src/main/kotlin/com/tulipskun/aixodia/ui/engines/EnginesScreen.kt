@@ -253,6 +253,18 @@ fun EnginesScreen(
     // down while the menu is up. What is behind the blur is being decided about,
     // not watched, and it is sampled again the moment the menu closes.
     val lifecycle = LocalLifecycleOwner.current
+    // A fresh announcement read is spent in one place only: here, when
+    // the app comes back to the foreground (from Recents, or at open),
+    // and only if a card is actually offline. A quick tunnel changes
+    // address on every engine restart, so that card may only be holding
+    // a dead URL — one read either repoints it or confirms the machine
+    // is down. While every card answers, nothing is read; the Refresh
+    // action in the top bar forces a read by hand at any time.
+    LaunchedEffect(engines) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (snapshot.engines.any { (misses[it.id] ?: 0) >= OFFLINE_MISSES }) onRefresh()
+        }
+    }
     LaunchedEffect(engines, snapshot.engines, menuOpen.targetState) {
         val listed = snapshot.engines
         if (listed.isEmpty()) return@LaunchedEffect
@@ -274,18 +286,7 @@ fun EnginesScreen(
                                 probedOkAt[engine.id] = System.currentTimeMillis()
                                 misses.remove(engine.id)
                             } else {
-                                val missed = (misses[engine.id] ?: 0) + 1
-                                misses[engine.id] = missed
-                                // The moment a card turns offline, ask
-                                // discovery to re-read the announcement
-                                // once: a quick tunnel changes address on
-                                // every engine restart, so the stored URL
-                                // may simply be dead while the machine is
-                                // up, and only a fresh read can say so.
-                                // Exactly at the threshold, so a machine
-                                // that stays down costs one read per
-                                // offline episode, not one per sample.
-                                if (missed == OFFLINE_MISSES) onRefresh()
+                                misses[engine.id] = (misses[engine.id] ?: 0) + 1
                             }
                         }
                     }.awaitAll()
