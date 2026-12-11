@@ -82,7 +82,13 @@ async function start(ch, attempt) {
         dc.onclose = dc.onerror = () => stop(peer, true);
         dc.onmessage = event => receive(peer, event.data);
         pc.onconnectionstatechange = () => {
-            if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) stop(peer, true);
+            // 'disconnected' is transient by spec: on a long or lossy path
+            // (a carrier rebinding its NAT mapping, a radio handover) the
+            // pair recovers on its own within seconds, and tearing the
+            // peer down here turned every such blip into a full redial
+            // with a blank screen. The probe echo above is the death
+            // detector; only the terminal states stop the peer at once.
+            if (['failed', 'closed'].includes(pc.connectionState)) stop(peer, true);
         };
         const local = [];
         let offered = false;
