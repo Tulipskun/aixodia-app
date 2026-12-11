@@ -17,6 +17,15 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val TAG = "DaemonDiscovery"
 
 /**
+ * How often discovery re-reads the announcement even while the current
+ * engine answers. A quick tunnel changes its address on every engine
+ * restart, and without a periodic read the stored catalog keeps probing
+ * a dead address for every engine except the active one — its card then
+ * sits at offline while the machine is up.
+ */
+private const val ANNOUNCE_REFRESH_MS = 5 * 60 * 1000L
+
+/**
  * What discovery decided to do about the address it just read.
  *
  * The app checks the Engine health endpoint directly; the live socket, not a
@@ -61,6 +70,9 @@ class DaemonDiscovery(
      * died with the old process, even though the address did not change.
      */
     private var lastStartedAt = 0L
+
+    /** When the announcement was last read; see [ANNOUNCE_REFRESH_MS]. */
+    private var lastAnnouncementAt = System.currentTimeMillis()
 
     fun checkNow() {
         checkRequests.trySend(false)
@@ -111,10 +123,13 @@ class DaemonDiscovery(
         }
 
         val node = history.node()
-        if ((force || node?.online != true) && settings.isConfigured()) {
+        val announcementDue =
+            System.currentTimeMillis() - lastAnnouncementAt >= ANNOUNCE_REFRESH_MS
+        if ((force || announcementDue || node?.online != true) && settings.isConfigured()) {
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)
+                lastAnnouncementAt = System.currentTimeMillis()
                 val visible = published
                 if (visible.isEmpty()) {
                     report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
