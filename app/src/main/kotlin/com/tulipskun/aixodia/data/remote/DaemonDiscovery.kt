@@ -47,7 +47,7 @@ class DaemonDiscovery(
     private val history: HistoryApi,
     private val socket: ChatTransport,
     private val scope: CoroutineScope,
-    private val findEngines: suspend (String) -> List<GitHubLogin.Rendezvous> = { GitHubLogin.findEngines(it) },
+    private val findEngines: suspend (String) -> GitHubLogin.Published = { GitHubLogin.findEngines(it) },
 ) {
     private val _state = MutableStateFlow(DiscoveryState())
     private val checkRequests = Channel<Boolean>(Channel.CONFLATED)
@@ -115,7 +115,7 @@ class DaemonDiscovery(
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)
-                val visible = published
+                val visible = published.engines
                 if (visible.isEmpty()) {
                     report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
                     return
@@ -129,7 +129,13 @@ class DaemonDiscovery(
                     ?: visible.firstOrNull { normalise(it.base) == normalise(current.daemonUrl) }
                     ?: visible.first()
                 val moved = normalise(target.base) != normalise(current.daemonUrl)
-                settings.saveEngineCatalog(visible, target.base, githubToken, current.daemonUrl)
+                settings.saveEngineCatalog(
+                    visible,
+                    target.base,
+                    githubToken,
+                    current.daemonUrl,
+                    published.sessionToken,
+                )
                 if (moved) {
                     // The address moved: point at the new one. No session is
                     // traded for it — the GitHub token presented directly is

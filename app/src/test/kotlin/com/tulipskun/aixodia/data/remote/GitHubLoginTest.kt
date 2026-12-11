@@ -49,6 +49,18 @@ class GitHubLoginTest {
     }
 
     @Test
+    fun theAnnouncementCarriesTheSharedSessionToken() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"https://engine.example.test\",\"engine\":\"m-1\"}],\"session_token\":\"shared-secret\"}"}""",
+            ),
+        )
+        val published = GitHubLogin.announcement("tok", repo = "owner/repo", api = server.url("/").toString())
+        assertEquals(listOf(GitHubLogin.Rendezvous("https://engine.example.test", "m-1")), published.engines)
+        assertEquals("shared-secret", published.sessionToken)
+    }
+
+    @Test
     fun aLegacySinglePointerStillReadsAsOneEngine() = runBlocking {
         server.enqueue(
             MockResponse().setBody(
@@ -70,7 +82,7 @@ class GitHubLoginTest {
         server.enqueue(MockResponse().setBody("""{"login":"alice"}"""))
         server.enqueue(
             MockResponse().setBody(
-                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"https://dead.example.test\",\"engine\":\"m-dead\"},{\"base\":\"https://live.example.test\",\"engine\":\"m-live\"}]}"}""",
+                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"https://dead.example.test\",\"engine\":\"m-dead\"},{\"base\":\"https://live.example.test\",\"engine\":\"m-live\"}],\"session_token\":\"shared-secret\"}"}""",
             ),
         )
         server.enqueue(MockResponse().setResponseCode(204))
@@ -100,6 +112,8 @@ class GitHubLoginTest {
         assertEquals(1, engines.length())
         assertEquals("https://live.example.test", engines.getJSONObject(0).getString("base"))
         assertEquals("m-live", engines.getJSONObject(0).getString("engine"))
+        // The credential the whole fleet shares survives deleting one engine.
+        assertEquals("shared-secret", value.getString("session_token"))
     }
 
     @Test

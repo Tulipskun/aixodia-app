@@ -70,6 +70,18 @@ object GitHubLogin {
      * exchange is the door for a client that holds a GitHub token. */
     data class Rendezvous(val base: String, val engine: String = "")
 
+    /**
+     * One announcement read whole: every engine's address, and the one
+     * session token the account's engines share. The token is what the
+     * app presents to an engine — never the GitHub token, which only
+     * ever talks to GitHub (to read this announcement, and to renew
+     * itself). Blank until an updated engine has published one.
+     */
+    data class Published(
+        val engines: List<Rendezvous>,
+        val sessionToken: String = "",
+    )
+
     /** A refusal worth showing, with GitHub's or the engine's own code. */
     class Refused(val code: String, message: String) : Exception(message) {
         val githubTokenRejected: Boolean get() = code == "GITHUB_TOKEN_REJECTED"
@@ -253,7 +265,14 @@ object GitHubLogin {
         token: String,
         repo: String,
         api: String = API,
-    ): List<Rendezvous> =
+    ): List<Rendezvous> = announcement(token, repo, api).engines
+
+    /** The whole announcement: engine addresses plus the shared session token. */
+    suspend fun announcement(
+        token: String,
+        repo: String,
+        api: String = API,
+    ): Published =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
                 .url("${api.trimEnd('/')}/repos/$repo/actions/variables/AIXODIA_RENDEZVOUS")
@@ -261,14 +280,15 @@ object GitHubLogin {
                 .header("Authorization", "Bearer $token")
                 .get().build()
             client.newCall(request).execute().use { response ->
-                if (response.code == 404) return@withContext emptyList()
+                if (response.code == 404) return@withContext Published(emptyList())
                 checkGitHub(response.code)
                 val pointer = runCatching {
                     val body = JSONObject(response.body?.string().orEmpty())
                     JSONObject(body.getString("value"))
-                }.getOrNull() ?: return@withContext emptyList()
+                }.getOrNull() ?: return@withContext Published(emptyList())
+                val sessionToken = pointer.optString("session_token").trim()
                 val entries = pointer.optJSONArray("engines")
-                if (entries != null) {
+                val engines = if (entries != null) {
                     (0 until entries.length()).mapNotNull { index ->
                         val item = entries.optJSONObject(index) ?: return@mapNotNull null
                         val base = (item.opt("base") as? String)?.let(::engineBase) ?: return@mapNotNull null
@@ -276,9 +296,10 @@ object GitHubLogin {
                     }
                 } else {
                     val base = (pointer.opt("base") as? String)?.let(::engineBase)
-                        ?: return@withContext emptyList()
+                        ?: return@withContext Published(emptyList(), sessionToken)
                     listOf(Rendezvous(base, (pointer.opt("engine") as? String).orEmpty().trim()))
                 }
+                Published(engines, sessionToken)
             }
         }
 
@@ -311,10 +332,10 @@ object GitHubLogin {
      * account's rendezvous. The login comes from GitHub, not from the phone, so
      * the address cannot be pointed at another person's repository.
      */
-    suspend fun findEngines(token: String, api: String = API): List<Rendezvous> {
+    suspend fun findEngines(token: String, api: String = API): Published {
         val login = whoAmI(token, api)
-        val published = rendezvous(token, rendezvousRepo(login), api)
-        if (published.isEmpty()) {
+        val published = announcement(token, rendezvousRepo(login), api)
+        if (published.engines.isEmpty()) {
             throw Refused(
                 "NO_ENGINE",
                 "No engine is published for $login yet. On the machine that runs " +
@@ -344,19 +365,24 @@ object GitHubLogin {
         withContext(Dispatchers.IO) {
             val target = engineBase(base) ?: return@withContext false
             val repo = rendezvousRepo(whoAmI(token, api))
-            val current = rendezvous(token, repo, api)
-            val remaining = current.filter { it.base != target }.sortedBy { it.engine }
-            if (remaining.size == current.size) return@withContext true
+            val current = announcement(token, repo, api)
+            val remaining = current.engines.filter { it.base != target }.sortedBy { it.engine }
+            if (remaining.size == current.engines.size) return@withContext true
             val array = JSONArray()
             for (entry in remaining) {
                 array.put(JSONObject().put("base", entry.base).put("engine", entry.engine))
             }
-            val value = JSONObject().put("engines", array).toString()
+            val value = JSONObject().put("engines", array)
+            // The shared credential is the fleet's, not this entry's:
+            // deleting one engine must not take it away from the rest.
+            if (current.sessionToken.isNotBlank()) {
+                value.put("session_token", current.sessionToken)
+            }
             val request = Request.Builder()
                 .url("${api.trimEnd('/')}/repos/$repo/actions/variables/AIXODIA_RENDEZVOUS")
                 .header("Accept", "application/vnd.github+json")
                 .header("Authorization", "Bearer $token")
-                .patch(JSONObject().put("value", value).toString().toRequestBody("application/json".toMediaType()))
+                .patch(JSONObject().put("value", value.toString()).toString().toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(request).execute().use { response ->
                 if (response.code !in 200..299) {

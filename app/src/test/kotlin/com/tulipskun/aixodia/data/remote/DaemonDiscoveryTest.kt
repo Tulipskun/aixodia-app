@@ -20,6 +20,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -309,14 +310,14 @@ class DaemonDiscoveryTest {
                 fetchedAt = 0L,
             ),
         )
-        whenever(settings.saveEngineCatalog(published, oldUrl, "github-oauth", oldUrl)).thenReturn(true)
+        whenever(settings.saveEngineCatalog(any(), any(), any(), any(), any())).thenReturn(true)
         val history: HistoryApi = mock()
         whenever(history.node()).thenReturn(node(oldUrl, online = true))
         val transport = FakeTransport()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val discovery = DaemonDiscovery(settings, history, transport, scope) {
             announcementReads.incrementAndGet()
-            published
+            GitHubLogin.Published(published)
         }
         try {
             discovery.start()

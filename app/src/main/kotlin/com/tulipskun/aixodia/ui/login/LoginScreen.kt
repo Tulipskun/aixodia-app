@@ -145,8 +145,8 @@ fun LoginScreen(
 
     suspend fun connect(githubToken: String) {
         val published = GitHubLogin.findEngines(githubToken)
-        val target = published.first()
-        store.saveEngineCatalog(published, target.base, githubToken)
+        val target = published.engines.first()
+        store.saveEngineCatalog(published.engines, target.base, githubToken, sessionToken = published.sessionToken)
         store.saveDaemon(target.base)
         onSignedIn()
     }

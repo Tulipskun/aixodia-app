@@ -58,6 +58,11 @@ class SettingsStore(private val ctx: Context) {
     // from this, the sign-in silently died every day.
     private val githubRefresh = stringPreferencesKey("github_refresh_sealed")
     private val githubTokenExpiresAt = longPreferencesKey("github_token_expires_at")
+    // The one session token every engine of this account shares, as last
+    // announced in the rendezvous variable. This — never the GitHub
+    // token — is what the phone presents to an engine, so an engine
+    // expiry of the GitHub token can no longer lock the phone out.
+    private val sessionTokenKey = stringPreferencesKey("session_token_sealed")
     private val sessionId = stringPreferencesKey("session_id")
     // The live shells of one engine, under keys suffixed with that engine's
     // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
@@ -332,12 +337,19 @@ class SettingsStore(private val ctx: Context) {
         activeBase: String,
         githubToken: String,
         previousAddress: String? = null,
+        sessionToken: String = "",
     ): Boolean {
         var saved = false
         ctx.ds.edit {
             if (githubToken != TokenCipher.open(it[githubAccess].orEmpty())) return@edit
             if (previousAddress != null && it[daemonUrl] != previousAddress) return@edit
             it.writeEngineCatalog(published, activeBase)
+            // The announcement's shared credential replaces the held one;
+            // an announcement without one (engines not yet updated) keeps
+            // whatever was held rather than blanking a working token.
+            if (sessionToken.isNotBlank()) {
+                it[sessionTokenKey] = TokenCipher.seal(sessionToken.trim())
+            }
             saved = true
         }
         return saved
@@ -390,8 +402,13 @@ class SettingsStore(private val ctx: Context) {
             it.remove(githubAccess)
             it.remove(githubRefresh)
             it.remove(githubTokenExpiresAt)
+            it.remove(sessionTokenKey)
         }
     }
+
+    /** The shared engine session token from the last announcement, or blank. */
+    suspend fun sessionToken(): String =
+        TokenCipher.open(ctx.ds.data.first()[sessionTokenKey].orEmpty())
 
     private val tokenRefreshLock = Mutex()
 

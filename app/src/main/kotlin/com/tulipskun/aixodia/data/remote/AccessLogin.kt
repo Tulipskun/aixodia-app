@@ -3,22 +3,23 @@ package com.tulipskun.aixodia.data.remote
 import com.tulipskun.aixodia.SettingsStore
 
 /**
- * Supplies the engine credential for a request: the GitHub token this phone
- * signed in with.
+ * Supplies the engine credential for a request: the shared session token
+ * the account's engines publish in the rendezvous announcement.
  *
- * Every engine the account owns accepts that same token directly — it
- * verifies it against GitHub once and then accepts it like a session — so
- * there is no per-engine exchange and no second credential to store,
- * expire, or pick between. The blank case is the sign-in gate not having
+ * That token — not the phone's GitHub token — is what an engine accepts,
+ * so the GitHub credential never leaves the phone toward a machine, and
+ * its eight-hour expiry can no longer lock the phone out of its own
+ * engines. The blank case is an announcement that has not carried a
+ * token yet (engines not yet updated), and the sign-in gate not having
  * been passed.
  */
 class ClientToken {
     suspend fun get(settings: SettingsStore): String {
         val fixed = fixedValue
         if (fixed != null) return fixed
-        val github = runCatching { settings.githubToken() }.getOrNull().orEmpty()
-        require(github.isNotBlank()) { "Sign in to AIxodia to continue" }
-        return github
+        val session = runCatching { settings.sessionToken() }.getOrNull().orEmpty()
+        require(session.isNotBlank()) { "Sign in to AIxodia to continue" }
+        return session
     }
 
     fun reset() = Unit
