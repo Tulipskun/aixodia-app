@@ -115,9 +115,7 @@ class DaemonDiscovery(
             val githubToken = settings.githubToken()
             if (githubToken.isNotBlank()) {
                 val published = findEngines(githubToken)
-                // An engine this phone forgot stays forgotten: it is neither
-                // listed nor fallen back to as the target.
-                val visible = published.filter { it.base !in settings.removedEngineBases() }
+                val visible = published
                 if (visible.isEmpty()) {
                     report(DiscoveryPhase.IDLE, tunnelUrl = current.daemonUrl)
                     return

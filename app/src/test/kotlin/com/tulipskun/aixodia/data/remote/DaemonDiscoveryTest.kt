@@ -253,7 +253,6 @@ class DaemonDiscoveryTest {
             )
             whenever(settings.isConfigured()).thenReturn(true)
             whenever(settings.githubToken()).thenReturn("github-oauth")
-            whenever(settings.removedEngineBases()).thenReturn(emptySet())
             whenever(settings.engineSnapshot()).thenReturn(
                 SettingsStore.EngineSnapshot(
                     json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
@@ -303,7 +302,6 @@ class DaemonDiscoveryTest {
         )
         whenever(settings.isConfigured()).thenReturn(true)
         whenever(settings.githubToken()).thenReturn("github-oauth")
-        whenever(settings.removedEngineBases()).thenReturn(emptySet())
         whenever(settings.engineSnapshot()).thenReturn(
             SettingsStore.EngineSnapshot(
                 json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
@@ -339,50 +337,6 @@ class DaemonDiscoveryTest {
             scope.cancel()
         }
     } }
-
-    @Test
-    fun `an engine this phone forgot is not rediscovered as the new address`() = runBlocking {
-        // The forgotten engine still publishes itself, so it is still in the
-        // announcement: discovery must skip it as a target and keep it out of
-        // the catalog it saves, or deleting it would only last until the
-        // next poll.
-        MockWebServer().use { server ->
-            server.start()
-            val oldUrl = "https://old-tunnel.example.com"
-            val newUrl = server.url("/").toString().trimEnd('/')
-            val forgotten = GitHubLogin.Rendezvous(oldUrl, "work-1")
-            val replacement = GitHubLogin.Rendezvous(newUrl, "work-2")
-            val settings: SettingsStore = mock()
-            whenever(settings.current()).thenReturn(
-                ConnConfig(oldUrl, oldUrl, "", sessionId = "s"),
-            )
-            whenever(settings.isConfigured()).thenReturn(true)
-            whenever(settings.githubToken()).thenReturn("github-oauth")
-            whenever(settings.removedEngineBases()).thenReturn(setOf(oldUrl))
-            whenever(settings.engineSnapshot()).thenReturn(
-                SettingsStore.EngineSnapshot(
-                    json = """{"engines":[{"id":"$oldUrl","name":"work-1","url":"$oldUrl","online":true}]}""",
-                    activeId = oldUrl,
-                    fetchedAt = 0L,
-                ),
-            )
-            val history: HistoryApi = mock()
-            whenever(history.node()).thenReturn(null)
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val transport = FakeTransport()
-            val discovery = DaemonDiscovery(settings, history, transport, scope) {
-                listOf(forgotten, replacement)
-            }
-            try {
-                discovery.start()
-                assertTrue("the replacement was announced", awaitUntil { discovery.state.value.tunnelUrl == newUrl })
-                verify(settings).saveDaemon(newUrl)
-                assertEquals(1, transport.reconnects)
-            } finally {
-                scope.cancel()
-            }
-        }
-    }
 
     private suspend fun awaitUntil(millis: Long = 3_000, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + millis

@@ -4,12 +4,12 @@ package com.tulipskun.aixodia.data.remote
  * What deleting an engine came to.
  *
  * A delete takes the engine's entry out of the published rendezvous and
- * then forgets it on this phone, where the forgetting is remembered
- * across catalog refreshes. Both halves must land: if the entry cannot
- * be taken out of the announcement, the answer is [Failed], nothing was
- * forgotten, and the reason is shown. A machine that is still running
- * publishes itself again at its next start, so it may return to the
- * announcement later; a destroyed one never does.
+ * then takes it out of this phone's catalog. Both halves must land: if
+ * the entry cannot be taken out of the announcement, the answer is
+ * [Failed], nothing was removed, and the reason is shown. A machine
+ * that is still running publishes itself again at its next start, so it
+ * may return to the announcement later; a destroyed one never does, and
+ * its deletion is permanent. Nothing is hidden locally instead.
  */
 sealed interface EngineDeleteAnswer {
     /** The engine is forgotten on this phone. */

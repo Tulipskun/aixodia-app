@@ -175,11 +175,11 @@ class EngineDirectory(
      * down) the delete fails and nothing is forgotten locally either: the
      * card stays and the reason is shown, rather than a delete that only
      * looks done. A machine that is still running publishes itself again
-     * at its next start or address change, so it can return to the list;
-     * this phone's local forget (see [SettingsStore.removeEngine]) still
-     * keeps it out here. When the deleted engine was the active one, the
-     * phone moves to the next remaining engine through the same pick a
-     * card tap makes.
+     * at its next start or address change, so it returns to the list on
+     * the next refresh; a destroyed one never announces again and stays
+     * deleted. Nothing is merely hidden on this phone. When the deleted
+     * engine was the active one, the phone moves to the next remaining
+     * engine through the same pick a card tap makes.
      */
     suspend fun delete(id: String): EngineDeleteAnswer {
         val entry = catalog().firstOrNull { it.id == id.trim() }
