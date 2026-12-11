@@ -1,5 +1,6 @@
 package com.tulipskun.aixodia.data.remote
 
+import android.util.Log
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.SettingsStore
@@ -11,6 +12,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+
+private const val TAG = "EngineDirectory"
 
 /**
  * Which engines exist, and which one this phone is on.
@@ -162,21 +165,35 @@ class EngineDirectory(
     }
 
     /**
-     * Forgets one engine on this phone.
+     * Forgets one engine on this phone, and takes its entry out of the
+     * published rendezvous.
      *
-     * There is no registry row to delete any more: the list is this phone's
-     * mirror of the rendezvous announcement, and the announcement belongs to
-     * the machines. Deleting therefore forgets the engine locally and
-     * persistently (see [SettingsStore.removeEngine]) — the machine keeps
-     * running and keeps publishing, other phones still find it, and its
-     * address is not taken down. When the forgotten engine was the active
-     * one, the phone moves to the next remaining engine through the same
-     * pick a card tap makes, session exchange included.
+     * The list is this phone's mirror of the rendezvous announcement. The
+     * local forget is persistent (see [SettingsStore.removeEngine]) and
+     * stands on its own; on top of it the entry is removed from the
+     * account's variable, so a machine that is gone for good does not stay
+     * announced forever and every phone stops being offered it. A machine
+     * that is still running publishes itself again at its next start or
+     * address change, so deleting a live engine remains a local forget in
+     * effect. When the unpublish cannot be reached the local forget still
+     * happens and the failure is logged, not shown as a failed delete.
+     * When the forgotten engine was the active one, the phone moves to the
+     * next remaining engine through the same pick a card tap makes.
      */
     suspend fun delete(id: String): EngineDeleteAnswer {
         val entry = catalog().firstOrNull { it.id == id.trim() }
             ?: return EngineDeleteAnswer.Failed("no such engine on this phone")
         val wasActive = settings.currentEngineId() == entry.id
+        val token = settings.githubToken()
+        if (token.isNotBlank()) {
+            try {
+                GitHubLogin.unpublishEngine(token, entry.url)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                Log.w(TAG, "forgot ${entry.id} on this phone; could not unpublish it: ${e.message}")
+            }
+        }
         settings.removeEngine(entry.id)
         if (wasActive) {
             catalog().firstOrNull { it.id != entry.id }?.let { select(it.id) }

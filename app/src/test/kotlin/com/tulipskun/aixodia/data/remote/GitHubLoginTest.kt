@@ -66,6 +66,62 @@ class GitHubLoginTest {
     }
 
     @Test
+    fun unpublishingRewritesTheVariableWithoutThatEngine() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"login":"alice"}"""))
+        server.enqueue(
+            MockResponse().setBody(
+                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"https://dead.example.test\",\"engine\":\"m-dead\"},{\"base\":\"https://live.example.test\",\"engine\":\"m-live\"}]}"}""",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(204))
+
+        val done = GitHubLogin.unpublishEngine(
+            "tok",
+            "https://dead.example.test",
+            server.url("/").toString(),
+        )
+
+        assertTrue(done)
+        // Who the token belongs to, the read, then the rewrite — in that order.
+        assertEquals("/user", server.takeRequest().path)
+        assertEquals(
+            "/repos/alice/aixodia-pair/actions/variables/AIXODIA_RENDEZVOUS",
+            server.takeRequest().path,
+        )
+        val rewrite = server.takeRequest()
+        assertEquals("PATCH", rewrite.method)
+        assertEquals(
+            "/repos/alice/aixodia-pair/actions/variables/AIXODIA_RENDEZVOUS",
+            rewrite.path,
+        )
+        val body = org.json.JSONObject(rewrite.body.readUtf8())
+        val value = org.json.JSONObject(body.getString("value"))
+        val engines = value.getJSONArray("engines")
+        assertEquals(1, engines.length())
+        assertEquals("https://live.example.test", engines.getJSONObject(0).getString("base"))
+        assertEquals("m-live", engines.getJSONObject(0).getString("engine"))
+    }
+
+    @Test
+    fun unpublishingAnAbsentEngineWritesNothing() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"login":"alice"}"""))
+        server.enqueue(
+            MockResponse().setBody(
+                """{"name":"AIXODIA_RENDEZVOUS","value":"{\"engines\":[{\"base\":\"https://live.example.test\",\"engine\":\"m-live\"}]}"}""",
+            ),
+        )
+
+        val done = GitHubLogin.unpublishEngine(
+            "tok",
+            "https://dead.example.test",
+            server.url("/").toString(),
+        )
+
+        assertTrue(done)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
     fun aRepositoryWithoutTheVariableIsNotAnEngine() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"message":"Not Found"}"""))
         assertEquals(emptyList<GitHubLogin.Rendezvous>(), GitHubLogin.rendezvous("tok", "owner/repo", server.url("/").toString()))

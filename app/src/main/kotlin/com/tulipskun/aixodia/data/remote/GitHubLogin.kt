@@ -10,6 +10,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -254,4 +255,49 @@ object GitHubLogin {
         }
         return published
     }
+
+    /**
+     * Takes one engine's entry out of the published rendezvous, keeping
+     * every other engine's entry exactly as read.
+     *
+     * Deleting an engine on the phone used to forget it only locally, so a
+     * machine that is gone for good (destroyed, recreated under a new
+     * instance id) stayed in the variable forever: its own publish is a
+     * read-modify-write that keeps everyone else's entries, and nobody
+     * remained to remove it. A machine that is still running simply
+     * publishes itself again at its next start or address change; the
+     * local forget on the phone that deleted it still applies either way.
+     *
+     * True when the entry is gone afterwards — including when it already
+     * was. A refusal or a network failure is reported to the caller, whose
+     * local forget does not depend on this succeeding.
+     */
+    suspend fun unpublishEngine(token: String, base: String, api: String = API): Boolean =
+        withContext(Dispatchers.IO) {
+            val target = engineBase(base) ?: return@withContext false
+            val repo = rendezvousRepo(whoAmI(token, api))
+            val current = rendezvous(token, repo, api)
+            val remaining = current.filter { it.base != target }.sortedBy { it.engine }
+            if (remaining.size == current.size) return@withContext true
+            val array = JSONArray()
+            for (entry in remaining) {
+                array.put(JSONObject().put("base", entry.base).put("engine", entry.engine))
+            }
+            val value = JSONObject().put("engines", array).toString()
+            val request = Request.Builder()
+                .url("${api.trimEnd('/')}/repos/$repo/actions/variables/AIXODIA_RENDEZVOUS")
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", "Bearer $token")
+                .patch(JSONObject().put("value", value).toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (response.code !in 200..299) {
+                    throw Refused(
+                        "HTTP_${response.code}",
+                        "GitHub could not forget that engine (HTTP ${response.code}).",
+                    )
+                }
+                true
+            }
+        }
 }
