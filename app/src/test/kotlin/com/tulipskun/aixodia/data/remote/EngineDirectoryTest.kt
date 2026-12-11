@@ -68,12 +68,16 @@ class EngineDirectoryTest {
     }
 
     @Test
-    fun `deleting an engine forgets it locally and writes nothing anywhere else`() = runBlocking {
-        // The list is this phone's mirror of the rendezvous announcement:
-        // there is no registry row to delete. The machine keeps publishing;
-        // this phone forgets, and the forgetting is what must stick.
+    fun `deleting an engine unpublishes it and then forgets it locally`() = runBlocking {
+        // The entry leaves the published rendezvous first, so a machine
+        // that is gone for good stops being announced to every phone; the
+        // local forget follows and is what must stick on this one.
         val settings = settings()
-        val answer = EngineDirectory(settings).delete("work-1")
+        whenever(settings.githubToken()).thenReturn("tok")
+        var unpublished: String? = null
+        val directory = EngineDirectory(settings, unpublish = { _, base -> unpublished = base; true })
+        val answer = directory.delete("work-1")
+        assertEquals("https://engine.example.test/work-1", unpublished)
         verify(settings).removeEngine("work-1")
         verify(settings, never()).selectEngine(any(), any())
         assertEquals(EngineDeleteAnswer.Deleted("work-1"), answer)
@@ -82,10 +86,45 @@ class EngineDirectoryTest {
     @Test
     fun `deleting the active engine moves to the next remaining engine`() = runBlocking {
         val settings = settings(activeId = "m-8a7d1192")
-        val answer = EngineDirectory(settings).delete("m-8a7d1192")
+        whenever(settings.githubToken()).thenReturn("tok")
+        val directory = EngineDirectory(settings, unpublish = { _, _ -> true })
+        val answer = directory.delete("m-8a7d1192")
         verify(settings).removeEngine("m-8a7d1192")
         verify(settings).selectEngine("work-1", "https://engine.example.test/work-1")
         assertEquals(EngineDeleteAnswer.Deleted("m-8a7d1192"), answer)
+    }
+
+    @Test
+    fun `a delete that cannot unpublish fails and forgets nothing`() = runBlocking {
+        // No half-done delete: if the entry cannot come out of the
+        // published rendezvous, the card stays and the user is told why,
+        // instead of a delete that only looks done on this phone.
+        val settings = settings()
+        whenever(settings.githubToken()).thenReturn("tok")
+        val directory = EngineDirectory(
+            settings,
+            unpublish = { _, _ -> throw GitHubLogin.Refused("HTTP_403", "GitHub could not forget that engine (HTTP 403).") },
+        )
+        val answer = directory.delete("work-1")
+        verify(settings, never()).removeEngine(any())
+        assertEquals(
+            "Cannot delete: GitHub could not forget that engine (HTTP 403).",
+            answer.headline(),
+        )
+    }
+
+    @Test
+    fun `a delete without a sign-in fails before anything is touched`() = runBlocking {
+        val settings = settings()
+        var called = false
+        val directory = EngineDirectory(settings, unpublish = { _, _ -> called = true; true })
+        val answer = directory.delete("work-1")
+        assertEquals(false, called)
+        verify(settings, never()).removeEngine(any())
+        assertEquals(
+            EngineDeleteAnswer.Failed("sign in with GitHub before deleting an engine"),
+            answer,
+        )
     }
 
     @Test

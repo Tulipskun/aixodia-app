@@ -1,14 +1,15 @@
 package com.tulipskun.aixodia.data.remote
 
 /**
- * What forgetting an engine on this phone came to.
+ * What deleting an engine came to.
  *
- * There is no registry row to delete any more: the list is this phone's
- * mirror of the rendezvous announcement, and the announcement belongs to
- * the machines. A delete therefore forgets locally — the row leaves this
- * phone's catalog and stays gone across catalog refreshes — while the
- * machine itself keeps running, keeps publishing, and stays reachable
- * from every other phone. Nothing here claims an address was taken down.
+ * A delete takes the engine's entry out of the published rendezvous and
+ * then forgets it on this phone, where the forgetting is remembered
+ * across catalog refreshes. Both halves must land: if the entry cannot
+ * be taken out of the announcement, the answer is [Failed], nothing was
+ * forgotten, and the reason is shown. A machine that is still running
+ * publishes itself again at its next start, so it may return to the
+ * announcement later; a destroyed one never does.
  */
 sealed interface EngineDeleteAnswer {
     /** The engine is forgotten on this phone. */

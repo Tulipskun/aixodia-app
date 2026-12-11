@@ -1,6 +1,5 @@
 package com.tulipskun.aixodia.data.remote
 
-import android.util.Log
 import com.tulipskun.aixodia.EngineCatalog
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.SettingsStore
@@ -13,8 +12,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
-private const val TAG = "EngineDirectory"
-
 /**
  * Which engines exist, and which one this phone is on.
  *
@@ -26,6 +23,8 @@ private const val TAG = "EngineDirectory"
 class EngineDirectory(
     private val settings: SettingsStore,
     private val client: OkHttpClient = client(),
+    private val unpublish: suspend (token: String, base: String) -> Boolean =
+        { token, base -> GitHubLogin.unpublishEngine(token, base) },
 ) {
     /** The engines as last stored, without asking anyone. */
     suspend fun catalog(): List<EngineEntry> =
@@ -165,34 +164,40 @@ class EngineDirectory(
     }
 
     /**
-     * Forgets one engine on this phone, and takes its entry out of the
-     * published rendezvous.
+     * Deletes one engine: takes its entry out of the published rendezvous,
+     * then forgets it on this phone.
      *
-     * The list is this phone's mirror of the rendezvous announcement. The
-     * local forget is persistent (see [SettingsStore.removeEngine]) and
-     * stands on its own; on top of it the entry is removed from the
-     * account's variable, so a machine that is gone for good does not stay
-     * announced forever and every phone stops being offered it. A machine
-     * that is still running publishes itself again at its next start or
-     * address change, so deleting a live engine remains a local forget in
-     * effect. When the unpublish cannot be reached the local forget still
-     * happens and the failure is logged, not shown as a failed delete.
-     * When the forgotten engine was the active one, the phone moves to the
-     * next remaining engine through the same pick a card tap makes.
+     * The unpublish comes first and must succeed. A machine that is gone
+     * for good otherwise stays in the variable forever — every engine's
+     * publish is a read-modify-write that keeps the other entries, and
+     * nobody is left to remove a destroyed machine's own. If the entry
+     * cannot be taken out (no sign-in, GitHub refuses, the network is
+     * down) the delete fails and nothing is forgotten locally either: the
+     * card stays and the reason is shown, rather than a delete that only
+     * looks done. A machine that is still running publishes itself again
+     * at its next start or address change, so it can return to the list;
+     * this phone's local forget (see [SettingsStore.removeEngine]) still
+     * keeps it out here. When the deleted engine was the active one, the
+     * phone moves to the next remaining engine through the same pick a
+     * card tap makes.
      */
     suspend fun delete(id: String): EngineDeleteAnswer {
         val entry = catalog().firstOrNull { it.id == id.trim() }
             ?: return EngineDeleteAnswer.Failed("no such engine on this phone")
         val wasActive = settings.currentEngineId() == entry.id
         val token = settings.githubToken()
-        if (token.isNotBlank()) {
-            try {
-                GitHubLogin.unpublishEngine(token, entry.url)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (e: Exception) {
-                Log.w(TAG, "forgot ${entry.id} on this phone; could not unpublish it: ${e.message}")
-            }
+        if (token.isBlank()) {
+            return EngineDeleteAnswer.Failed("sign in with GitHub before deleting an engine")
+        }
+        val unpublished = try {
+            unpublish(token, entry.url)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            return EngineDeleteAnswer.Failed(e.message ?: "could not reach GitHub to delete this engine")
+        }
+        if (!unpublished) {
+            return EngineDeleteAnswer.Failed("could not delete ${entry.id} from the published engines")
         }
         settings.removeEngine(entry.id)
         if (wasActive) {

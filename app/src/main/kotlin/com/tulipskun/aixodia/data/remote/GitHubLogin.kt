@@ -269,8 +269,8 @@ object GitHubLogin {
      * local forget on the phone that deleted it still applies either way.
      *
      * True when the entry is gone afterwards — including when it already
-     * was. A refusal or a network failure is reported to the caller, whose
-     * local forget does not depend on this succeeding.
+     * was. A refusal or a network failure is thrown to the caller, which
+     * must not report the engine deleted unless this succeeded.
      */
     suspend fun unpublishEngine(token: String, base: String, api: String = API): Boolean =
         withContext(Dispatchers.IO) {
