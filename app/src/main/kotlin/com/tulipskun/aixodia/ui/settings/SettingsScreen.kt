@@ -477,6 +477,17 @@ fun SettingsScreen(
                             )
                         },
                     ) { Text("Share last crash log") }
+                    // Temporary: the diagnostic trace shares this file, so show
+                    // it here where it can be read and copied directly.
+                    Text(
+                        crash,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                    )
                 }
             }
             }
