@@ -44,3 +44,28 @@ internal class ProbePlan(
         askedAt.keys.retainAll(known.toSet())
     }
 }
+
+/** Consecutive missed samples after which a card is drawn offline. */
+internal const val OFFLINE_MISSES = 3
+
+/**
+ * The word a card draws, damped against a single missed sample.
+ *
+ * A tunnel hiccup — a slow DNS answer, a loaded machine answering late —
+ * used to flip a healthy card to offline for one sample and straight back,
+ * which reads as the machine dying and reviving every few seconds. The
+ * last measured word stands until the misses pile up to [OFFLINE_MISSES] in
+ * a row; a recovery resets the count at the next answer, so a machine that
+ * really died is drawn down within a few samples and one that merely
+ * blinked never leaves the green.
+ */
+internal fun cardOnline(
+    live: Boolean?,
+    everProbedOk: Boolean,
+    misses: Int,
+    leaseOnline: Boolean,
+): Boolean = when {
+    misses >= OFFLINE_MISSES -> false
+    live == true || everProbedOk -> true
+    else -> leaseOnline
+}

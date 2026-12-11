@@ -202,4 +202,25 @@ class TerminalViewSnapshots {
         write("\u001bc\u001b[?2004hroot@instabox-main:~# ".toByteArray())
     }
 
+    /**
+     * redrawAll is the reconnect path's repaint request. The bitmap cache
+     * answers a draw from the last frame it painted whenever the content
+     * version has not moved, and output that lands while no view is bound
+     * never moves it — so a plain invalidate would redraw the stale frame
+     * and the replayed screen stays invisible until the next keystroke or
+     * output. redrawAll has to move the version itself.
+     */
+    @Test
+    fun redrawAllBumpsTheContentVersionSoTheCacheCannotAnswer() {
+        val view = TerminalView(paparazzi.context)
+        fun version(): Long {
+            val field = TerminalView::class.java.getDeclaredField("contentVersion")
+            field.isAccessible = true
+            return field.getLong(view)
+        }
+        val before = version()
+        view.redrawAll()
+        assertEquals(before + 1, version())
+    }
+
 }

@@ -132,6 +132,7 @@ import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -805,7 +806,14 @@ private suspend fun pumpTabOutput(
             // straight to the view — but a large `cat` no longer blocks a whole
             // frame: the batch is fed in slices and the thread yields between
             // them, so frames land while a build log scrolls.
-            withContext(Dispatchers.Main) {
+            //
+            // The batch is written to the end even if this pump is cancelled
+            // mid-way (a session list change replaces it): the bytes are
+            // already drained out of the channel, so abandoning the rest of
+            // the batch would leave the grid showing the replay's reset with
+            // none of its content — a blank screen until the shell happens
+            // to print again.
+            withContext(NonCancellable + Dispatchers.Main) {
                 var at = 0
                 while (at < batch.size) {
                     val end = minOf(at + WRITE_CHUNK, batch.size)
@@ -817,6 +825,25 @@ private suspend fun pumpTabOutput(
         }
     } finally {
         pump.cancel()
+        // Whatever the collector had already taken off the channel into the
+        // pending buffer still belongs on the grid, in order, before the
+        // replacement pump (if any) starts feeding the next batch.
+        val rest = synchronized(lock) {
+            val b = pending.toByteArray()
+            pending.reset()
+            b
+        }
+        if (rest.isNotEmpty()) {
+            withContext(NonCancellable + Dispatchers.Main) {
+                var at = 0
+                while (at < rest.size) {
+                    val end = minOf(at + WRITE_CHUNK, rest.size)
+                    emulator.write(rest.copyOfRange(at, end))
+                    at = end
+                    if (at < rest.size) yield()
+                }
+            }
+        }
     }
 }
 

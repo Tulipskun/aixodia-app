@@ -213,6 +213,10 @@ fun EnginesScreen(
     // lit the card green is the proof, and asking again only makes the card
     // say "checking…" over it.
     val probedOkAt = remember { mutableStateMapOf<String, Long>() }
+    // Consecutive missed health samples per engine, reset by any answer.
+    // The card's word is damped by this (see cardOnline) so one slow sample
+    // does not blink a healthy machine offline and back.
+    val misses = remember { mutableStateMapOf<String, Int>() }
 
     suspend fun reload() {
         loading.value = true
@@ -267,6 +271,9 @@ fun EnginesScreen(
                             if (health != null) {
                                 readings.record(engine.id, health)
                                 probedOkAt[engine.id] = System.currentTimeMillis()
+                                misses.remove(engine.id)
+                            } else {
+                                misses[engine.id] = (misses[engine.id] ?: 0) + 1
                             }
                         }
                     }.awaitAll()
@@ -430,7 +437,12 @@ fun EnginesScreen(
                  items(snapshot.engines, key = { it.id }) { engine ->
                     EngineCard(
                         engine = engine,
-                        online = live[engine.id] ?: engine.online,
+                        online = cardOnline(
+                            live = live[engine.id],
+                            everProbedOk = probedOkAt.containsKey(engine.id),
+                            misses = misses[engine.id] ?: 0,
+                            leaseOnline = engine.online,
+                        ),
                         busy = message.value == engine.id,
                         readings = windows[engine.id],
                         onOpen = { pane ->
@@ -454,6 +466,7 @@ fun EnginesScreen(
                                     message.value = ""
                                     if (probe.ok) {
                                         probedOkAt[engine.id] = System.currentTimeMillis()
+                                        misses.remove(engine.id)
                                         engines.select(engine.id)
                                         onOpen(engine, probe, pane)
                                     } else {

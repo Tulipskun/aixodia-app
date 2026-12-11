@@ -55,4 +55,19 @@ class ProbePlanTest {
         assertFalse(plan.due("b", online = false, tick = 1))
         assertTrue(plan.due("a", online = null, tick = 1))
     }
+
+    @Test
+    fun the_card_word_is_damped_against_one_missed_sample() {
+        // Never sampled: the registry lease is the word, as before.
+        assertTrue(cardOnline(live = null, everProbedOk = false, misses = 0, leaseOnline = true))
+        assertFalse(cardOnline(live = null, everProbedOk = false, misses = 0, leaseOnline = false))
+        // Answered before, one slow sample: still up — the blink this exists
+        // to hide.
+        assertTrue(cardOnline(live = false, everProbedOk = true, misses = 1, leaseOnline = true))
+        assertTrue(cardOnline(live = false, everProbedOk = true, misses = 2, leaseOnline = true))
+        // Three in a row is a death, not a hiccup.
+        assertFalse(cardOnline(live = false, everProbedOk = true, misses = OFFLINE_MISSES, leaseOnline = true))
+        // A fresh answer resets the count wherever it lands.
+        assertTrue(cardOnline(live = true, everProbedOk = true, misses = 0, leaseOnline = false))
+    }
 }
