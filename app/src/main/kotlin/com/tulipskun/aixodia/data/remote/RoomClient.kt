@@ -684,7 +684,12 @@ class RoomClient internal constructor(
                     logRoom("udp recv failed: ${err.message}")
                     continue
                 }
-                if (endpoint == null || packet.address != endpoint.address || packet.port != endpoint.port) continue
+                // Source PORT deliberately not matched to the published
+                // endpoint: the engine NAT's mapping for us can differ
+                // per destination, so its spray arrives from a different
+                // port than the announced one. The IP must match; the
+                // AEAD decryption below is the authentication.
+                if (endpoint == null || packet.address != endpoint.address) continue
                 val (kind, payload) = udpOpen(packet.data, packet.length) ?: continue
                 udpLastRxAt = now()
                 if (!udpProvedFlag) {
