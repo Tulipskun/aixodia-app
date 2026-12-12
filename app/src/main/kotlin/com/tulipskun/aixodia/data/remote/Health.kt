@@ -44,17 +44,32 @@ data class Health(
         fun parse(json: String): Health? {
             val body = runCatching { JSONObject(json) }.getOrNull() ?: return null
             if (!body.has("ok")) return null
+            // Engines before the flat fields nest the same readings under
+            // "metrics", with used/total byte counts instead of percents.
+            // Read those too, deriving the shares, so a not-yet-updated
+            // engine still fills its card instead of drawing dashes.
+            val metrics = body.optJSONObject("metrics")
+            val memoryUsed = body.bytes("memory_used_bytes") ?: metrics?.bytes("memory_used")
+            val memoryTotal = body.bytes("memory_total_bytes") ?: metrics?.bytes("memory_total")
+            val diskUsed = body.bytes("disk_used_bytes") ?: metrics?.bytes("disk_used")
+            val diskTotal = body.bytes("disk_total_bytes") ?: metrics?.bytes("disk_total")
             return Health(
-                cpuPercent = body.percent("cpu_percent"),
-                cpuCores = body.number("cpu_cores")?.takeIf { it > 0.0 },
-                memoryPercent = body.percent("memory_percent"),
-                memoryUsedBytes = body.bytes("memory_used_bytes"),
-                memoryTotalBytes = body.bytes("memory_total_bytes"),
-                diskPercent = body.percent("disk_percent"),
-                diskUsedBytes = body.bytes("disk_used_bytes"),
-                diskTotalBytes = body.bytes("disk_total_bytes"),
+                cpuPercent = body.percent("cpu_percent") ?: metrics?.percent("cpu_percent"),
+                cpuCores = body.number("cpu_cores")?.takeIf { it > 0.0 }
+                    ?: metrics?.number("cpu_cores")?.takeIf { it > 0.0 },
+                memoryPercent = body.percent("memory_percent") ?: percentOf(memoryUsed, memoryTotal),
+                memoryUsedBytes = memoryUsed,
+                memoryTotalBytes = memoryTotal,
+                diskPercent = body.percent("disk_percent") ?: percentOf(diskUsed, diskTotal),
+                diskUsedBytes = diskUsed,
+                diskTotalBytes = diskTotal,
                 uptimeSeconds = body.number("uptime_seconds"),
             )
+        }
+
+        private fun percentOf(used: Long?, total: Long?): Double? {
+            if (used == null || total == null || total <= 0L) return null
+            return (used.toDouble() / total.toDouble() * 100.0).coerceIn(0.0, 100.0)
         }
 
         private fun JSONObject.number(name: String): Double? {

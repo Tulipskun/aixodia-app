@@ -35,6 +35,22 @@ class HealthTest {
     }
 
     @Test
+    fun `a nested metrics reply fills the card with derived percents`() {
+        val health = Health.parse(
+            """{"ok":true,"instance":"m-1","started":1700000000,"uptime":"1h1m1s","metrics":{"memory_used":4294967296,"memory_total":8589934592,"cpu_percent":20.0,"disk_used":107374182400,"disk_total":214748364800,"io_read_bytes":1,"io_write_bytes":2}}""",
+        )
+        assertEquals(20.0, health?.cpuPercent!!, 0.001)
+        assertEquals(50.0, health?.memoryPercent!!, 0.001)
+        assertEquals(4_294_967_296L, health?.memoryUsedBytes)
+        assertEquals(8_589_934_592L, health?.memoryTotalBytes)
+        assertEquals(50.0, health?.diskPercent!!, 0.001)
+        assertEquals(107_374_182_400L, health?.diskUsedBytes)
+        assertEquals(214_748_364_800L, health?.diskTotalBytes)
+        assertNull(health?.cpuCores)
+        assertEquals(false, health?.isEmpty)
+    }
+
+    @Test
     fun `a host that cannot read its own metrics leaves them out`() {
         val health = Health.parse("""{"ok":true,"instance":"m-8a7d1192","cpu_percent":null}""")
         assertNull(health?.cpuPercent)
