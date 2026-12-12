@@ -6,6 +6,9 @@ import com.tulipskun.aixodia.SettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -26,6 +29,10 @@ class EngineDirectory(
     private val unpublish: suspend (token: String, base: String) -> Boolean =
         { token, base -> GitHubLogin.unpublishEngine(token, base) },
 ) {
+    private val _healthRttMs = MutableStateFlow<Map<String, Long>>(emptyMap())
+
+    /** Last successful health round-trip per engine base URL, for debug display. */
+    val healthRttMs: StateFlow<Map<String, Long>> = _healthRttMs.asStateFlow()
     /** The engines as last stored, without asking anyone. */
     suspend fun catalog(): List<EngineEntry> =
         EngineCatalog.parse(settings.engineSnapshot().json)
@@ -138,11 +145,14 @@ class EngineDirectory(
         val request = Request.Builder().url("$base/healthz")
             .header("Accept", "application/json")
             .get().build()
+        val startedNs = System.nanoTime()
         try {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@withContext Check(null, "HTTP ${response.code}")
                 val health = Health.parse(response.body?.string().orEmpty())
                     ?: return@withContext Check(null, "not an engine")
+                val rttMs = (System.nanoTime() - startedNs) / 1_000_000
+                _healthRttMs.value = _healthRttMs.value + (base to rttMs)
                 Check(health, "")
             }
         } catch (e: CancellationException) {

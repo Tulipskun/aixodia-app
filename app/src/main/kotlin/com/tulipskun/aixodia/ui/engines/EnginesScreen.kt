@@ -10,22 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
-import kotlin.math.roundToInt
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
@@ -111,7 +96,6 @@ import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.tulipskun.aixodia.data.remote.FetchReport
 import com.tulipskun.aixodia.data.remote.RoomChannel
 import kotlinx.coroutines.flow.StateFlow
 import androidx.lifecycle.repeatOnLifecycle
@@ -175,10 +159,7 @@ fun EnginesScreen(
     onOpenDroidime: () -> Unit,
     onOpenBackup: () -> Unit,
     onRefresh: () -> Unit,
-    fetchReport: StateFlow<FetchReport?>,
-    debugMode: kotlinx.coroutines.flow.Flow<Boolean>,
     directChannels: StateFlow<Set<String>>,
-    iceStates: StateFlow<Map<String, String>>,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -199,10 +180,7 @@ fun EnginesScreen(
     val renameEngine = remember { mutableStateOf<EngineEntry?>(null) }
     val renameText = remember { mutableStateOf("") }
     val deleteEngine = remember { mutableStateOf<EngineEntry?>(null) }
-    val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
-    val debugOn by debugMode.collectAsStateWithLifecycle(initialValue = true)
     val directNow by directChannels.collectAsStateWithLifecycle(initialValue = emptySet())
-    val iceNow by iceStates.collectAsStateWithLifecycle(initialValue = emptyMap())
 
     fun openMenu(engine: EngineEntry) {
         menuNote.value = ""
@@ -247,8 +225,6 @@ fun EnginesScreen(
     // The card's word is damped by this (see cardOnline) so one slow sample
     // does not blink a healthy machine offline and back.
     val misses = remember { mutableStateMapOf<String, Int>() }
-    // Last successful health round-trip per engine, for the debug dialog.
-    val healthRttMs = remember { mutableStateMapOf<String, Long>() }
 
     suspend fun reload() {
         loading.value = true
@@ -310,11 +286,7 @@ fun EnginesScreen(
                 coroutineScope {
                     due.map { engine ->
                         async {
-                            val startedNs = System.nanoTime()
                             val health = engines.health(engine.url)
-                            if (health != null) {
-                                healthRttMs[engine.id] = (System.nanoTime() - startedNs) / 1_000_000
-                            }
                             live[engine.id] = health != null
                             if (health != null) {
                                 readings.record(engine.id, health)
@@ -665,162 +637,6 @@ fun EnginesScreen(
         )
     }
 
-    // Floating debug menu: always-present mini state, expandable to the
-    // full last-fetch report. Drag its header (or the collapsed bubble) to
-    // move it; it starts at the top-right, clear of the refresh action.
-    if (debugOn) {
-        val expandedState = remember { mutableStateOf(false) }
-        val dragXState = remember { mutableFloatStateOf(0f) }
-        val dragYState = remember { mutableFloatStateOf(0f) }
-        val density = LocalDensity.current
-        val configuration = LocalConfiguration.current
-        val screenWPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }
-        val screenHPx = with(density) { configuration.screenHeightDp.dp.roundToPx() }
-        val clipboard = LocalClipboardManager.current
-        val report = lastFetch
-        val transportLine = "Transport now: " + RoomChannel.entries.joinToString(", ") { channel ->
-            "${channel.label}=" + if (channel.label in directNow) "P2P" else "WSS"
-        }
-        val iceLine = "Phone ICE: " + if (iceNow.isEmpty()) {
-            "none yet"
-        } else {
-            iceNow.entries.joinToString(", ") { (label, state) -> "$label: $state" }
-        }
-        val reportText = if (report == null) {
-            "No fetch yet — waiting for discovery…\n$transportLine\n$iceLine"
-        } else {
-            val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                .format(java.util.Date(report.atEpochSec * 1000))
-            buildString {
-                append("Fetched: ").append(whenText).append("\n")
-                append("Result: ").append(if (report.ok) "OK" else "FAILED").append("\n")
-                append("HTTP: ").append(report.httpStatus).append("\n")
-                append("Variable present: ").append(if (report.variablePresent) "yes" else "no").append("\n")
-                if (report.engines.isEmpty()) {
-                    append("Engines: none\n")
-                } else {
-                    append("Engines:\n")
-                    report.engines.forEach { append("• ").append(it).append("\n") }
-                }
-                append("Session token: ")
-                if (report.sessionTokenPresent) {
-                    append("present (sha256 ").append(report.sessionTokenHash12).append(")\n")
-                } else {
-                    append("ABSENT\n")
-                }
-                append("Catalog saved: ").append(if (report.savedToCatalog) "yes" else "no").append("\n")
-                append(transportLine).append("\n")
-                append(iceLine).append("\n")
-                append("Health RTT:\n")
-                snapshot.engines.forEach { entry ->
-                    append("• ").append(entry.name).append(": ")
-                    append(healthRttMs[entry.id]?.let { "$it ms" } ?: "—").append("\n")
-                }
-                if (report.movedTo.isNotBlank()) {
-                    append("Active moved to: ").append(report.movedTo).append("\n")
-                }
-                if (report.error.isNotBlank()) {
-                    append("Error: ").append(report.error)
-                }
-            }
-        }
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .offset { IntOffset(dragXState.floatValue.roundToInt(), dragYState.floatValue.roundToInt()) }
-                .padding(end = 12.dp, top = 8.dp),
-        ) {
-            if (expandedState.value) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = MaterialTheme.shapes.medium,
-                    border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
-                    modifier = Modifier.width(300.dp),
-                ) {
-                    Column {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .pointerInput(Unit) {
-                                    detectDragGestures { change, amount ->
-                                        change.consume()
-                                        dragXState.floatValue = (dragXState.floatValue + amount.x).coerceIn(-screenWPx.toFloat(), 0f)
-                                        dragYState.floatValue = (dragYState.floatValue + amount.y).coerceIn(0f, screenHPx.toFloat())
-                                    }
-                                }
-                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                        ) {
-                            Text(
-                                "Debug",
-                                style = MaterialTheme.typography.labelLarge,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = { expandedState.value = false }) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Collapse debug menu",
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 340.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    reportText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
-                            TextButton(
-                                onClick = { clipboard.setText(AnnotatedString(reportText)) },
-                            ) { Text("Copy") }
-                            TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
-                        }
-                    }
-                }
-            } else {
-                Box(
-                    Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .border(1.dp, MaterialTheme.aixodia.line, CircleShape)
-                        .pointerInput(Unit) {
-                            detectDragGestures(
-                                onDragStart = { },
-                                onDragEnd = { },
-                                onDragCancel = { },
-                            ) { change, amount ->
-                                change.consume()
-                                dragXState.floatValue = (dragXState.floatValue + amount.x).coerceIn(-screenWPx.toFloat(), 0f)
-                                dragYState.floatValue = (dragYState.floatValue + amount.y).coerceIn(0f, screenHPx.toFloat())
-                            }
-                        }
-                        .clickable { expandedState.value = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Default.BugReport,
-                        contentDescription = "Open debug menu",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-        }
-    }
     }
 }
 

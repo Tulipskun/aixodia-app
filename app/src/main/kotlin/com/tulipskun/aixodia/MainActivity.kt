@@ -21,6 +21,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.tulipskun.aixodia.data.remote.EngineDirectory
+import com.tulipskun.aixodia.ui.display.FloatingDebugMenu
+import com.tulipskun.aixodia.ui.display.debugSections
 import com.tulipskun.aixodia.ui.login.LoginScreen
 import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
@@ -106,10 +109,7 @@ class MainActivity : ComponentActivity() {
                             onOpenDroidime = { nav.open(Place.Droidime) },
                             onOpenBackup = { nav.open(Place.Backup) },
                             onRefresh = c.discovery::refreshNow,
-                            fetchReport = c.discovery.fetchReport,
-                            debugMode = c.settings.debugModeFlow,
                             directChannels = c.room.directChannels,
-                            iceStates = c.room.iceStates,
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
@@ -161,6 +161,34 @@ class MainActivity : ComponentActivity() {
                             discovery = c.discovery,
                             engines = c.engines,
                         )
+                    }
+                    if (resolved) {
+                        val debugOn by c.settings.debugModeFlow
+                            .collectAsStateWithLifecycle(initialValue = true)
+                        if (debugOn) {
+                            val report by c.discovery.fetchReport
+                                .collectAsStateWithLifecycle(initialValue = null)
+                            val directNow by c.room.directChannels
+                                .collectAsStateWithLifecycle(initialValue = emptySet())
+                            val iceNow by c.room.iceStates
+                                .collectAsStateWithLifecycle(initialValue = emptyMap())
+                            val snapshots = remember(c.engines) { c.engines.observeSnapshot() }
+                            val engineSnap by snapshots.collectAsStateWithLifecycle(
+                                EngineDirectory.Snapshot(emptyList(), "", 0),
+                            )
+                            val healthRtts by c.engines.healthRttMs
+                                .collectAsStateWithLifecycle(initialValue = emptyMap())
+                            FloatingDebugMenu(
+                                sections = debugSections(
+                                    report = report,
+                                    directChannels = directNow,
+                                    iceStates = iceNow,
+                                    engines = engineSnap.engines,
+                                    healthRttMs = healthRtts,
+                                ),
+                                onRefreshAgain = { c.discovery.refreshNow() },
+                            )
+                        }
                     }
                 }
             }

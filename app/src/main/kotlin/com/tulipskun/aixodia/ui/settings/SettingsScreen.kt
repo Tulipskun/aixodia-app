@@ -302,7 +302,7 @@ fun SettingsScreen(
                 val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
                 SectionCard(
                     "Debug",
-                    "Floating panel on the Engines page with the last announcement fetch, transport and health round-trips.",
+                    "Floating panel on every screen with the last announcement fetch, transport and health round-trips.",
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
