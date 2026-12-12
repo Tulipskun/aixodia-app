@@ -664,6 +664,23 @@ class RoomClient internal constructor(
             }
         }
 
+        private fun parseXorMapped(data: ByteArray, length: Int): String? {
+            var off = 20
+            while (off + 4 <= length) {
+                val type = ((data[off].toInt() and 0xFF) shl 8) or (data[off + 1].toInt() and 0xFF)
+                val len = ((data[off + 2].toInt() and 0xFF) shl 8) or (data[off + 3].toInt() and 0xFF)
+                val body = off + 4
+                if (type == 0x0020 && len >= 8 && body + 8 <= length && (data[body + 1].toInt() and 0xFF) == 1) {
+                    val xport = ((data[body + 2].toInt() and 0xFF) shl 8) or (data[body + 3].toInt() and 0xFF)
+                    val port = xport xor 0x2112
+                    val ip = ByteArray(4) { i -> (data[body + 4 + i].toInt() xor (0x2112A442 ushr (24 - 8 * i))).toByte() }
+                    return "${InetAddress.getByAddress(ip).hostAddress}:$port"
+                }
+                off += 4 + len + ((4 - len % 4) % 4)
+            }
+            return null
+        }
+
         private fun udpSendTo(addr: InetSocketAddress, kind: Byte, payload: ByteArray) {
             val datagram = udpSeal(kind, payload) ?: return
             try {
@@ -710,6 +727,34 @@ class RoomClient internal constructor(
             val frags = HashMap<Int, UdpFrag>()
             var nextHelloAt = 0L
             val helloPayload = ByteArray(8).also { udpRandom.nextBytes(it) }
+            // STUN from this very socket: our mapped endpoint is what the
+            // engine must prime (guessing ports only works by luck), so
+            // report it over the room socket before entering the loop.
+            try {
+                val txn = ByteArray(12).also { udpRandom.nextBytes(it) }
+                val request = ByteArray(20)
+                request[1] = 1
+                request[4] = 0x21
+                request[5] = 0x12
+                request[6] = 0xA4.toByte()
+                request[7] = 0x42.toByte()
+                txn.copyInto(request, 8)
+                val server = InetSocketAddress(InetAddress.getByName("stun.l.google.com"), 19302)
+                socket.soTimeout = 1_500
+                socket.send(DatagramPacket(request, request.size, server))
+                val buf = ByteArray(2048)
+                val response = DatagramPacket(buf, buf.size)
+                socket.receive(response)
+                socket.soTimeout = 200
+                val mapped = parseXorMapped(buf, response.length)
+                if (mapped != null) {
+                    logRoom("udp peer srflx $mapped")
+                    sendControl(JSONObject().put("type", "udp_peer").put("ch", "rpc").put("addr", mapped))
+                }
+            } catch (err: Exception) {
+                if (!socket.isClosed) logRoom("udp peer stun failed: ${err.message}")
+                try { socket.soTimeout = 200 } catch (_: Exception) {}
+            }
             while (!socket.isClosed) {
               try {
                 val endpoint = udpEndpoint
