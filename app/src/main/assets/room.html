@@ -29,6 +29,38 @@ function send(peer, message) {
     peer.dc.send(message);
 }
 
+// A symmetric NAT hands us a different external port per destination,
+// so the srflx candidate learned via STUN is not the port the peer can
+// reach — but allocations are usually near-sequential, and checking the
+// neighbourhood (the same birthday-style spray a mesh VPN does) lands
+// on the live mapping often enough to matter. Bounded to ±512 ports of
+// each received srflx candidate, nearest first.
+async function addRemote(peer, candidate) {
+    await peer.pc.addIceCandidate(candidate);
+    const parts = (candidate.candidate || '').trim().split(/\s+/);
+    if (parts.length < 8 || parts[6] !== 'typ' || parts[7] !== 'srflx') return;
+    const basePort = parseInt(parts[5], 10);
+    const basePrio = parseInt(parts[3], 10) || 1;
+    if (!basePort) return;
+    for (let r = 1; r <= 512; r++) {
+        for (const d of [r, -r]) {
+            const p = basePort + d;
+            if (p < 1 || p > 65535) continue;
+            const guessParts = parts.slice();
+            guessParts[0] = parts[0] + 'p' + p;
+            guessParts[3] = String(Math.max(1, basePrio - r * 1000));
+            guessParts[5] = String(p);
+            try {
+                await peer.pc.addIceCandidate({
+                    candidate: guessParts.join(' '),
+                    sdpMid: candidate.sdpMid,
+                    sdpMLineIndex: candidate.sdpMLineIndex,
+                });
+            } catch (e) {}
+        }
+    }
+}
+
 function probe(peer) {
     if (peer.awaitingEcho) {
         if (performance.now() - peer.sentAt >= 6000) stop(peer, true);
@@ -134,10 +166,10 @@ window.room = command => {
             if (peers.get(ch) !== peer) return;
             if (type === 'answer') {
                 await peer.pc.setRemoteDescription({type: 'answer', sdp: command.sdp});
-                for (const candidate of peer.remote) await peer.pc.addIceCandidate(candidate);
+                for (const candidate of peer.remote) await addRemote(peer, candidate);
                 peer.remote.length = 0;
             } else if (type === 'ice') {
-                if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(command.candidate);
+                if (peer.pc.remoteDescription) await addRemote(peer, command.candidate);
                 else peer.remote.push(command.candidate);
             }
         }).catch(() => stop(peer, true));

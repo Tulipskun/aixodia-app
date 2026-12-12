@@ -30,7 +30,7 @@ import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 
 private const val CONNECT_TIMEOUT = 20_000L
-private const val DIAL_TIMEOUT = 20_000L
+private const val DIAL_TIMEOUT = 60_000L
 private const val PROBE_TIMEOUT = 7_000L
 private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
