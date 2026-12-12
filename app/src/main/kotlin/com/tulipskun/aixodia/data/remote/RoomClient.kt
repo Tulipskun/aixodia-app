@@ -3,6 +3,15 @@ package com.tulipskun.aixodia.data.remote
 import android.content.Context
 import android.util.Log
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import java.net.SocketTimeoutException
 import java.util.TreeMap
 import java.util.concurrent.TimeUnit
@@ -28,6 +37,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 
 private const val CONNECT_TIMEOUT = 20_000L
@@ -229,6 +239,17 @@ class RoomClient internal constructor(
         private var peerGeneration = 0
         private var preOfferFailures = 0
         private var lastStartError: String? = null
+
+        // Direct UDP transport (magicsock-lite): one socket for all
+        // channels, keyed from the session token. The engine's fixed
+        // port is announced over the room socket; we HELLO it, it
+        // learns our address from the packet source, and traffic flows
+        // there ahead of WebRTC and the WebSocket.
+        private var udpSocket: DatagramSocket? = null
+        @Volatile private var udpEndpoint: InetSocketAddress? = null
+        @Volatile private var udpLastRxAt: Long = 0
+        @Volatile private var udpProvedFlag: Boolean = false
+        private val udpRandom = SecureRandom()
         private val startedAt = now()
 
         fun start() {
@@ -261,6 +282,10 @@ class RoomClient internal constructor(
             hello.completeExceptionally(error)
             peer?.close()
             peer = null
+            udpSocket?.close()
+            udpSocket = null
+            udpLastRxAt = 0
+            udpProvedFlag = false
             links.forEach { link ->
                 link.streams.values.forEach { it.incoming.close(error) }
                 link.streams.clear()
@@ -420,7 +445,7 @@ class RoomClient internal constructor(
             // resolving a link for them used to throw before the type
             // dispatch could ignore them.
             if (message.getString("type") == "udp_endpoint") {
-                logRoom("udp endpoint ${message.optString("addr")}")
+                startUdp(message.optString("addr"))
                 return
             }
             val link = link(message)
@@ -461,6 +486,9 @@ class RoomClient internal constructor(
             val seq = ++link.sent
             val packet = RoomPacket(link.channel, seq, stream, kind, bytes).encode()
             link.pending[seq] = packet
+            if (udpActive() && sendUdpPacket(packet)) {
+                return
+            }
             val winner = link.winner?.takeIf { it.provedAt != null }
             if (winner != null) {
                 val direct = control("packet", link).put("attempt", winner.wireId).put("bytes", packet.base64())
@@ -539,10 +567,146 @@ class RoomClient internal constructor(
 
         private fun publishDirect() {
             if (current !== this) return
+            val udp = udpActive()
             _directChannels.value = links
-                .filter { it.winner?.provedAt != null }
+                .filter { udp || it.winner?.provedAt != null }
                 .map { it.channel.label }
                 .toSet()
+        }
+
+        private fun udpActive(): Boolean =
+            udpLastRxAt > 0 && now() - udpLastRxAt < 6_000
+
+        private fun udpKey(): ByteArray {
+            val token = authorization.removePrefix("Bearer ").trim()
+            return MessageDigest.getInstance("SHA-256")
+                .digest(token.toByteArray(Charsets.UTF_8) + "aixodia-udp-v1".toByteArray(Charsets.UTF_8))
+        }
+
+        private fun startUdp(addrText: String) {
+            val parts = addrText.split(":")
+            if (parts.size != 2) {
+                logRoom("udp endpoint unparsable: $addrText")
+                return
+            }
+            val port = parts[1].toIntOrNull() ?: return
+            val endpoint = try {
+                InetSocketAddress(InetAddress.getByName(parts[0]), port)
+            } catch (err: Exception) {
+                logRoom("udp endpoint resolve failed: ${err.message}")
+                return
+            }
+            udpEndpoint = endpoint
+            logRoom("udp endpoint $endpoint")
+            if (udpSocket == null) {
+                try {
+                    udpSocket = DatagramSocket().apply { soTimeout = 200 }
+                } catch (err: Exception) {
+                    logRoom("udp socket failed: ${err.message}")
+                    return
+                }
+                Thread({ udpLoop() }, "aixodia-udp").apply { isDaemon = true }.start()
+            }
+        }
+
+        private fun udpSeal(kind: Byte, payload: ByteArray): ByteArray? {
+            return try {
+                val nonce = ByteArray(12).also { udpRandom.nextBytes(it) }
+                val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(udpKey(), "ChaCha20-Poly1305"), IvParameterSpec(nonce))
+                val plain = byteArrayOf(0xA1.toByte(), kind) + payload
+                nonce + cipher.doFinal(plain)
+            } catch (err: Exception) {
+                logRoom("udp seal failed: ${err.message}")
+                null
+            }
+        }
+
+        private fun udpOpen(data: ByteArray, length: Int): Pair<Byte, ByteArray>? {
+            return try {
+                if (length <= 12 + 16) return null
+                val nonce = data.copyOfRange(0, 12)
+                val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(udpKey(), "ChaCha20-Poly1305"), IvParameterSpec(nonce))
+                val plain = cipher.doFinal(data, 12, length - 12)
+                if (plain.size < 2 || plain[0] != 0xA1.toByte()) null else plain[1] to plain.copyOfRange(2, plain.size)
+            } catch (err: Exception) {
+                null
+            }
+        }
+
+        private fun udpSendTo(addr: InetSocketAddress, kind: Byte, payload: ByteArray) {
+            val datagram = udpSeal(kind, payload) ?: return
+            try {
+                udpSocket?.send(DatagramPacket(datagram, datagram.size, addr))
+            } catch (err: Exception) {
+                // Socket closing is normal shutdown; anything else is transient loss.
+                if (udpSocket?.isClosed() != true) logRoom("udp send failed: ${err.message}")
+            }
+        }
+
+        private fun sendUdpPacket(packet: ByteString): Boolean {
+            val endpoint = udpEndpoint ?: return false
+            val datagram = udpSeal(3, packet.toByteArray()) ?: return false
+            return try {
+                udpSocket?.send(DatagramPacket(datagram, datagram.size, endpoint))
+                true
+            } catch (err: Exception) {
+                logRoom("udp data send failed: ${err.message}")
+                false
+            }
+        }
+
+        private fun udpLoop() {
+            val socket = udpSocket ?: return
+            val buffer = ByteArray(65_536)
+            var nextHelloAt = 0L
+            val helloPayload = ByteArray(8).also { udpRandom.nextBytes(it) }
+            while (!socket.isClosed) {
+                val endpoint = udpEndpoint
+                val nowMs = now()
+                if (endpoint != null && nowMs >= nextHelloAt) {
+                    if (udpLastRxAt == 0L) {
+                        udpSendTo(endpoint, 1, helloPayload)
+                        nextHelloAt = nowMs + 1_000
+                    } else {
+                        udpSendTo(endpoint, 4, helloPayload)
+                        nextHelloAt = nowMs + 5_000
+                    }
+                }
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (err: Exception) {
+                    if (socket.isClosed) break
+                    logRoom("udp recv failed: ${err.message}")
+                    continue
+                }
+                if (endpoint == null || packet.address != endpoint.address || packet.port != endpoint.port) continue
+                val (kind, payload) = udpOpen(packet.data, packet.length) ?: continue
+                udpLastRxAt = now()
+                if (!udpProvedFlag) {
+                    udpProvedFlag = true
+                    handle {
+                        logRoom("udp proved via kind=$kind from ${packet.address}:${packet.port}")
+                        links.forEach { killGroup(it) }
+                        publishDirect()
+                    }
+                }
+                when (kind.toInt()) {
+                    1 -> udpSendTo(endpoint, 2, payload)
+                    3 -> handle {
+                        val decoded = try {
+                            RoomPacket.decode(payload.toByteString())
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (decoded != null) receive(links[decoded.channel.ordinal], decoded)
+                    }
+                }
+            }
         }
 
         private fun publishBridge() {
@@ -595,7 +759,7 @@ class RoomClient internal constructor(
                 // Launch staggered cold sub-attempts until one wins. The
                 // stagger decorrelates each sub's NAT mapping roll and
                 // spreads the transient CPU cost of punching.
-                if (link.groupActive && link.winner == null && link.launched < SUBS_PER_GROUP &&
+                if (!udpActive() && link.groupActive && link.winner == null && link.launched < SUBS_PER_GROUP &&
                     link.subs.none { it.iceConnectedAt > 0 } &&
                     now >= link.nextLaunchAt
                 ) {
@@ -644,6 +808,11 @@ class RoomClient internal constructor(
                 }
                 endGroupIfDead(link)
             }
+            if (udpProvedFlag && !udpActive()) {
+                udpProvedFlag = false
+                logRoom("udp lapsed, direct path suspended")
+            }
+            publishDirect()
             publishBridge()
         }
 
