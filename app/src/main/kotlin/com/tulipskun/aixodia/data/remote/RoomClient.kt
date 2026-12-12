@@ -51,6 +51,12 @@ private const val SUB_STAGGER_MS = 400L
  * link (the engine accepts increasing ids) with room for every sub. */
 private const val WIRE_STRIDE = 8
 
+/** How long a freshly created WebView bridge may take to announce ready
+ * before it is recreated. The previous 30s deadline let a wedged bridge
+ * stall every dial for half a minute per cycle with no recovery. */
+private const val PEER_READY_TIMEOUT = 6_000L
+private const val PEER_RECREATE_DELAY = 5_000L
+
 internal fun interface RoomRtcFactory {
     fun create(receive: (String) -> Unit): RoomRtc
 }
@@ -91,6 +97,12 @@ class RoomClient internal constructor(
 
     /** Last ICE/connection state per channel label as the phone's stack reports it, for debug display. */
     internal val iceStates: StateFlow<Map<String, String>> = _iceStates.asStateFlow()
+    private val _bridgeState = MutableStateFlow("starting…")
+
+    /** WebView RTC bridge health for debug display: ready/not-ready plus
+     * the last pre-offer start failure, which is how a wedged bridge
+     * shows up when no dial ever reaches the engine. */
+    internal val bridgeState: StateFlow<String> = _bridgeState.asStateFlow()
 
     internal fun closeUnless(base: String, token: String) {
         val endpoint = roomUrl(base)
@@ -187,7 +199,10 @@ class RoomClient internal constructor(
         private var peer: RoomRtc? = null
         private var peerReady = false
         private var peerRetryAt = 0L
+        private var peerReadyDeadline = 0L
         private var peerGeneration = 0
+        private var preOfferFailures = 0
+        private var lastStartError: String? = null
         private val startedAt = now()
 
         fun start() {
@@ -209,6 +224,7 @@ class RoomClient internal constructor(
                 current = null
                 _directChannels.value = emptySet()
                 _iceStates.value = emptyMap()
+                _bridgeState.value = "down"
                 _state.value = if (error is RoomUpgradeException && isAuthFailure(error.status)) {
                     rejected = Rejected(endpoint, authorization, error)
                     ConnState.AUTH_FAILED
@@ -472,6 +488,16 @@ class RoomClient internal constructor(
                 .toSet()
         }
 
+        private fun publishBridge() {
+            if (current !== this) return
+            _bridgeState.value = buildString {
+                append(if (peerReady) "ready" else "not ready")
+                append(" · gen $peerGeneration")
+                if (preOfferFailures > 0) append(" · pre-offer fails $preOfferFailures")
+                lastStartError?.let { append(" · $it") }
+            }
+        }
+
         private fun publishIceState(label: String, value: String) {
             if (current !== this) return
             _iceStates.value = _iceStates.value + (label to value)
@@ -491,8 +517,10 @@ class RoomClient internal constructor(
                     }
                 }
                 peerRetryAt = now + RETRY_MAX
+                peerReadyDeadline = now + PEER_READY_TIMEOUT
+                publishBridge()
             }
-            if (peer != null && !peerReady && now >= peerRetryAt) losePeer()
+            if (peer != null && !peerReady && now >= peerReadyDeadline) losePeer()
             if (!peerReady) return
             for (link in links) {
                 // Start a new dial group when the previous one is gone.
@@ -535,7 +563,11 @@ class RoomClient internal constructor(
 
         private fun peerEvent(message: JSONObject) {
             when (message.getString("type")) {
-                "bridge" -> { peerReady = true; return }
+                "bridge" -> {
+                    peerReady = true
+                    publishBridge()
+                    return
+                }
                 "unavailable" -> { losePeer(); return }
             }
             val link = link(message)
@@ -546,9 +578,29 @@ class RoomClient internal constructor(
                 )
                 return
             }
+            if (message.getString("type") == "startfailed") {
+                // The bridge could not even create the peer for this
+                // sub-attempt. Two in a row means the WebView itself is
+                // wedged: recreate it instead of dialing into the void.
+                lastStartError = message.optString("error").take(120).ifBlank { "unknown" }
+                preOfferFailures += 1
+                link.subs.firstOrNull { it.wireId == message.optInt("attempt", -1) }?.let { sub ->
+                    removeSub(link, sub, notify = true)
+                    endGroupIfDead(link)
+                }
+                publishBridge()
+                if (preOfferFailures >= 2) losePeer()
+                return
+            }
             val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") } ?: return
             when (message.getString("type")) {
-                "offer", "ice" -> sendControl(message)
+                "offer", "ice" -> {
+                    if (message.getString("type") == "offer" && preOfferFailures > 0) {
+                        preOfferFailures = 0
+                        publishBridge()
+                    }
+                    sendControl(message)
+                }
                 "proved" -> {
                     sub.provedAt = now()
                     sub.everProved = true
@@ -591,8 +643,9 @@ class RoomClient internal constructor(
             peer?.close()
             peer = null
             peerReady = false
-            peerRetryAt = now() + RETRY_MAX
+            peerRetryAt = now() + PEER_RECREATE_DELAY
             links.forEach { killGroup(it) }
+            publishBridge()
         }
 
         private fun link(message: JSONObject): Link = links.firstOrNull { it.channel.label == message.getString("ch") }

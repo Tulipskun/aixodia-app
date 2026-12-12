@@ -178,6 +178,8 @@ class MainActivity : ComponentActivity() {
                             )
                             val healthRtts by c.engines.healthRttMs
                                 .collectAsStateWithLifecycle(initialValue = emptyMap())
+                            val bridgeNow by c.room.bridgeState
+                                .collectAsStateWithLifecycle(initialValue = "starting…")
                             FloatingDebugMenu(
                                 sections = debugSections(
                                     report = report,
@@ -185,6 +187,7 @@ class MainActivity : ComponentActivity() {
                                     iceStates = iceNow,
                                     engines = engineSnap.engines,
                                     healthRttMs = healthRtts,
+                                    bridgeState = bridgeNow,
                                 ),
                                 onRefreshAgain = { c.discovery.refreshNow() },
                             )

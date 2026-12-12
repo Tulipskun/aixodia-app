@@ -200,8 +200,13 @@ async function start(ch, attempt) {
         peer.pendingOffer = offer;
         report(peer, 'offer', {sdp: offer.sdp});
     } catch (error) {
-        if (peer) stop(peer, true);
-        else emit({type: 'down', ch, attempt});
+        // Report the failure distinctly (with its message) instead of a
+        // plain 'down': Kotlin counts pre-offer failures and recreates
+        // this whole bridge when they repeat, instead of dialing into
+        // a wedged WebView forever.
+        const message = String(error && error.message || error);
+        emit({type: 'startfailed', ch, attempt, error: message});
+        if (peer) stop(peer, false);
     }
 }
 

@@ -63,6 +63,7 @@ fun debugSections(
     iceStates: Map<String, String>,
     engines: List<EngineEntry>,
     healthRttMs: Map<String, Long>,
+    bridgeState: String,
 ): List<DebugSection> {
     val discovery = mutableListOf<String>()
     if (report == null) {
@@ -89,7 +90,7 @@ fun debugSections(
         if (report.movedTo.isNotBlank()) discovery += "Active moved to: ${report.movedTo}"
         if (report.error.isNotBlank()) discovery += "Error: ${report.error}"
     }
-    val transport = RoomChannel.entries.map { channel ->
+    val transport = listOf("bridge: $bridgeState") + RoomChannel.entries.map { channel ->
         val mode = if (channel.label in directChannels) "P2P" else "WSS"
         val ice = iceStates[channel.label]
         if (ice.isNullOrBlank()) "${channel.label}: $mode" else "${channel.label}: $mode ($ice)"
