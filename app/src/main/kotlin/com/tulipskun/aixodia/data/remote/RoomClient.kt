@@ -71,6 +71,10 @@ class RoomClient internal constructor(
 
     /** Labels of channels whose direct (P2P) attempt is currently proved, for debug display. */
     internal val directChannels: StateFlow<Set<String>> = _directChannels.asStateFlow()
+    private val _iceStates = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Last ICE/connection state per channel label as the phone's stack reports it, for debug display. */
+    internal val iceStates: StateFlow<Map<String, String>> = _iceStates.asStateFlow()
 
     internal fun closeUnless(base: String, token: String) {
         val endpoint = roomUrl(base)
@@ -174,6 +178,7 @@ class RoomClient internal constructor(
             if (current === this) {
                 current = null
                 _directChannels.value = emptySet()
+                _iceStates.value = emptyMap()
                 _state.value = if (error is RoomUpgradeException && isAuthFailure(error.status)) {
                     rejected = Rejected(endpoint, authorization, error)
                     ConnState.AUTH_FAILED
@@ -392,6 +397,11 @@ class RoomClient internal constructor(
                 .toSet()
         }
 
+        private fun publishIceState(label: String, value: String) {
+            if (current !== this) return
+            _iceStates.value = _iceStates.value + (label to value)
+        }
+
         private fun tick() {
             val now = now()
             if (!hello.isCompleted) {
@@ -432,6 +442,13 @@ class RoomClient internal constructor(
                 "unavailable" -> { losePeer(); return }
             }
             val link = link(message)
+            if (message.getString("type") == "icestate") {
+                publishIceState(
+                    link.channel.label,
+                    "ice=${message.optString("state")} conn=${message.optString("conn")}",
+                )
+                return
+            }
             val attempt = link.attempt?.takeIf { it.id == message.getInt("attempt") } ?: return
             when (message.getString("type")) {
                 "offer", "ice" -> sendControl(message)

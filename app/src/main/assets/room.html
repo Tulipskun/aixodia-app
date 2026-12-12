@@ -81,7 +81,11 @@ async function start(ch, attempt) {
         };
         dc.onclose = dc.onerror = () => stop(peer, true);
         dc.onmessage = event => receive(peer, event.data);
+        pc.oniceconnectionstatechange = () => {
+            report(peer, 'icestate', {state: pc.iceConnectionState, conn: pc.connectionState});
+        };
         pc.onconnectionstatechange = () => {
+            report(peer, 'icestate', {state: pc.iceConnectionState, conn: pc.connectionState});
             // 'disconnected' is transient by spec: on a long or lossy path
             // (a carrier rebinding its NAT mapping, a radio handover) the
             // pair recovers on its own within seconds, and tearing the

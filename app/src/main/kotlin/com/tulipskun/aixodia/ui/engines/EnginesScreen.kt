@@ -178,6 +178,7 @@ fun EnginesScreen(
     fetchReport: StateFlow<FetchReport?>,
     debugMode: kotlinx.coroutines.flow.Flow<Boolean>,
     directChannels: StateFlow<Set<String>>,
+    iceStates: StateFlow<Map<String, String>>,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -201,6 +202,7 @@ fun EnginesScreen(
     val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
     val debugOn by debugMode.collectAsStateWithLifecycle(initialValue = true)
     val directNow by directChannels.collectAsStateWithLifecycle(initialValue = emptySet())
+    val iceNow by iceStates.collectAsStateWithLifecycle(initialValue = emptyMap())
 
     fun openMenu(engine: EngineEntry) {
         menuNote.value = ""
@@ -679,8 +681,13 @@ fun EnginesScreen(
         val transportLine = "Transport now: " + RoomChannel.entries.joinToString(", ") { channel ->
             "${channel.label}=" + if (channel.label in directNow) "P2P" else "WSS"
         }
+        val iceLine = "Phone ICE: " + if (iceNow.isEmpty()) {
+            "none yet"
+        } else {
+            iceNow.entries.joinToString(", ") { (label, state) -> "$label: $state" }
+        }
         val reportText = if (report == null) {
-            "No fetch yet — waiting for discovery…\n$transportLine"
+            "No fetch yet — waiting for discovery…\n$transportLine\n$iceLine"
         } else {
             val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date(report.atEpochSec * 1000))
@@ -703,6 +710,7 @@ fun EnginesScreen(
                 }
                 append("Catalog saved: ").append(if (report.savedToCatalog) "yes" else "no").append("\n")
                 append(transportLine).append("\n")
+                append(iceLine).append("\n")
                 append("Health RTT:\n")
                 snapshot.engines.forEach { entry ->
                     append("• ").append(entry.name).append(": ")
