@@ -147,6 +147,11 @@ class RoomClient internal constructor(
 
     private class Attempt(val id: Int, val startedAt: Long) {
         var provedAt: Long? = null
+
+        /** Whether this attempt ever proved. A stalled once-proved attempt is
+         * suspended (traffic back on the WebSocket) but kept alive to
+         * reprove on its own pair; only a never-proved attempt dials out. */
+        var everProved: Boolean = false
     }
 
     private inner class Connection(val endpoint: HttpUrl, val authorization: String) : WebSocketListener(), RoomStream.Transport {
@@ -381,10 +386,23 @@ class RoomClient internal constructor(
             link.retryAt = now() + link.retryDelay
             link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_MAX)
             if (notify) sendControl(down)
-            if (attempt.provedAt != null) {
+            if (attempt.provedAt != null || attempt.everProved) {
                 for (packet in link.pending.values.toList()) {
                     if (!sendWebSocket(packet)) break
                 }
+            }
+            publishDirect()
+        }
+
+        /** Stop sending direct without giving up on the attempt: unacked
+         * packets go back over the WebSocket and the peer's probes keep
+         * trying to reprove, so a hiccup costs seconds, not a redial. */
+        private fun suspendDirect(link: Link) {
+            val attempt = link.attempt ?: return
+            if (attempt.provedAt == null) return
+            attempt.provedAt = null
+            for (packet in link.pending.values.toList()) {
+                if (!sendWebSocket(packet)) break
             }
             publishDirect()
         }
@@ -427,10 +445,12 @@ class RoomClient internal constructor(
                     if (peer?.post(control("start", link).put("attempt", id)) != true) fallback(link)
                 } else if (attempt != null) {
                     val last = attempt.provedAt
-                    if (last == null && now - attempt.startedAt >= DIAL_TIMEOUT ||
-                        last != null && now - last >= PROBE_TIMEOUT
+                    if (last == null && !attempt.everProved &&
+                        now - attempt.startedAt >= DIAL_TIMEOUT
                     ) {
                         fallback(link)
+                    } else if (last != null && now - last >= PROBE_TIMEOUT) {
+                        suspendDirect(link)
                     }
                 }
             }
@@ -454,9 +474,11 @@ class RoomClient internal constructor(
                 "offer", "ice" -> sendControl(message)
                 "proved" -> {
                     attempt.provedAt = now()
+                    attempt.everProved = true
                     link.retryDelay = RETRY_MIN
                     publishDirect()
                 }
+                "suspended" -> suspendDirect(link)
                 "down" -> fallback(link)
                 "packet" -> {
                     val packet = try {

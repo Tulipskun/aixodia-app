@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
@@ -71,6 +72,42 @@ class RoomClientTest {
             rtc.event(rtc.files("proved", retry))
             files.send(RoomKind.DATA, "direct again".encodeUtf8())
             assertEquals(unacknowledged.seq + 1, rtc.packet().seq)
+            assertEquals(1, server.upgradeCount)
+        }
+    }
+
+    @Test
+    fun aSuspendedDirectPathReplaysOnTheWebSocketAndReprovesWithoutARedial() = runBlocking {
+        val created = CompletableDeferred<TestRtc>()
+        RoomTestServer(RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } }).use { server ->
+            val peer = server.enqueueRoom()
+            val client = server.client
+            val auth = "Bearer test"
+            val files = client.open(server.base, auth, RoomChannel.FILES, JSONObject())
+            peer.next()
+            val rtc = withTimeout(5_000) { created.await() }
+            rtc.event(JSONObject().put("type", "bridge"))
+            val attempt = rtc.next("start").getInt("attempt")
+            rtc.event(rtc.files("proved", attempt))
+
+            files.send(RoomKind.DATA, "unacknowledged".encodeUtf8())
+            val unacknowledged = rtc.packet()
+
+            // A stall suspends the direct path: the unacked packet replays
+            // on the WebSocket immediately, but the attempt is kept.
+            rtc.event(rtc.files("suspended", attempt))
+            assertEquals(unacknowledged, peer.next())
+
+            files.send(RoomKind.DATA, "over the socket".encodeUtf8())
+            assertEquals(unacknowledged.seq + 1, peer.next().seq)
+
+            // No redial is started for a suspended attempt, however long
+            // the stall lasts; its own probes reprove it instead.
+            assertNull(withTimeoutOrNull(700) { rtc.next("start") })
+
+            rtc.event(rtc.files("proved", attempt))
+            files.send(RoomKind.DATA, "direct again".encodeUtf8())
+            assertEquals(unacknowledged.seq + 2, rtc.packet().seq)
             assertEquals(1, server.upgradeCount)
         }
     }
