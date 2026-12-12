@@ -184,6 +184,9 @@ private val Danger = Color(0xFFE0636E)
  */
 private const val WRITE_CHUNK = 16 * 1024
 
+/** How long a just-entered alternate screen may stay blank before the resize bounce asks the program to repaint. */
+private const val ALT_BLANK_CHECK_MS = 150L
+
 private const val KEY_REPEAT_FIRST_MS = 400L
 private const val KEY_REPEAT_MS = 100L
 
@@ -845,8 +848,26 @@ private suspend fun pumpTabOutput(
     try {
         var wasAlt = false
         var altBounceArmed = true
+        var altSinceNs = 0L
         while (true) {
-            arrived.receive()
+            val signalled = withTimeoutOrNull(ALT_BLANK_CHECK_MS) { arrived.receive() }
+            if (signalled == null) {
+                // No new bytes arrived: a full-screen program that has
+                // not repainted since its replay reset would otherwise
+                // wait here forever, blank. This check lives in the
+                // loop (not a launched delay) so a pump replacement —
+                // which a session-list change causes mid-replay —
+                // re-arms it on its first batch instead of cancelling
+                // the one pending bounce.
+                if (altSinceNs > 0L &&
+                    System.nanoTime() - altSinceNs >= ALT_BLANK_CHECK_MS * 1_000_000L &&
+                    emulator.alternateScreen && emulator.buffer.lines.all { it.isBlank() }
+                ) {
+                    altSinceNs = 0L
+                    onBlankAltScreen()
+                }
+                continue
+            }
             delay(4)
             val batch = synchronized(lock) {
                 val b = pending.toByteArray()
@@ -884,14 +905,16 @@ private suspend fun pumpTabOutput(
             val nowAlt = emulator.alternateScreen
             if (!nowAlt) {
                 altBounceArmed = true
+                altSinceNs = 0L
             } else if (!wasAlt && altBounceArmed) {
                 altBounceArmed = false
-                launch {
-                    delay(150)
-                    if (emulator.alternateScreen && emulator.buffer.lines.all { it.isBlank() }) {
-                        onBlankAltScreen()
-                    }
-                }
+                altSinceNs = System.nanoTime()
+            } else if (altSinceNs > 0L &&
+                System.nanoTime() - altSinceNs >= ALT_BLANK_CHECK_MS * 1_000_000L &&
+                emulator.buffer.lines.all { it.isBlank() }
+            ) {
+                altSinceNs = 0L
+                onBlankAltScreen()
             }
             wasAlt = nowAlt
         }
