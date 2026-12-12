@@ -68,6 +68,10 @@ class SettingsStore(private val ctx: Context) {
     // debug dialog. On until turned off: the fetch outcome is otherwise
     // invisible, and a silent failure looks like a working refresh.
     private val debugMode = booleanPreferencesKey("debug_mode")
+    // The settled keyboard height in px, last learned by the terminal
+    // view. A keyboard's height rarely changes, so the view resizes to
+    // the remembered height the moment an animation lands on it.
+    private val keyboardHeightPx = intPreferencesKey("keyboard_height_px")
     private val sessionId = stringPreferencesKey("session_id")
     // The live shells of one engine, under keys suffixed with that engine's
     // scope (EngineCatalog.engineScopeOf): ids are only meaningful on the
@@ -421,6 +425,15 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun saveDebugMode(on: Boolean) {
         ctx.ds.edit { it[debugMode] = on }
+    }
+
+    /** The last settled keyboard height in px; 0 until learned. */
+    val keyboardHeightFlow: Flow<Int> =
+        ctx.ds.data.map { it[keyboardHeightPx] ?: 0 }
+
+    suspend fun saveKeyboardHeight(px: Int) {
+        if (px <= 0) return
+        ctx.ds.edit { it[keyboardHeightPx] = px }
     }
 
     private val tokenRefreshLock = Mutex()

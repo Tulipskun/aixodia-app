@@ -9,6 +9,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,6 +24,7 @@ import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalConnections
 import com.tulipskun.aixodia.term.TerminalLiveService
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 /**
  * The terminal as a place of its own: it owns the socket and the emulator
@@ -80,11 +82,15 @@ fun TerminalHost(
         initialValue = HapticStrength.LIGHT,
     )
     val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
+    val keyboardHeightPx by settings.keyboardHeightFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val scope = rememberCoroutineScope()
     TerminalWindow(
         socket = socket,
         ui = ui,
         onLeave = onLeave,
         haptics = haptics,
         debugMode = debugMode,
+        keyboardHeightPx = keyboardHeightPx,
+        onKeyboardHeightSettled = { px -> scope.launch { settings.saveKeyboardHeight(px) } },
     )
 }

@@ -38,7 +38,7 @@ import androidx.core.view.WindowInsetsCompat
  * scrollback, which reads as a stuttering, half-drawn screen. Waiting for the
  * last frame sends one resize, at the size the user will actually type into.
  */
-private const val RESIZE_SETTLE_MS = 140L
+private const val RESIZE_SETTLE_MS = 60L
 
 /**
  * How long after a tap on the chrome to ask for the keyboard again. Moving
@@ -336,15 +336,40 @@ class TerminalView @JvmOverloads constructor(
      * screen and the history while the shell is still writing to the size it was
      * last told, so output lands against a bottom edge that is moving. The floor
      * is therefore one settled size — grid and report together, once the layout
-     * has been still for [RESIZE_SETTLE_MS].
+     * has been still for [RESIZE_SETTLE_MS] — unless the new height is the
+     * settled one the panel already learned for this keyboard (see
+     * [cachedKeyboardHeightPx]): a keyboard's height barely changes unless
+     * the reader changes keyboards, so snap to the remembered final size
+     * the moment the animation lands on it instead of making them wait
+     * out the settle as well. A different keyboard simply misses the
+     * prediction, takes the settle path, and refreshes the memory.
      */
-    private val pendingResize = Runnable { resizeToView() }
+    private val pendingResize = Runnable {
+        resizeToView()
+        val keyboardHeight = maxHeightPx - height
+        if (keyboardHeight > 0 && keyboardHeight != cachedKeyboardHeightPx) {
+            cachedKeyboardHeightPx = keyboardHeight
+            onKeyboardHeightSettled?.invoke(keyboardHeight)
+        }
+    }
     private var sizedAtLeastOnce = false
+
+    /** The settled keyboard height in px, as last learned; 0 = not learned yet. */
+    var cachedKeyboardHeightPx: Int = 0
+
+    /** Told when a settled resize teaches a new keyboard height. */
+    var onKeyboardHeightSettled: ((Int) -> Unit)? = null
+
+    /** Tallest height this view has been laid out at (keyboard down). */
+    private var maxHeightPx = 0
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (h > maxHeightPx) maxHeightPx = h
         removeCallbacks(pendingResize)
-        if (sizedAtLeastOnce) {
+        val predicted = cachedKeyboardHeightPx > 0 && maxHeightPx > 0 &&
+            (h == maxHeightPx - cachedKeyboardHeightPx || h == maxHeightPx)
+        if (sizedAtLeastOnce && !predicted) {
             // The keyboard is still moving. Let the layout settle first; the old
             // grid keeps drawing (clipped, if it is taller) until then.
             postDelayed(pendingResize, RESIZE_SETTLE_MS)

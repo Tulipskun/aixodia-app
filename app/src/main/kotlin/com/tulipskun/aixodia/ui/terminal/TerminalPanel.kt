@@ -315,6 +315,8 @@ fun TerminalWindow(
     onLeave: () -> Unit,
     haptics: HapticStrength = HapticStrength.LIGHT,
     debugMode: Boolean = false,
+    keyboardHeightPx: Int = 0,
+    onKeyboardHeightSettled: (Int) -> Unit = {},
 ) {
     val state by socket.state.collectAsStateWithLifecycle()
     val errorRes by socket.error.collectAsStateWithLifecycle()
@@ -337,7 +339,9 @@ fun TerminalWindow(
     // the strength reaches its keys through an updated state rather than
     // the first composition's capture.
     val hapticsNow by rememberUpdatedState(haptics)
+    val keyboardSettledNow by rememberUpdatedState(onKeyboardHeightSettled)
     LaunchedEffect(haptics) { terminalView.value?.hapticStrength = haptics }
+    LaunchedEffect(keyboardHeightPx) { terminalView.value?.cachedKeyboardHeightPx = keyboardHeightPx }
     val ctrlOn = remember { mutableStateOf(false) }
     val altOn = remember { mutableStateOf(false) }
     val shiftOn = remember { mutableStateOf(false) }
@@ -608,6 +612,8 @@ fun TerminalWindow(
                     val view = TerminalView(ctx).apply {
                         setBackgroundColor(Ink.toArgb())
                         hapticStrength = haptics
+                        cachedKeyboardHeightPx = keyboardHeightPx
+                        this.onKeyboardHeightSettled = { px -> keyboardSettledNow(px) }
                         setEmulator(ui.active ?: placeholder)
                         inputSink = { socket.send(it) }
                         onResize = { cols, rows ->
