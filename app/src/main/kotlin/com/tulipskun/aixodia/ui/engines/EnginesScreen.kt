@@ -10,9 +10,23 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import kotlin.math.roundToInt
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -184,10 +198,6 @@ fun EnginesScreen(
     val renameEngine = remember { mutableStateOf<EngineEntry?>(null) }
     val renameText = remember { mutableStateOf("") }
     val deleteEngine = remember { mutableStateOf<EngineEntry?>(null) }
-    // The last announcement read, shown when Refresh is pressed: whether
-    // the variable was fetched at all used to be invisible, so a refresh
-    // that silently did nothing looked exactly like one that worked.
-    val fetchDebug = remember { mutableStateOf(false) }
     val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
     val debugOn by debugMode.collectAsStateWithLifecycle(initialValue = true)
     val directNow by directChannels.collectAsStateWithLifecycle(initialValue = emptySet())
@@ -251,7 +261,6 @@ fun EnginesScreen(
 
     fun refresh() {
         onRefresh()
-        if (debugOn) fetchDebug.value = true
         scope.launch { reload() }
     }
 
@@ -654,11 +663,19 @@ fun EnginesScreen(
         )
     }
 
-    // What the last Refresh actually fetched, in the open: whether the
-    // announcement was read at all used to be invisible from this screen.
-    if (fetchDebug.value) {
-        val report = lastFetch
+    // Floating debug menu: always-present mini state, expandable to the
+    // full last-fetch report. Drag its header (or the collapsed bubble) to
+    // move it; it starts at the top-right, clear of the refresh action.
+    if (debugOn) {
+        val expandedState = remember { mutableStateOf(false) }
+        val dragXState = remember { mutableFloatStateOf(0f) }
+        val dragYState = remember { mutableFloatStateOf(0f) }
+        val density = LocalDensity.current
+        val configuration = LocalConfiguration.current
+        val screenWPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }
+        val screenHPx = with(density) { configuration.screenHeightDp.dp.roundToPx() }
         val clipboard = LocalClipboardManager.current
+        val report = lastFetch
         val transportLine = "Transport now: " + RoomChannel.entries.joinToString(", ") { channel ->
             "${channel.label}=" + if (channel.label in directNow) "P2P" else "WSS"
         }
@@ -699,30 +716,102 @@ fun EnginesScreen(
                 }
             }
         }
-        AlertDialog(
-            onDismissRequest = { fetchDebug.value = false },
-            title = { Text("Discovery debug") },
-            text = {
-                SelectionContainer {
-                    Text(
-                        reportText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = FontFamily.Monospace,
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .offset { IntOffset(dragXState.floatValue.roundToInt(), dragYState.floatValue.roundToInt()) }
+                .padding(end = 12.dp, top = 8.dp),
+        ) {
+            if (expandedState.value) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, MaterialTheme.aixodia.line),
+                    modifier = Modifier.width(300.dp),
+                ) {
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, amount ->
+                                        change.consume()
+                                        dragXState.floatValue = (dragXState.floatValue + amount.x).coerceIn(-screenWPx.toFloat(), 0f)
+                                        dragYState.floatValue = (dragYState.floatValue + amount.y).coerceIn(0f, screenHPx.toFloat())
+                                    }
+                                }
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        ) {
+                            Text(
+                                "Debug",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { expandedState.value = false }) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Collapse debug menu",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 340.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    reportText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(
+                                onClick = { clipboard.setText(AnnotatedString(reportText)) },
+                            ) { Text("Copy") }
+                            TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
+                        }
+                    }
+                }
+            } else {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(1.dp, MaterialTheme.aixodia.line, CircleShape)
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { },
+                                onDragEnd = { },
+                                onDragCancel = { },
+                            ) { change, amount ->
+                                change.consume()
+                                dragXState.floatValue = (dragXState.floatValue + amount.x).coerceIn(-screenWPx.toFloat(), 0f)
+                                dragYState.floatValue = (dragYState.floatValue + amount.y).coerceIn(0f, screenHPx.toFloat())
+                            }
+                        }
+                        .clickable { expandedState.value = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.BugReport,
+                        contentDescription = "Open debug menu",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
-            },
-            confirmButton = {
-                Row {
-                    TextButton(
-                        onClick = { clipboard.setText(AnnotatedString(reportText)) },
-                    ) { Text("Copy") }
-                    TextButton(onClick = { onRefresh() }) { Text("Refresh again") }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { fetchDebug.value = false }) { Text("Close") }
-            },
-        )
+            }
+        }
     }
     }
 }
