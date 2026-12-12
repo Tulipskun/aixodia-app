@@ -28,7 +28,7 @@ class RoomClientTest {
     }
 
     @Test
-    fun aDirectFailureReplaysOnlyUnacknowledgedFilesAndRetriesWithoutRedialling() = runBlocking {
+    fun aDirectFailureReplaysOnlyUnacknowledgedPacketsAndRetriesWithoutRedialling() = runBlocking {
         val created = CompletableDeferred<TestRtc>()
         RoomTestServer(RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } }).use { server ->
             val peer = server.enqueueRoom()
@@ -45,34 +45,32 @@ class RoomClientTest {
             val rtc = withTimeout(5_000) { created.await() }
             rtc.event(JSONObject().put("type", "bridge"))
             val attempt = rtc.next("start").getInt("attempt")
-            rtc.event(rtc.files("proved", attempt))
+            rtc.event(rtc.term("proved", attempt))
+            peer.ack(termOpen)
+            val original = peer.packet(termOpen, RoomKind.DATA, "one")
+            assertEquals(original, term.next()) // The ACK preceded this packet on the WebSocket.
 
-            val files = client.open(server.base, auth, RoomChannel.FILES, JSONObject())
-            val filesOpen = rtc.packet()
-            assertEquals(RoomChannel.FILES, filesOpen.channel)
-            assertEquals(1L, filesOpen.seq)
-            peer.ack(filesOpen)
-            val original = peer.packet(filesOpen, RoomKind.DATA, "one")
-            assertEquals(original, files.next()) // The ACK preceded this packet on the WebSocket.
-
-            files.send(RoomKind.DATA, "unacknowledged".encodeUtf8())
+            term.send(RoomKind.DATA, "unacknowledged".encodeUtf8())
             val unacknowledged = rtc.packet()
-            rtc.event(rtc.files("down", attempt))
+            rtc.event(rtc.term("down", attempt))
             assertEquals(unacknowledged, peer.next())
 
             // Replay may arrive on WSS after the original was already applied.
             peer.send(original)
-            val next = peer.packet(filesOpen, RoomKind.DATA, "two")
-            assertEquals(next, files.next())
+            val next = peer.packet(termOpen, RoomKind.DATA, "two")
+            assertEquals(next, term.next())
             term.send(RoomKind.BINARY, "still open".encodeUtf8())
-            assertEquals(RoomPacket(RoomChannel.TERM, 2, term.id, RoomKind.BINARY, "still open".encodeUtf8()), peer.next())
+            assertEquals(
+                RoomPacket(RoomChannel.TERM, unacknowledged.seq + 1, term.id, RoomKind.BINARY, "still open".encodeUtf8()),
+                peer.next(),
+            )
 
             val retry = rtc.next("start").getInt("attempt")
             // Wire ids are group*8+sub: the retry is the next group's sub 0.
             assertEquals(attempt + 8, retry)
-            rtc.event(rtc.files("proved", retry))
-            files.send(RoomKind.DATA, "direct again".encodeUtf8())
-            assertEquals(unacknowledged.seq + 1, rtc.packet().seq)
+            rtc.event(rtc.term("proved", retry))
+            term.send(RoomKind.DATA, "direct again".encodeUtf8())
+            assertEquals(unacknowledged.seq + 2, rtc.packet().seq)
             assertEquals(1, server.upgradeCount)
         }
     }
@@ -84,31 +82,56 @@ class RoomClientTest {
             val peer = server.enqueueRoom()
             val client = server.client
             val auth = "Bearer test"
-            val files = client.open(server.base, auth, RoomChannel.FILES, JSONObject())
+            val term = client.open(server.base, auth, RoomChannel.TERM, JSONObject())
             peer.next()
             val rtc = withTimeout(5_000) { created.await() }
             rtc.event(JSONObject().put("type", "bridge"))
             val attempt = rtc.next("start").getInt("attempt")
-            rtc.event(rtc.files("proved", attempt))
+            rtc.event(rtc.term("proved", attempt))
 
-            files.send(RoomKind.DATA, "unacknowledged".encodeUtf8())
+            term.send(RoomKind.DATA, "unacknowledged".encodeUtf8())
             val unacknowledged = rtc.packet()
 
             // A stall suspends the direct path: the unacked packet replays
             // on the WebSocket immediately, but the attempt is kept.
-            rtc.event(rtc.files("suspended", attempt))
+            rtc.event(rtc.term("suspended", attempt))
             assertEquals(unacknowledged, peer.next())
 
-            files.send(RoomKind.DATA, "over the socket".encodeUtf8())
+            term.send(RoomKind.DATA, "over the socket".encodeUtf8())
             assertEquals(unacknowledged.seq + 1, peer.next().seq)
 
             // No redial is started for a suspended attempt, however long
             // the stall lasts; its own probes reprove it instead.
             assertNull(withTimeoutOrNull(700) { rtc.next("start") })
 
-            rtc.event(rtc.files("proved", attempt))
-            files.send(RoomKind.DATA, "direct again".encodeUtf8())
+            rtc.event(rtc.term("proved", attempt))
+            term.send(RoomKind.DATA, "direct again".encodeUtf8())
             assertEquals(unacknowledged.seq + 2, rtc.packet().seq)
+            assertEquals(1, server.upgradeCount)
+        }
+    }
+
+    @Test
+    fun filesAlwaysUseTheWebSocketEvenWhenDirectIsProved() = runBlocking {
+        val created = CompletableDeferred<TestRtc>()
+        RoomTestServer(RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } }).use { server ->
+            val peer = server.enqueueRoom()
+            val client = server.client
+            val auth = "Bearer test"
+            client.open(server.base, auth, RoomChannel.TERM, JSONObject())
+            peer.next()
+            val rtc = withTimeout(5_000) { created.await() }
+            rtc.event(JSONObject().put("type", "bridge"))
+            val attempt = rtc.next("start").getInt("attempt")
+            rtc.event(rtc.term("proved", attempt))
+
+            val files = client.open(server.base, auth, RoomChannel.FILES, JSONObject())
+            val filesOpen = peer.next()
+            assertEquals(RoomChannel.FILES, filesOpen.channel)
+            files.send(RoomKind.DATA, "bulk".encodeUtf8())
+            val overSocket = peer.next()
+            assertEquals(RoomChannel.FILES, overSocket.channel)
+            assertEquals(filesOpen.seq + 1, overSocket.seq)
             assertEquals(1, server.upgradeCount)
         }
     }
@@ -122,12 +145,12 @@ class RoomClientTest {
 
         fun event(message: JSONObject) { receive(message.toString()) }
 
-        fun files(type: String, attempt: Int): JSONObject =
-            JSONObject().put("type", type).put("ch", "files").put("attempt", attempt)
+        fun term(type: String, attempt: Int): JSONObject =
+            JSONObject().put("type", type).put("ch", "term").put("attempt", attempt)
 
         suspend fun next(type: String): JSONObject = withTimeout(5_000) {
             var command = commands.receive()
-            while (command.optString("type") != type || command.optString("ch") != "files") {
+            while (command.optString("type") != type || command.optString("ch") != "term") {
                 command = commands.receive()
             }
             command

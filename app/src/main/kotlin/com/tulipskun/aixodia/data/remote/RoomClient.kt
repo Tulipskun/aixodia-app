@@ -489,6 +489,12 @@ class RoomClient internal constructor(
             val seq = ++link.sent
             val packet = RoomPacket(link.channel, seq, stream, kind, bytes).encode()
             link.pending[seq] = packet
+            // Files never need low latency: always WebSocket, so bulk
+            // transfers cannot head-of-line block interactive channels.
+            if (link.channel == RoomChannel.FILES) {
+                sendWebSocket(packet)
+                return
+            }
             if (udpActive() && sendUdpPacket(packet)) {
                 return
             }
@@ -572,7 +578,7 @@ class RoomClient internal constructor(
             if (current !== this) return
             val udp = udpActive()
             _directChannels.value = links
-                .filter { udp || it.winner?.provedAt != null }
+                .filter { it.channel != RoomChannel.FILES && (udp || it.winner?.provedAt != null) }
                 .map { it.channel.label }
                 .toSet()
         }
@@ -896,6 +902,7 @@ class RoomClient internal constructor(
             if (peer != null && !peerReady && now >= peerReadyDeadline) losePeer()
             if (!peerReady) return
             for (link in links) {
+                if (link.channel == RoomChannel.FILES) continue
                 // Start a new dial group when the previous one is gone.
                 if (!link.groupActive && link.subs.isEmpty() && now >= link.retryAt) {
                     link.nextAttempt += 1
