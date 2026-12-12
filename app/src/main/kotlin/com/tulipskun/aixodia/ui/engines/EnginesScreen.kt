@@ -235,6 +235,8 @@ fun EnginesScreen(
     // The card's word is damped by this (see cardOnline) so one slow sample
     // does not blink a healthy machine offline and back.
     val misses = remember { mutableStateMapOf<String, Int>() }
+    // Last successful health round-trip per engine, for the debug dialog.
+    val healthRttMs = remember { mutableStateMapOf<String, Long>() }
 
     suspend fun reload() {
         loading.value = true
@@ -297,7 +299,11 @@ fun EnginesScreen(
                 coroutineScope {
                     due.map { engine ->
                         async {
+                            val startedNs = System.nanoTime()
                             val health = engines.health(engine.url)
+                            if (health != null) {
+                                healthRttMs[engine.id] = (System.nanoTime() - startedNs) / 1_000_000
+                            }
                             live[engine.id] = health != null
                             if (health != null) {
                                 readings.record(engine.id, health)
@@ -680,6 +686,11 @@ fun EnginesScreen(
                 }
                 append("Catalog saved: ").append(if (report.savedToCatalog) "yes" else "no").append("\n")
                 append(transportLine).append("\n")
+                append("Health RTT:\n")
+                snapshot.engines.forEach { entry ->
+                    append("• ").append(entry.name).append(": ")
+                    append(healthRttMs[entry.id]?.let { "$it ms" } ?: "—").append("\n")
+                }
                 if (report.movedTo.isNotBlank()) {
                     append("Active moved to: ").append(report.movedTo).append("\n")
                 }
