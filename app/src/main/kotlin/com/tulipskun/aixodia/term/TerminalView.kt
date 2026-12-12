@@ -642,6 +642,35 @@ class TerminalView @JvmOverloads constructor(
         invalidate()
     }
 
+    /** A copyable dump of what this view is actually showing, for debug dialogs. */
+    fun debugState(): String {
+        val em = emulator ?: return "view size: ${width}x$height\nno emulator bound"
+        val buffer = em.buffer
+        val page = buffer.scrollback + buffer.lines
+        val cell = if (cellHeight > 0f) cellHeight else 1f
+        val topIndex = if (page.isEmpty()) {
+            -1
+        } else {
+            (buffer.scrollback.size - (scrollTopPx / cell).toInt()).coerceIn(0, page.size - 1)
+        }
+        return buildString {
+            append("view size: ").append(width).append("x").append(height).append('\n')
+            append("cell: ").append(cellWidth).append(" x ").append(cellHeight)
+                .append(" baseline ").append(baseline).append('\n')
+            append("emulator: ").append(em.columns).append("x").append(em.rows)
+                .append(" cursor=").append(buffer.cursorRow).append(",").append(buffer.cursorCol)
+                .append(" alt=").append(em.alternateScreen).append('\n')
+            append("scrollback rows: ").append(buffer.scrollback.size)
+                .append(", live rows: ").append(buffer.lines.size)
+                .append(", live nonblank: ").append(buffer.lines.count { !it.isBlank() }).append('\n')
+            append("pan (scrollTopPx): ").append(scrollTopPx).append('\n')
+            append("top visible row: [").append(page.getOrNull(topIndex)?.text().orEmpty()).append("]\n")
+            append("first live row: [").append(buffer.lines.firstOrNull()?.text().orEmpty()).append("]\n")
+            append("last live row: [").append(buffer.lines.lastOrNull()?.text().orEmpty()).append("]\n")
+            append("contentVersion/cacheVersion: ").append(contentVersion).append("/").append(cacheVersion)
+        }
+    }
+
     fun scrollToBottom() {
         resetScroll()
         invalidate()

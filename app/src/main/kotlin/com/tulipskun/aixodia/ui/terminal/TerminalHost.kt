@@ -79,10 +79,12 @@ fun TerminalHost(
     val haptics by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
         initialValue = HapticStrength.LIGHT,
     )
+    val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
     TerminalWindow(
         socket = socket,
         ui = ui,
         onLeave = onLeave,
         haptics = haptics,
+        debugMode = debugMode,
     )
 }

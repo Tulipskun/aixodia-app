@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
@@ -93,7 +94,11 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -309,6 +314,7 @@ fun TerminalWindow(
     /** The system back button: leave the window, the shells still running. */
     onLeave: () -> Unit,
     haptics: HapticStrength = HapticStrength.LIGHT,
+    debugMode: Boolean = false,
 ) {
     val state by socket.state.collectAsStateWithLifecycle()
     val errorRes by socket.error.collectAsStateWithLifecycle()
@@ -552,6 +558,17 @@ fun TerminalWindow(
                         currentOnLeave()
                     },
                     onDismiss = { drawerScope.launch { drawerState.close() } },
+                    debugMode = debugMode,
+                    stateText = {
+                        val bound = terminalView.value
+                        buildString {
+                            append(bound?.debugState() ?: "no view bound")
+                            append("\nbound emulator is placeholder: ")
+                            append((bound?.emulator() === ui.placeholder).toString())
+                            append("\nactive grid is placeholder: ")
+                            append((ui.active === ui.placeholder).toString())
+                        }
+                    },
                 )
             }
         },
@@ -922,10 +939,13 @@ internal fun TerminalSidebar(
     onPickSession: (String) -> Unit,
     onLeave: () -> Unit,
     onDismiss: () -> Unit,
+    debugMode: Boolean = false,
+    stateText: () -> String = { "" },
 ) {
     // The tab a hold picked out, kept with the words that name it so the
     // confirmation can say which shell is about to stop.
     var pendingClose by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showState by remember { mutableStateOf(false) }
 
     Column(
         Modifier
@@ -1065,6 +1085,13 @@ internal fun TerminalSidebar(
 
         Spacer(Modifier.height(8.dp))
         HorizontalDivider(color = InkLine)
+        if (debugMode) {
+            SidebarAction(
+                label = "Terminal state",
+                icon = Icons.Default.Info,
+                onClick = { showState = true },
+            )
+        }
         SidebarAction(
             label = stringResource(R.string.terminal_leave),
             icon = Icons.AutoMirrored.Filled.ArrowBack,
@@ -1106,6 +1133,36 @@ internal fun TerminalSidebar(
             dismissButton = {
                 TextButton(onClick = { pendingClose = null }) {
                     Text(stringResource(R.string.terminal_cancel), color = InkDim)
+                }
+            },
+        )
+    }
+
+    if (showState) {
+        val text = stateText()
+        val clipboard = LocalClipboardManager.current
+        AlertDialog(
+            onDismissRequest = { showState = false },
+            containerColor = InkRaised,
+            titleContentColor = InkText,
+            textContentColor = InkDim,
+            title = { Text("Terminal state") },
+            text = {
+                SelectionContainer {
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = InkText,
+                    )
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(
+                        onClick = { clipboard.setText(AnnotatedString(text)) },
+                    ) { Text("Copy") }
+                    TextButton(onClick = { showState = false }) { Text("Close") }
                 }
             },
         )
