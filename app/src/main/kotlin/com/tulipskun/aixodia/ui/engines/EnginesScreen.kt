@@ -427,15 +427,6 @@ fun EnginesScreen(
                          meta = "${snapshot.engines.size} engines",
                     )
                 }
-                item(key = "updated") {
-                    Text(
-                         if (snapshot.fetchedAt > 0) "Updated just now"
-                        else "Showing the last saved list",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
                  if (loading.value && snapshot.engines.isEmpty()) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(Space.s5), Alignment.Center) {

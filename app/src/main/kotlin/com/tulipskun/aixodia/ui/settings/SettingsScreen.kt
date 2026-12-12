@@ -843,12 +843,6 @@ private fun EnginePickerSheet(
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh engine list")
                 }
             }
-            Text(
-                if (snapshot.fetchedAt > 0) "Updated ${snapshot.fetchedAt}"
-                else "No registry answer yet — showing the last saved list",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             Spacer(Modifier.height(8.dp))
             if (snapshot.engines.isEmpty()) {
                 Text("No engines in the registry. Start an engine, then refresh.",
