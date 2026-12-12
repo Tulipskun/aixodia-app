@@ -35,8 +35,8 @@ private const val CONNECT_TIMEOUT = 20_000L
 // retry within the same dial — the candidates are fixed — so redial
 // sooner (each redial re-gathers and rolls a fresh NAT delta) instead
 // of sitting out a minute per attempt.
-private const val DIAL_TIMEOUT = 15_000L
-private const val PROBE_TIMEOUT = 11_000L
+private const val DIAL_TIMEOUT = 8_000L
+private const val PROBE_TIMEOUT = 7_000L
 private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
 private const val RETRY_REDIAL_MAX = 5_000L

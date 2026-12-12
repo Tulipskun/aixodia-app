@@ -80,10 +80,7 @@ function suspendOrStop(peer) {
 
 function probe(peer) {
     if (peer.awaitingEcho) {
-        // 10s of silence, not 6s: a Wi-Fi roam or loss burst lasts
-        // seconds, and suspending on the first one flapped the
-        // transport between direct and WebSocket mid-session.
-        if (performance.now() - peer.sentAt >= 10000) suspendOrStop(peer);
+        if (performance.now() - peer.sentAt >= 6000) suspendOrStop(peer);
         return;
     }
     try {
@@ -91,10 +88,7 @@ function probe(peer) {
         peer.awaitingEcho = true;
         send(peer, `probe:${++peer.nonce}`);
     } catch (error) {
-        // Send-buffer congestion is not path death: skip this cycle
-        // and let the echo timeout (or the peer's) judge the path.
-        peer.awaitingEcho = false;
-        if (!peer.proved) stop(peer, true);
+        suspendOrStop(peer);
     }
 }
 
@@ -127,9 +121,7 @@ function receive(peer, message) {
                 try {
                     send(peer, `echo:${message.substring(6)}`);
                 } catch (error) {
-                    // Transient congestion: the peer re-probes in 2s.
-                    // Suspending here flapped the transport on every
-                    // full send buffer during bulk transfers.
+                    suspendOrStop(peer);
                     return;
                 }
                 peer.echoed = true;
