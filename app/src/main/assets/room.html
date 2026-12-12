@@ -10,14 +10,18 @@ const maxPacket = 16 * 1024 + 14;
 const maxBuffered = 1024 * 1024;
 const emit = message => RoomBridge.post(JSON.stringify(message));
 
+// Several sub-attempts race per channel (parallel dials, first proved
+// wins), so peers are keyed by channel AND wire attempt id.
+const keyOf = peer => `${peer.ch}#${peer.attempt}`;
+
 function report(peer, type, fields = {}) {
-    if (peers.get(peer.ch) === peer) emit({type, ch: peer.ch, attempt: peer.attempt, ...fields});
+    if (peers.get(keyOf(peer)) === peer) emit({type, ch: peer.ch, attempt: peer.attempt, ...fields});
 }
 
 function stop(peer, notify) {
-    if (peers.get(peer.ch) !== peer) return;
+    if (peers.get(keyOf(peer)) !== peer) return;
     if (notify) report(peer, 'down');
-    peers.delete(peer.ch);
+    peers.delete(keyOf(peer));
     clearInterval(peer.timer);
     peer.pc.close();
 }
@@ -141,18 +145,19 @@ function receive(peer, message) {
 }
 
 async function start(ch, attempt) {
-    const old = peers.get(ch);
+    const key = `${ch}#${attempt}`;
+    const old = peers.get(key);
     if (old) stop(old, false);
     let peer;
     try {
         const pc = new RTCPeerConnection({iceServers});
         peer = {ch, attempt, pc, nonce: 0, proved: false, out: [], remote: [], signaling: Promise.resolve()};
-        peers.set(ch, peer);
+        peers.set(key, peer);
         const dc = pc.createDataChannel(ch, {ordered: true});
         peer.dc = dc;
         dc.binaryType = 'arraybuffer';
         dc.onopen = () => {
-            if (peers.get(ch) !== peer) return;
+            if (peers.get(key) !== peer) return;
             peer.timer = setInterval(() => probe(peer), 2000);
             probe(peer);
         };
@@ -178,19 +183,22 @@ async function start(ch, attempt) {
             // detector; only the terminal states stop the peer at once.
             if (['failed', 'closed'].includes(pc.connectionState)) stop(peer, true);
         };
-        const local = [];
-        let offered = false;
+        // Candidates only exist after setLocalDescription, which is
+        // deferred until the answer arrives (see below), so they can
+        // be reported immediately.
         pc.onicecandidate = event => {
-            if (!event.candidate) return;
-            const candidate = event.candidate.toJSON();
-            if (offered) report(peer, 'ice', {candidate});
-            else local.push(candidate);
+            if (event.candidate) report(peer, 'ice', {candidate: event.candidate.toJSON()});
         };
         const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
+        // Do NOT setLocalDescription yet: that is what starts ICE
+        // gathering, whose STUN binding fixes our reflexive port.
+        // Setting it seconds before the first connectivity check (the
+        // whole offer/answer round trip) let the shared NAT counter
+        // run far ahead, inflating the port delta the peer's spray
+        // must hit. Defer it until the answer is in hand; gathering
+        // and the first checks then start within ~100ms of each other.
+        peer.pendingOffer = offer;
         report(peer, 'offer', {sdp: offer.sdp});
-        offered = true;
-        for (const candidate of local) report(peer, 'ice', {candidate});
     } catch (error) {
         if (peer) stop(peer, true);
         else emit({type: 'down', ch, attempt});
@@ -203,8 +211,8 @@ window.room = command => {
         start(ch, attempt);
         return;
     }
-    const peer = peers.get(ch);
-    if (!peer || peer.attempt !== attempt) return;
+    const peer = peers.get(`${ch}#${attempt}`);
+    if (!peer) return;
     if (type === 'down') {
         stop(peer, false);
     } else if (type === 'packet') {
@@ -216,8 +224,12 @@ window.room = command => {
         drain(peer);
     } else {
         peer.signaling = peer.signaling.then(async () => {
-            if (peers.get(ch) !== peer) return;
+            if (peers.get(keyOf(peer)) !== peer) return;
             if (type === 'answer') {
+                if (peer.pendingOffer) {
+                    await peer.pc.setLocalDescription(peer.pendingOffer);
+                    peer.pendingOffer = null;
+                }
                 await peer.pc.setRemoteDescription({type: 'answer', sdp: command.sdp});
                 for (const candidate of peer.remote) await addRemote(peer, candidate);
                 peer.remote.length = 0;

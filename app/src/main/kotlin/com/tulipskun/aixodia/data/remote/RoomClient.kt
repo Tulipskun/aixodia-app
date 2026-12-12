@@ -41,6 +41,16 @@ private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
 private const val RETRY_REDIAL_MAX = 5_000L
 
+/** Parallel dials per channel group. Each sub-attempt is a separate peer
+ * (own socket, own NAT mapping roll, own spray band); the first to prove
+ * wins and the rest close, so the heavy cost lasts only while punching. */
+private const val SUBS_PER_GROUP = 3
+private const val SUB_STAGGER_MS = 400L
+
+/** Wire attempt ids are group*WIRE_STRIDE+sub, keeping them monotonic per
+ * link (the engine accepts increasing ids) with room for every sub. */
+private const val WIRE_STRIDE = 8
+
 internal fun interface RoomRtcFactory {
     fun create(receive: (String) -> Unit): RoomRtc
 }
@@ -144,14 +154,23 @@ class RoomClient internal constructor(
         val reorder = TreeMap<Long, RoomPacket>()
         val changed = MutableStateFlow(0L)
         var nextAttempt = 0
-        var attempt: Attempt? = null
+
+        /** Live sub-attempts of the current dial group, racing in parallel.
+         * The first to prove becomes [winner]; the rest are closed. */
+        val subs = mutableListOf<Attempt>()
+        var winner: Attempt? = null
+        var groupEverProved = false
+
+        /** Sub-attempts launched for the current group (staggered starts). */
+        var launched = 0
+        var nextLaunchAt = 0L
         var retryAt = 0L
         var retryDelay = RETRY_MIN
 
         fun wake() { changed.value += 1 }
     }
 
-    private class Attempt(val id: Int, val startedAt: Long) {
+    private class Attempt(val id: Int, val wireId: Int, val startedAt: Long) {
         var provedAt: Long? = null
 
         /** Whether this attempt ever proved. A stalled once-proved attempt is
@@ -353,9 +372,17 @@ class RoomClient internal constructor(
                     stream.credit += 1
                     link.wake()
                 }
-                "answer", "ice", "down" -> if (message.getInt("attempt") == link.attempt?.id) {
-                    if (message.getString("type") == "down") fallback(link, notify = false)
-                    else if (peer?.post(message) != true) fallback(link)
+                "answer", "ice", "down" -> {
+                    val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") }
+                    if (sub != null) {
+                        if (message.getString("type") == "down") {
+                            removeSub(link, sub, notify = false)
+                            endGroupIfDead(link)
+                        } else if (peer?.post(message) != true) {
+                            removeSub(link, sub, notify = true)
+                            endGroupIfDead(link)
+                        }
+                    }
                 }
                 else -> throw IOException("Unknown room control")
             }
@@ -365,10 +392,13 @@ class RoomClient internal constructor(
             val seq = ++link.sent
             val packet = RoomPacket(link.channel, seq, stream, kind, bytes).encode()
             link.pending[seq] = packet
-            val attempt = link.attempt
-            if (attempt?.provedAt != null) {
-                val direct = control("packet", link).put("attempt", attempt.id).put("bytes", packet.base64())
-                if (peer?.post(direct) != true) fallback(link)
+            val winner = link.winner?.takeIf { it.provedAt != null }
+            if (winner != null) {
+                val direct = control("packet", link).put("attempt", winner.wireId).put("bytes", packet.base64())
+                if (peer?.post(direct) != true) {
+                    removeSub(link, winner, notify = true)
+                    endGroupIfDead(link)
+                }
             } else {
                 sendWebSocket(packet)
             }
@@ -384,15 +414,16 @@ class RoomClient internal constructor(
             if (socket?.send(message.toString()) != true) stop(IOException("Room control send failed"))
         }
 
-        private fun fallback(link: Link, notify: Boolean = true) {
-            val attempt = link.attempt ?: return
-            link.attempt = null
-            val down = control("down", link).put("attempt", attempt.id)
+        /** Close one sub-attempt. If it was the winner, unacked packets
+         * replay over the WebSocket (they may have been sent direct). */
+        private fun removeSub(link: Link, sub: Attempt, notify: Boolean) {
+            if (!link.subs.remove(sub)) return
+            val wasWinner = link.winner === sub
+            if (wasWinner) link.winner = null
+            val down = control("down", link).put("attempt", sub.wireId)
             peer?.post(down)
-            link.retryAt = now() + link.retryDelay
-            link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
             if (notify) sendControl(down)
-            if (attempt.provedAt != null || attempt.everProved) {
+            if (wasWinner && sub.everProved) {
                 for (packet in link.pending.values.toList()) {
                     if (!sendWebSocket(packet)) break
                 }
@@ -400,13 +431,33 @@ class RoomClient internal constructor(
             publishDirect()
         }
 
-        /** Stop sending direct without giving up on the attempt: unacked
+        /** A group whose sub-attempts all launched and all died schedules
+         * the next group after the backoff; a live winner keeps it going. */
+        private fun endGroupIfDead(link: Link) {
+            if (link.subs.isNotEmpty() || link.winner != null || link.launched < SUBS_PER_GROUP) return
+            link.launched = 0
+            link.groupEverProved = false
+            link.retryAt = now() + link.retryDelay
+            link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
+        }
+
+        /** Tear down the whole group (bridge lost): close every sub and
+         * schedule the next group. */
+        private fun killGroup(link: Link, notify: Boolean = true) {
+            for (sub in link.subs.toList()) removeSub(link, sub, notify)
+            link.retryAt = now() + link.retryDelay
+            link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
+            link.launched = 0
+            link.groupEverProved = false
+            publishDirect()
+        }
+
+        /** Stop sending direct without giving up on the winner: unacked
          * packets go back over the WebSocket and the peer's probes keep
          * trying to reprove, so a hiccup costs seconds, not a redial. */
-        private fun suspendDirect(link: Link) {
-            val attempt = link.attempt ?: return
-            if (attempt.provedAt == null) return
-            attempt.provedAt = null
+        private fun suspendDirect(link: Link, sub: Attempt) {
+            if (link.winner !== sub || sub.provedAt == null) return
+            sub.provedAt = null
             for (packet in link.pending.values.toList()) {
                 if (!sendWebSocket(packet)) break
             }
@@ -416,7 +467,7 @@ class RoomClient internal constructor(
         private fun publishDirect() {
             if (current !== this) return
             _directChannels.value = links
-                .filter { it.attempt?.provedAt != null }
+                .filter { it.winner?.provedAt != null }
                 .map { it.channel.label }
                 .toSet()
         }
@@ -444,21 +495,41 @@ class RoomClient internal constructor(
             if (peer != null && !peerReady && now >= peerRetryAt) losePeer()
             if (!peerReady) return
             for (link in links) {
-                val attempt = link.attempt
-                if (attempt == null && now >= link.retryAt) {
-                    val id = ++link.nextAttempt
-                    link.attempt = Attempt(id, now)
-                    if (peer?.post(control("start", link).put("attempt", id)) != true) fallback(link)
-                } else if (attempt != null) {
-                    val last = attempt.provedAt
-                    if (last == null && !attempt.everProved &&
-                        now - attempt.startedAt >= DIAL_TIMEOUT
-                    ) {
-                        fallback(link)
-                    } else if (last != null && now - last >= PROBE_TIMEOUT) {
-                        suspendDirect(link)
+                // Start a new dial group when the previous one is gone.
+                if (link.subs.isEmpty() && link.launched == 0 && now >= link.retryAt) {
+                    link.nextAttempt += 1
+                    link.groupEverProved = false
+                    link.nextLaunchAt = now
+                }
+                // Launch staggered cold sub-attempts until one wins. The
+                // stagger decorrelates each sub's NAT mapping roll and
+                // spreads the transient CPU cost of punching.
+                if (link.winner == null && link.launched < SUBS_PER_GROUP &&
+                    now >= link.nextLaunchAt
+                ) {
+                    val sub = Attempt(
+                        link.nextAttempt,
+                        link.nextAttempt * WIRE_STRIDE + link.launched,
+                        now,
+                    )
+                    link.subs += sub
+                    link.launched += 1
+                    link.nextLaunchAt = now + SUB_STAGGER_MS
+                    if (peer?.post(control("start", link).put("attempt", sub.wireId)) != true) {
+                        removeSub(link, sub, notify = true)
                     }
                 }
+                for (sub in link.subs.toList()) {
+                    val last = sub.provedAt
+                    if (last == null && !sub.everProved &&
+                        now - sub.startedAt >= DIAL_TIMEOUT
+                    ) {
+                        removeSub(link, sub, notify = true)
+                    } else if (last != null && now - last >= PROBE_TIMEOUT) {
+                        suspendDirect(link, sub)
+                    }
+                }
+                endGroupIfDead(link)
             }
         }
 
@@ -475,24 +546,42 @@ class RoomClient internal constructor(
                 )
                 return
             }
-            val attempt = link.attempt?.takeIf { it.id == message.getInt("attempt") } ?: return
+            val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") } ?: return
             when (message.getString("type")) {
                 "offer", "ice" -> sendControl(message)
                 "proved" -> {
-                    attempt.provedAt = now()
-                    attempt.everProved = true
+                    sub.provedAt = now()
+                    sub.everProved = true
+                    link.groupEverProved = true
                     link.retryDelay = RETRY_MIN
+                    if (link.winner == null) {
+                        // First to prove wins the group; close the losers
+                        // so only the punched path keeps consuming probes.
+                        link.winner = sub
+                        for (other in link.subs.filter { it !== sub }) {
+                            removeSub(link, other, notify = true)
+                        }
+                    } else if (link.winner !== sub) {
+                        removeSub(link, sub, notify = true)
+                    }
                     publishDirect()
                 }
-                "suspended" -> suspendDirect(link)
-                "down" -> fallback(link)
+                "suspended" -> suspendDirect(link, sub)
+                "down" -> {
+                    removeSub(link, sub, notify = true)
+                    endGroupIfDead(link)
+                }
                 "packet" -> {
                     val packet = try {
                         message.getString("bytes").decodeBase64()?.let(RoomPacket::decode)
                     } catch (_: IOException) {
                         null
                     }
-                    if (packet?.channel == link.channel) receive(link, packet) else fallback(link)
+                    if (packet?.channel == link.channel) receive(link, packet)
+                    else {
+                        removeSub(link, sub, notify = true)
+                        endGroupIfDead(link)
+                    }
                 }
             }
         }
@@ -503,7 +592,7 @@ class RoomClient internal constructor(
             peer = null
             peerReady = false
             peerRetryAt = now() + RETRY_MAX
-            links.forEach { fallback(it) }
+            links.forEach { killGroup(it) }
         }
 
         private fun link(message: JSONObject): Link = links.firstOrNull { it.channel.label == message.getString("ch") }
