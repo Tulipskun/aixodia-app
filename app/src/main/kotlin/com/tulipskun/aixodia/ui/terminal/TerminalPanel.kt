@@ -122,6 +122,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberUpdatedState
 import com.tulipskun.aixodia.HapticStrength
@@ -140,6 +141,7 @@ import com.tulipskun.aixodia.term.TerminalView
 import com.tulipskun.aixodia.ui.display.drawerFloorGuard
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -187,6 +189,9 @@ private const val WRITE_CHUNK = 16 * 1024
 /** How long a just-entered alternate screen may stay blank before the resize bounce asks the program to repaint. */
 private const val ALT_BLANK_CHECK_MS = 150L
 
+/** How long after entering the terminal to wait for its replay to land the alternate screen before giving up the blank check. */
+private const val ALT_ENTRY_TIMEOUT_MS = 5_000L
+
 private const val KEY_REPEAT_FIRST_MS = 400L
 private const val KEY_REPEAT_MS = 100L
 
@@ -211,6 +216,8 @@ class TerminalUiState(private val socket: TerminalSocket) {
 
     /** The last measured size, so a tab built while hidden already fits. */
     var grid: Pair<Int, Int>? = null
+
+
 
     private val output = object : TerminalOutput {
         // Anything an emulator owes the shell — a device-status reply, a mouse
@@ -280,19 +287,7 @@ class TerminalUiState(private val socket: TerminalSocket) {
                     delay(16)
                     waitedForSize += 16
                 }
-                pumpTabOutput(output, emulatorFor(id)) {
-                    // A full-screen program repainted by a same-size SIGWINCH
-                    // kick often does nothing at all — the size did not
-                    // change, so it draws nothing — leaving the cleared
-                    // alternate screen blank until the next keypress. Bounce
-                    // the width down and back so the resize is real.
-                    val (cols, rows) = grid ?: (80 to 24)
-                    if (cols > 1) {
-                        socket.resize(cols - 1, rows)
-                        delay(90)
-                        socket.resize(cols, rows)
-                    }
-                }
+                pumpTabOutput(output, emulatorFor(id))
             }
         }
     }
@@ -468,6 +463,42 @@ fun TerminalWindow(
     // a hidden terminal keeps its grids current. Switching to a tab therefore
     // shows the live screen at once instead of reattaching and replaying.
 
+    // One-shot blank check, run only when the terminal is entered or the
+    // app returns from Recents — never as a standing poll. A replay that
+    // only clears and re-enters the alternate screen leaves it blank
+    // until the program redraws itself, and its same-size kick is not
+    // always enough to make it; if it is still blank shortly after the
+    // alternate screen lands, bounce the width so the resize is real.
+    val blankCheckScope = rememberCoroutineScope()
+
+    fun checkBlankAltOnce() {
+        blankCheckScope.launch {
+            val deadlineNs = System.nanoTime() + ALT_ENTRY_TIMEOUT_MS * 1_000_000L
+            while (System.nanoTime() < deadlineNs) {
+                val em = terminalView.value?.emulator()
+                if (em != null && em.alternateScreen) {
+                    delay(ALT_BLANK_CHECK_MS)
+                    if (em.alternateScreen && em.buffer.lines.all { it.isBlank() }) {
+                        val (cols, rows) = ui.grid ?: (80 to 24)
+                        if (cols > 1) {
+                            socket.resize(cols - 1, rows)
+                            delay(90)
+                            socket.resize(cols, rows)
+                        }
+                    }
+                    return@launch
+                }
+                delay(50)
+            }
+        }
+    }
+
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            checkBlankAltOnce()
+        }
+    }
+
     // Bind the visible tab. Switching is only an emulator swap: every tab's
     // socket and grid stayed alive while it was in the background.
     LaunchedEffect(activeSessionId) {
@@ -482,6 +513,7 @@ fun TerminalWindow(
         ui.active = em
         terminalView.value?.setEmulator(em)
         terminalView.value?.scrollToBottom()
+        checkBlankAltOnce()
     }
 
     val currentOnLeave by rememberUpdatedState(onLeave)
@@ -834,7 +866,6 @@ fun TerminalWindow(
 private suspend fun pumpTabOutput(
     output: Flow<ByteArray>,
     emulator: TerminalEmulator,
-    onBlankAltScreen: suspend () -> Unit,
 ) = coroutineScope {
     val pending = ByteArrayOutputStream(8 * 1024)
     val lock = Any()
@@ -846,28 +877,8 @@ private suspend fun pumpTabOutput(
         }
     }
     try {
-        var wasAlt = false
-        var altBounceArmed = true
-        var altSinceNs = 0L
         while (true) {
-            val signalled = withTimeoutOrNull(ALT_BLANK_CHECK_MS) { arrived.receive() }
-            if (signalled == null) {
-                // No new bytes arrived: a full-screen program that has
-                // not repainted since its replay reset would otherwise
-                // wait here forever, blank. This check lives in the
-                // loop (not a launched delay) so a pump replacement —
-                // which a session-list change causes mid-replay —
-                // re-arms it on its first batch instead of cancelling
-                // the one pending bounce.
-                if (altSinceNs > 0L &&
-                    System.nanoTime() - altSinceNs >= ALT_BLANK_CHECK_MS * 1_000_000L &&
-                    emulator.alternateScreen && emulator.buffer.lines.all { it.isBlank() }
-                ) {
-                    altSinceNs = 0L
-                    onBlankAltScreen()
-                }
-                continue
-            }
+            arrived.receive()
             delay(4)
             val batch = synchronized(lock) {
                 val b = pending.toByteArray()
@@ -895,28 +906,6 @@ private suspend fun pumpTabOutput(
                     if (at < batch.size) yield()
                 }
             }
-            // A replay that only clears and re-enters the alternate screen
-            // (the engine's frame for a full-screen program) leaves it blank
-            // until the program redraws itself, and its same-size kick is
-            // not always enough to make it. When this batch is the one that
-            // entered the alternate screen and it is still blank shortly
-            // after, ask for the resize bounce instead of waiting for the
-            // next keypress to happen to repaint it.
-            val nowAlt = emulator.alternateScreen
-            if (!nowAlt) {
-                altBounceArmed = true
-                altSinceNs = 0L
-            } else if (!wasAlt && altBounceArmed) {
-                altBounceArmed = false
-                altSinceNs = System.nanoTime()
-            } else if (altSinceNs > 0L &&
-                System.nanoTime() - altSinceNs >= ALT_BLANK_CHECK_MS * 1_000_000L &&
-                emulator.buffer.lines.all { it.isBlank() }
-            ) {
-                altSinceNs = 0L
-                onBlankAltScreen()
-            }
-            wasAlt = nowAlt
         }
     } finally {
         pump.cancel()
