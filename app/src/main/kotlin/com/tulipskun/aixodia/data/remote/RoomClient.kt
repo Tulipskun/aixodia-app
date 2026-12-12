@@ -575,7 +575,7 @@ class RoomClient internal constructor(
         }
 
         private fun udpActive(): Boolean =
-            udpLastRxAt > 0 && now() - udpLastRxAt < 6_000
+            udpLastRxAt > 0 && now() - udpLastRxAt < 15_000
 
         private fun udpKey(): ByteArray {
             val token = authorization.removePrefix("Bearer ").trim()
@@ -663,6 +663,7 @@ class RoomClient internal constructor(
             var nextHelloAt = 0L
             val helloPayload = ByteArray(8).also { udpRandom.nextBytes(it) }
             while (!socket.isClosed) {
+              try {
                 val endpoint = udpEndpoint
                 val nowMs = now()
                 if (endpoint != null && nowMs >= nextHelloAt) {
@@ -671,7 +672,7 @@ class RoomClient internal constructor(
                         nextHelloAt = nowMs + 1_000
                     } else {
                         udpSendTo(endpoint, 4, helloPayload)
-                        nextHelloAt = nowMs + 5_000
+                        nextHelloAt = nowMs + 2_000
                     }
                 }
                 val packet = DatagramPacket(buffer, buffer.size)
@@ -711,6 +712,10 @@ class RoomClient internal constructor(
                         if (decoded != null) receive(links[decoded.channel.ordinal], decoded)
                     }
                 }
+              } catch (err: Exception) {
+                if (socket.isClosed) break
+                logRoom("udp loop iteration failed: ${err.message}")
+              }
             }
         }
 
