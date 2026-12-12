@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
@@ -469,6 +470,7 @@ fun EnginesScreen(
                         ),
                         busy = message.value == engine.id,
                         readings = windows[engine.id],
+                        direct = engine.id == snapshot.activeId && directNow.isNotEmpty(),
                         onOpen = { pane ->
                             // A health answer from the last few seconds already
                             // proved this engine answers, so the tap can open
@@ -782,6 +784,7 @@ internal fun EngineCard(
     onOpen: (Place) -> Unit,
     onMore: () -> Unit,
     readings: EngineReadings? = null,
+    direct: Boolean = false,
 ) {
     val offline = !online
     Column(
@@ -811,13 +814,25 @@ internal fun EngineCard(
             )
             Spacer(Modifier.size(Space.s3))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(6.dp).background(
-                        if (offline) MaterialTheme.aixodia.offline
-                        else MaterialTheme.aixodia.online,
-                        CircleShape,
-                    ),
-                )
+                if (!offline && direct) {
+                    // Connected over a direct (P2P) channel: a bolt where the
+                    // plain state light sits. The green circle is the same
+                    // "online" over the room WebSocket.
+                    Icon(
+                        Icons.Default.Bolt,
+                        contentDescription = "P2P direct",
+                        tint = MaterialTheme.aixodia.online,
+                        modifier = Modifier.size(14.dp),
+                    )
+                } else {
+                    Box(
+                        Modifier.size(6.dp).background(
+                            if (offline) MaterialTheme.aixodia.offline
+                            else MaterialTheme.aixodia.online,
+                            CircleShape,
+                        ),
+                    )
+                }
                 Spacer(Modifier.size(Space.s2))
                 Text(
                     // The word is the state, always: a subtitle that says "up 12h"
