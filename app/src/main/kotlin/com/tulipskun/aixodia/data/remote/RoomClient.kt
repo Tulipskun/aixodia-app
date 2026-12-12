@@ -191,6 +191,11 @@ class RoomClient internal constructor(
         var provedAt: Long? = null
         var lastEchoAt: Long = 0
 
+        /** Whether this sub's offer ever came back from the bridge. A sub
+         * that dials out without one means the WebView never executed
+         * the start command at all (wedged renderer, ready flag stale). */
+        var offerSeen: Boolean = false
+
         /** When this sub's ICE first connected (0 = not yet). The dial
          * deadline counts from here when present, and no further subs
          * launch while one is connected: its DTLS/probe stage is the
@@ -571,7 +576,19 @@ class RoomClient internal constructor(
                     if (last == null && !sub.everProved &&
                         now - deadlineStart >= DIAL_TIMEOUT
                     ) {
+                        if (!sub.offerSeen) {
+                            // The bridge never executed this start (no
+                            // offer ever came back): a wedged renderer
+                            // that still reports ready. Two in a row
+                            // recreates the whole WebView.
+                            preOfferFailures += 1
+                            publishBridge()
+                        }
                         removeSub(link, sub, notify = true)
+                        if (preOfferFailures >= 2) {
+                            losePeer()
+                            return
+                        }
                     } else if (last != null && now - last >= PROBE_TIMEOUT) {
                         suspendDirect(link, sub)
                     } else if (sub.everProved && last == null && sub.lastEchoAt > 0 &&
@@ -627,9 +644,12 @@ class RoomClient internal constructor(
             val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") } ?: return
             when (message.getString("type")) {
                 "offer", "ice" -> {
-                    if (message.getString("type") == "offer" && preOfferFailures > 0) {
-                        preOfferFailures = 0
-                        publishBridge()
+                    if (message.getString("type") == "offer") {
+                        sub.offerSeen = true
+                        if (preOfferFailures > 0) {
+                            preOfferFailures = 0
+                            publishBridge()
+                        }
                     }
                     sendControl(message)
                 }
