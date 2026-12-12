@@ -57,6 +57,11 @@ private const val WIRE_STRIDE = 8
 private const val PEER_READY_TIMEOUT = 6_000L
 private const val PEER_RECREATE_DELAY = 5_000L
 
+/** A winner that proved once but has not echoed for this long is a
+ * zombie (its JS peer froze without reporting down): reap it so the
+ * group can redial instead of waiting forever on a dead peer. */
+private const val WINNER_REAP_MS = 30_000L
+
 internal fun interface RoomRtcFactory {
     fun create(receive: (String) -> Unit): RoomRtc
 }
@@ -184,6 +189,7 @@ class RoomClient internal constructor(
 
     private class Attempt(val id: Int, val wireId: Int, val startedAt: Long) {
         var provedAt: Long? = null
+        var lastEchoAt: Long = 0
 
         /** Whether this attempt ever proved. A stalled once-proved attempt is
          * suspended (traffic back on the WebSocket) but kept alive to
@@ -252,7 +258,11 @@ class RoomClient internal constructor(
             if (failure != null) return@synchronized
             try {
                 block()
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
+                // Not just Exception: an Error escaping the tick loop used
+                // to kill it silently, leaving a zombie connection (open
+                // socket, ready bridge, no dials ever again). Tearing the
+                // connection down lets the caller reconnect cleanly.
                 stop(IOException("Room session failed", err))
             }
         }
@@ -493,6 +503,7 @@ class RoomClient internal constructor(
             _bridgeState.value = buildString {
                 append(if (peerReady) "ready" else "not ready")
                 append(" · gen $peerGeneration")
+                append(" · subs=${links.sumOf { it.subs.size }} launched=${links.sumOf { it.launched }}")
                 if (preOfferFailures > 0) append(" · pre-offer fails $preOfferFailures")
                 lastStartError?.let { append(" · $it") }
             }
@@ -555,10 +566,18 @@ class RoomClient internal constructor(
                         removeSub(link, sub, notify = true)
                     } else if (last != null && now - last >= PROBE_TIMEOUT) {
                         suspendDirect(link, sub)
+                    } else if (sub.everProved && last == null && sub.lastEchoAt > 0 &&
+                        now - sub.lastEchoAt >= WINNER_REAP_MS
+                    ) {
+                        // Winner proved once, then went silent without a
+                        // down report (frozen JS peer): reap it so the
+                        // group redials instead of stalling forever.
+                        removeSub(link, sub, notify = true)
                     }
                 }
                 endGroupIfDead(link)
             }
+            publishBridge()
         }
 
         private fun peerEvent(message: JSONObject) {
@@ -603,6 +622,7 @@ class RoomClient internal constructor(
                 }
                 "proved" -> {
                     sub.provedAt = now()
+                    sub.lastEchoAt = now()
                     sub.everProved = true
                     link.groupEverProved = true
                     link.retryDelay = RETRY_MIN
