@@ -416,6 +416,13 @@ class RoomClient internal constructor(
         }
 
         private fun control(message: JSONObject) {
+            // Channel-less controls first: they have no "ch" field, and
+            // resolving a link for them used to throw before the type
+            // dispatch could ignore them.
+            if (message.getString("type") == "udp_endpoint") {
+                logRoom("udp endpoint ${message.optString("addr")}")
+                return
+            }
             val link = link(message)
             when (message.getString("type")) {
                 "ack" -> {
@@ -430,7 +437,6 @@ class RoomClient internal constructor(
                     stream.credit += 1
                     link.wake()
                 }
-                "udp_endpoint" -> logRoom("udp endpoint ${message.optString("addr")}")
                 "answer", "ice", "down" -> {
                     val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") }
                     if (sub != null) {
