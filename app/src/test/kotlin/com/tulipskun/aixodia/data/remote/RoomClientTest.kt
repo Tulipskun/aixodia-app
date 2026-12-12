@@ -68,7 +68,8 @@ class RoomClientTest {
             assertEquals(RoomPacket(RoomChannel.TERM, 2, term.id, RoomKind.BINARY, "still open".encodeUtf8()), peer.next())
 
             val retry = rtc.next("start").getInt("attempt")
-            assertEquals(attempt + 1, retry)
+            // Wire ids are group*8+sub: the retry is the next group's sub 0.
+            assertEquals(attempt + 8, retry)
             rtc.event(rtc.files("proved", retry))
             files.send(RoomKind.DATA, "direct again".encodeUtf8())
             assertEquals(unacknowledged.seq + 1, rtc.packet().seq)

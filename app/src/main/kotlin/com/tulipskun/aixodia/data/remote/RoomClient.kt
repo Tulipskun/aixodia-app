@@ -183,6 +183,12 @@ class RoomClient internal constructor(
         /** Sub-attempts launched for the current group (staggered starts). */
         var launched = 0
         var nextLaunchAt = 0L
+
+        /** Whether a dial group is currently constituted. Launching subs
+         * requires this: after a group dies, `launched` resets at once
+         * but the next group id is only assigned once the retry delay
+         * elapses, and launching in between reused the dead group's id. */
+        var groupActive = false
         var retryAt = 0L
         var retryDelay = RETRY_MIN
 
@@ -475,6 +481,7 @@ class RoomClient internal constructor(
         private fun endGroupIfDead(link: Link) {
             if (link.subs.isNotEmpty() || link.winner != null || link.launched < SUBS_PER_GROUP) return
             link.launched = 0
+            link.groupActive = false
             link.groupEverProved = false
             link.retryAt = now() + link.retryDelay
             link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
@@ -487,6 +494,7 @@ class RoomClient internal constructor(
             link.retryAt = now() + link.retryDelay
             link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
             link.launched = 0
+            link.groupActive = false
             link.groupEverProved = false
             publishDirect()
         }
@@ -548,15 +556,16 @@ class RoomClient internal constructor(
             if (!peerReady) return
             for (link in links) {
                 // Start a new dial group when the previous one is gone.
-                if (link.subs.isEmpty() && link.launched == 0 && now >= link.retryAt) {
+                if (!link.groupActive && link.subs.isEmpty() && now >= link.retryAt) {
                     link.nextAttempt += 1
+                    link.groupActive = true
                     link.groupEverProved = false
                     link.nextLaunchAt = now
                 }
                 // Launch staggered cold sub-attempts until one wins. The
                 // stagger decorrelates each sub's NAT mapping roll and
                 // spreads the transient CPU cost of punching.
-                if (link.winner == null && link.launched < SUBS_PER_GROUP &&
+                if (link.groupActive && link.winner == null && link.launched < SUBS_PER_GROUP &&
                     link.subs.none { it.iceConnectedAt > 0 } &&
                     now >= link.nextLaunchAt
                 ) {
