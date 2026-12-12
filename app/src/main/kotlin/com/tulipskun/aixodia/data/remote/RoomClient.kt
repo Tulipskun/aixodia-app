@@ -250,6 +250,8 @@ class RoomClient internal constructor(
         @Volatile private var udpLastRxAt: Long = 0
         @Volatile private var udpProvedFlag: Boolean = false
         private val udpRandom = SecureRandom()
+        private val udpSendCounter = java.util.concurrent.atomic.AtomicLong(1)
+        private val udpFragSeq = java.util.concurrent.atomic.AtomicInteger(1)
         private val startedAt = now()
 
         fun start() {
@@ -601,6 +603,7 @@ class RoomClient internal constructor(
             if (udpSocket == null) {
                 try {
                     udpSocket = DatagramSocket().apply { soTimeout = 200 }
+                    udpSendCounter.set((udpRandom.nextLong() and 0x3FFFFFFFFFFFFFFFL) or 1L)
                 } catch (err: Exception) {
                     logRoom("udp socket failed: ${err.message}")
                     return
@@ -609,12 +612,27 @@ class RoomClient internal constructor(
             }
         }
 
-        private fun udpSeal(kind: Byte, payload: ByteArray): ByteArray? {
+        private fun udpSeal(
+            kind: Byte,
+            payload: ByteArray,
+            fragId: Int = 0,
+            fragIndex: Int = 0,
+            fragCount: Int = 1,
+        ): ByteArray? {
             return try {
                 val nonce = ByteArray(12).also { udpRandom.nextBytes(it) }
                 val cipher = Cipher.getInstance("ChaCha20-Poly1305")
                 cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(udpKey(), "ChaCha20-Poly1305"), IvParameterSpec(nonce))
-                val plain = byteArrayOf(0xA1.toByte(), kind) + payload
+                val counter = udpSendCounter.getAndIncrement()
+                val plain = ByteArray(18 + payload.size)
+                plain[0] = 0xA1.toByte()
+                plain[1] = kind
+                var o = 2
+                for (shift in 56 downTo 0 step 8) { plain[o++] = (counter shr shift).toByte() }
+                for (shift in 24 downTo 0 step 8) { plain[o++] = (fragId shr shift).toByte() }
+                for (shift in 8 downTo 0 step 8) { plain[o++] = (fragIndex shr shift).toByte() }
+                for (shift in 8 downTo 0 step 8) { plain[o++] = (fragCount shr shift).toByte() }
+                payload.copyInto(plain, o)
                 nonce + cipher.doFinal(plain)
             } catch (err: Exception) {
                 logRoom("udp seal failed: ${err.message}")
@@ -622,14 +640,24 @@ class RoomClient internal constructor(
             }
         }
 
-        private fun udpOpen(data: ByteArray, length: Int): Pair<Byte, ByteArray>? {
+        private fun udpOpen(data: ByteArray, length: Int): UdpFrame? {
             return try {
                 if (length <= 12 + 16) return null
                 val nonce = data.copyOfRange(0, 12)
                 val cipher = Cipher.getInstance("ChaCha20-Poly1305")
                 cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(udpKey(), "ChaCha20-Poly1305"), IvParameterSpec(nonce))
                 val plain = cipher.doFinal(data, 12, length - 12)
-                if (plain.size < 2 || plain[0] != 0xA1.toByte()) null else plain[1] to plain.copyOfRange(2, plain.size)
+                if (plain.size < 18 || plain[0] != 0xA1.toByte()) {
+                    null
+                } else {
+                    var counter = 0L
+                    for (i in 2 until 10) counter = (counter shl 8) or (plain[i].toLong() and 0xFF)
+                    var fragId = 0
+                    for (i in 10 until 14) fragId = (fragId shl 8) or (plain[i].toInt() and 0xFF)
+                    val fragIndex = ((plain[14].toInt() and 0xFF) shl 8) or (plain[15].toInt() and 0xFF)
+                    val fragCount = ((plain[16].toInt() and 0xFF) shl 8) or (plain[17].toInt() and 0xFF)
+                    UdpFrame(plain[1], counter, fragId, fragIndex, fragCount, plain.copyOfRange(18, plain.size))
+                }
             } catch (err: Exception) {
                 null
             }
@@ -647,9 +675,26 @@ class RoomClient internal constructor(
 
         private fun sendUdpPacket(packet: ByteString): Boolean {
             val endpoint = udpEndpoint ?: return false
-            val datagram = udpSeal(3, packet.toByteArray()) ?: return false
+            val socket = udpSocket ?: return false
+            val bytes = packet.toByteArray()
             return try {
-                udpSocket?.send(DatagramPacket(datagram, datagram.size, endpoint))
+                if (bytes.size <= 1200) {
+                    val datagram = udpSeal(3, bytes) ?: return false
+                    socket.send(DatagramPacket(datagram, datagram.size, endpoint))
+                } else {
+                    val fragId = udpFragSeq.getAndIncrement()
+                    val count = (bytes.size + 1199) / 1200
+                    var offset = 0
+                    var index = 0
+                    while (offset < bytes.size) {
+                        val end = minOf(offset + 1200, bytes.size)
+                        val chunk = bytes.copyOfRange(offset, end)
+                        val datagram = udpSeal(3, chunk, fragId, index, count) ?: return false
+                        socket.send(DatagramPacket(datagram, datagram.size, endpoint))
+                        offset = end
+                        index++
+                    }
+                }
                 true
             } catch (err: Exception) {
                 logRoom("udp data send failed: ${err.message}")
@@ -660,6 +705,8 @@ class RoomClient internal constructor(
         private fun udpLoop() {
             val socket = udpSocket ?: return
             val buffer = ByteArray(65_536)
+            val window = ReplayWindow()
+            val frags = HashMap<Int, UdpFrag>()
             var nextHelloAt = 0L
             val helloPayload = ByteArray(8).also { udpRandom.nextBytes(it) }
             while (!socket.isClosed) {
@@ -691,7 +738,13 @@ class RoomClient internal constructor(
                 // port than the announced one. The IP must match; the
                 // AEAD decryption below is the authentication.
                 if (endpoint == null || packet.address != endpoint.address) continue
-                val (kind, payload) = udpOpen(packet.data, packet.length) ?: continue
+                val frame = udpOpen(packet.data, packet.length) ?: continue
+                if (!window.accept(frame.counter)) {
+                    logRoom("udp replay dropped counter=${frame.counter}")
+                    continue
+                }
+                val kind = frame.kind
+                val payload = frame.payload
                 udpLastRxAt = now()
                 if (!udpProvedFlag) {
                     udpProvedFlag = true
@@ -703,13 +756,18 @@ class RoomClient internal constructor(
                 }
                 when (kind.toInt()) {
                     1 -> udpSendTo(endpoint, 2, payload)
-                    3 -> handle {
-                        val decoded = try {
-                            RoomPacket.decode(payload.toByteString())
-                        } catch (_: Exception) {
-                            null
+                    3 -> {
+                        val whole = reassembleUdp(frags, frame, now())
+                        if (whole != null) {
+                            handle {
+                                val decoded = try {
+                                    RoomPacket.decode(whole.toByteString())
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (decoded != null) receive(links[decoded.channel.ordinal], decoded)
+                            }
                         }
-                        if (decoded != null) receive(links[decoded.channel.ordinal], decoded)
                     }
                 }
               } catch (err: Exception) {
@@ -717,6 +775,32 @@ class RoomClient internal constructor(
                 logRoom("udp loop iteration failed: ${err.message}")
               }
             }
+        }
+
+        private fun reassembleUdp(
+            frags: HashMap<Int, UdpFrag>,
+            frame: UdpFrame,
+            nowMs: Long,
+        ): ByteArray? {
+            if (frame.fragCount <= 1) return frame.payload
+            if (frame.fragCount == 0 || frame.fragIndex >= frame.fragCount) return null
+            frags.entries.removeIf { it.value.expiresAtMs < nowMs }
+            val buf = frags.getOrPut(frame.fragId) {
+                UdpFrag(frame.fragCount, expiresAtMs = nowMs + 5_000)
+            }
+            if (buf.count != frame.fragCount) {
+                frags.remove(frame.fragId)
+                return null
+            }
+            buf.expiresAtMs = nowMs + 5_000
+            buf.chunks[frame.fragIndex] = frame.payload
+            if (buf.chunks.size < frame.fragCount) return null
+            frags.remove(frame.fragId)
+            val out = java.io.ByteArrayOutputStream()
+            for (i in 0 until frame.fragCount) {
+                out.write(buf.chunks[i] ?: return null)
+            }
+            return out.toByteArray()
         }
 
         private fun publishBridge() {
@@ -977,4 +1061,47 @@ internal class RoomStream(private val transport: Transport, val channel: RoomCha
     }
 
     fun close(cause: IOException = IOException("Room stream cancelled")) = transport.cancel(this, cause)
+}
+
+
+private class UdpFrag(
+    val count: Int,
+    val chunks: MutableMap<Int, ByteArray> = HashMap(),
+    var expiresAtMs: Long,
+)
+
+private class UdpFrame(
+    val kind: Byte,
+    val counter: Long,
+    val fragId: Int,
+    val fragIndex: Int,
+    val fragCount: Int,
+    val payload: ByteArray,
+)
+
+/** Sliding replay window over sender counters: newest wins, unseen
+ * counters within the previous 64 still accept, replays drop. */
+private class ReplayWindow {
+    private var max: Long = 0
+    private var seen: Long = 0
+
+    fun accept(counter: Long): Boolean {
+        if (max == 0L) {
+            max = counter
+            seen = 1
+            return true
+        }
+        if (counter > max) {
+            val shift = minOf(counter - max, 63).toInt()
+            seen = (seen shl shift) or 1
+            max = counter
+            return true
+        }
+        val back = max - counter
+        if (back >= 64) return false
+        val bit = 1L shl back.toInt()
+        if (seen and bit != 0L) return false
+        seen = seen or bit
+        return true
+    }
 }
