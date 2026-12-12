@@ -45,7 +45,7 @@ private const val RETRY_REDIAL_MAX = 5_000L
  * (own socket, own NAT mapping roll, own spray band); the first to prove
  * wins and the rest close, so the heavy cost lasts only while punching. */
 private const val SUBS_PER_GROUP = 3
-private const val SUB_STAGGER_MS = 400L
+private const val SUB_STAGGER_MS = 1_200L
 
 /** Wire attempt ids are group*WIRE_STRIDE+sub, keeping them monotonic per
  * link (the engine accepts increasing ids) with room for every sub. */
@@ -190,6 +190,12 @@ class RoomClient internal constructor(
     private class Attempt(val id: Int, val wireId: Int, val startedAt: Long) {
         var provedAt: Long? = null
         var lastEchoAt: Long = 0
+
+        /** When this sub's ICE first connected (0 = not yet). The dial
+         * deadline counts from here when present, and no further subs
+         * launch while one is connected: its DTLS/probe stage is the
+         * likely winner and parallel handshakes only contend for CPU. */
+        var iceConnectedAt: Long = 0
 
         /** Whether this attempt ever proved. A stalled once-proved attempt is
          * suspended (traffic back on the WebSocket) but kept alive to
@@ -544,6 +550,7 @@ class RoomClient internal constructor(
                 // stagger decorrelates each sub's NAT mapping roll and
                 // spreads the transient CPU cost of punching.
                 if (link.winner == null && link.launched < SUBS_PER_GROUP &&
+                    link.subs.none { it.iceConnectedAt > 0 } &&
                     now >= link.nextLaunchAt
                 ) {
                     val sub = Attempt(
@@ -560,8 +567,9 @@ class RoomClient internal constructor(
                 }
                 for (sub in link.subs.toList()) {
                     val last = sub.provedAt
+                    val deadlineStart = if (sub.iceConnectedAt > 0) sub.iceConnectedAt else sub.startedAt
                     if (last == null && !sub.everProved &&
-                        now - sub.startedAt >= DIAL_TIMEOUT
+                        now - deadlineStart >= DIAL_TIMEOUT
                     ) {
                         removeSub(link, sub, notify = true)
                     } else if (last != null && now - last >= PROBE_TIMEOUT) {
@@ -595,6 +603,11 @@ class RoomClient internal constructor(
                     link.channel.label,
                     "ice=${message.optString("state")} conn=${message.optString("conn")}",
                 )
+                if (message.optString("conn") == "connected") {
+                    link.subs.firstOrNull { it.wireId == message.optInt("attempt", -1) }?.let { sub ->
+                        if (sub.iceConnectedAt == 0L) sub.iceConnectedAt = now()
+                    }
+                }
                 return
             }
             if (message.getString("type") == "startfailed") {
