@@ -302,14 +302,14 @@ fun SettingsScreen(
                 val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
                 SectionCard(
                     "Debug",
-                    "Shows what the last announcement fetch returned when Refresh is pressed on the Engines page.",
+                    "Floating panel on the Engines page with the last announcement fetch, transport and health round-trips.",
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Discovery debug dialog", style = MaterialTheme.typography.bodyMedium)
+                        Text("Floating debug menu", style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = debugMode,
                             onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
