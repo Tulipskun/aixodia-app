@@ -1,5 +1,6 @@
 package com.tulipskun.aixodia.ui.engines
 
+import com.tulipskun.aixodia.readings.EngineReadings
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +70,26 @@ class ProbePlanTest {
         assertFalse(cardOnline(live = false, everProbedOk = true, misses = OFFLINE_MISSES, leaseOnline = true))
         // A fresh answer resets the count wherever it lands.
         assertTrue(cardOnline(live = true, everProbedOk = true, misses = 0, leaseOnline = false))
+    }
+
+    @Test
+    fun a_card_with_persisted_readings_starts_from_its_last_word() {
+        // Cold start: nothing probed this session and the lease says down
+        // (it was not the active engine at the last catalog write), but
+        // readings persisted from earlier sessions say it answered before.
+        val persisted = EngineReadings(cpu = listOf(12.0))
+        assertTrue(
+            cardOnline(
+                live = null,
+                everProbedOk = everProbedOk(probedThisSession = false, persisted = persisted),
+                misses = 0,
+                leaseOnline = false,
+            ),
+        )
+        // No readings and no probe yet: there is no earlier answer to
+        // start from, so the lease word stands as it did.
+        assertFalse(everProbedOk(probedThisSession = false, persisted = EngineReadings()))
+        assertFalse(everProbedOk(probedThisSession = false, persisted = null))
+        assertTrue(everProbedOk(probedThisSession = true, persisted = null))
     }
 }

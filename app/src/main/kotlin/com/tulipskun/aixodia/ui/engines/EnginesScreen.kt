@@ -457,7 +457,10 @@ fun EnginesScreen(
                         engine = engine,
                         online = cardOnline(
                             live = live[engine.id],
-                            everProbedOk = probedOkAt.containsKey(engine.id),
+                            everProbedOk = everProbedOk(
+                                probedOkAt.containsKey(engine.id),
+                                windows[engine.id],
+                            ),
                             misses = misses[engine.id] ?: 0,
                             leaseOnline = engine.online,
                         ),

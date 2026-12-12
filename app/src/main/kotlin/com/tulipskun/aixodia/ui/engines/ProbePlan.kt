@@ -1,5 +1,7 @@
 package com.tulipskun.aixodia.ui.engines
 
+import com.tulipskun.aixodia.readings.EngineReadings
+
 /**
  * Which cards to ask this tick.
  *
@@ -59,6 +61,23 @@ internal const val OFFLINE_MISSES = 3
  * really died is drawn down within a few samples and one that merely
  * blinked never leaves the green.
  */
+/**
+ * Whether an engine has ever answered, counting previous sessions.
+ *
+ * On a cold start nothing has been probed yet this session, so the card
+ * word falls back to the catalog lease — which only the engine that was
+ * active at the last catalog write carries as up. Every other engine
+ * therefore drew offline on every app open until its first probe landed,
+ * though it had answered all along. Persisted readings are that earlier
+ * answer, kept on disk precisely so a reopened app does not start over;
+ * a card with samples starts from them, and this session's misses still
+ * take it down within [OFFLINE_MISSES] samples if it really has died.
+ */
+internal fun everProbedOk(probedThisSession: Boolean, persisted: EngineReadings?): Boolean =
+    probedThisSession || persisted?.let { readings ->
+        readings.cpu.isNotEmpty() || readings.ram.isNotEmpty() || readings.disk.isNotEmpty()
+    } == true
+
 internal fun cardOnline(
     live: Boolean?,
     everProbedOk: Boolean,
