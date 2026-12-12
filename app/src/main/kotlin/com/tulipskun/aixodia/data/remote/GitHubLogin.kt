@@ -38,14 +38,18 @@ object GitHubLogin {
     const val CLIENT_ID = com.tulipskun.aixodia.BuildConfig.GITHUB_CLIENT_ID
 
     /**
-     * For a GitHub App the token's permissions come from the app
-     * registration, not from this parameter; `offline_access` is the
-     * documented way to be issued an expiring user token together with
-     * its refresh token (8 hours / 6 months). Without it — and without
-     * keeping the refresh token, as this file used to — every sign-in
-     * silently died eight hours later with a 401.
+     * The classic `repo` scope, deliberately. Expiring tokens are
+     * already enabled on this app (its tokens die after eight hours,
+     * which is how the refresh token below gets issued at all), and a
+     * sign-in requesting `offline_access` instead came back unable to
+     * read the rendezvous variable: GitHub answered 404 on that
+     * endpoint, whose documentation requires the `repo` scope for
+     * tokens of this kind or the fine-grained Variables (read)
+     * permission this registration does not hold. Keep `repo` so the
+     * announcement stays readable, and keep the refresh token the
+     * response already carries so the eight-hour expiry renews itself.
      */
-    private const val SCOPE = "offline_access"
+    private const val SCOPE = "repo"
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
