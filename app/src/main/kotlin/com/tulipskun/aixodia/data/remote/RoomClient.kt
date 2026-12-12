@@ -41,10 +41,12 @@ private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
 private const val RETRY_REDIAL_MAX = 5_000L
 
-/** Parallel dials per channel group. Each sub-attempt is a separate peer
- * (own socket, own NAT mapping roll, own spray band); the first to prove
- * wins and the rest close, so the heavy cost lasts only while punching. */
-private const val SUBS_PER_GROUP = 3
+/** Sub-attempts raced per channel group. Kept at 1: racing three subs
+ * per channel put a dozen DTLS handshakes on the engine's ~1.5 cores at
+ * once and none finished inside the peer's SCTP patience — ICE connected
+ * and then everything aborted before the data channel could open. The
+ * group machinery stays so this is a one-line change if engines grow. */
+private const val SUBS_PER_GROUP = 1
 private const val SUB_STAGGER_MS = 1_200L
 
 /** Wire attempt ids are group*WIRE_STRIDE+sub, keeping them monotonic per
