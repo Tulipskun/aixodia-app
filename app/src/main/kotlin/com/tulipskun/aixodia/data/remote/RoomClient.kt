@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.data.remote
 
 import android.content.Context
+import android.util.Log
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.TreeMap
@@ -273,11 +274,23 @@ class RoomClient internal constructor(
             ws?.cancel()
         }
 
+        /** Room diagnostics for logcat (`adb logcat -s aixodia-room`):
+         * bridge life, launches, offers, proves, ICE states — everything
+         * needed to follow a dial without the floating menu. Swallows
+         * the not-mocked android Log stub under JVM unit tests. */
+        private fun logRoom(message: String) {
+            try {
+                Log.d("aixodia-room", message)
+            } catch (_: Throwable) {
+            }
+        }
+
         private fun handle(block: () -> Unit) = synchronized(lock) {
             if (failure != null) return@synchronized
             try {
                 block()
             } catch (err: Throwable) {
+                logRoom("session failed: $err")
                 // Not just Exception: an Error escaping the tick loop used
                 // to kill it silently, leaving a zombie connection (open
                 // socket, ready bridge, no dials ever again). Tearing the
@@ -417,6 +430,7 @@ class RoomClient internal constructor(
                     stream.credit += 1
                     link.wake()
                 }
+                "udp_endpoint" -> logRoom("udp endpoint ${message.optString("addr")}")
                 "answer", "ice", "down" -> {
                     val sub = link.subs.firstOrNull { it.wireId == message.getInt("attempt") }
                     if (sub != null) {
@@ -429,7 +443,11 @@ class RoomClient internal constructor(
                         }
                     }
                 }
-                else -> throw IOException("Unknown room control")
+                // Unknown controls are ignored, not fatal: the engine may
+                // announce capabilities this build predates (e.g. the UDP
+                // endpoint), and tearing the session down for one used to
+                // loop connect/disconnect against newer engines.
+                else -> logRoom("unknown control ignored: ${message.getString("type")}")
             }
         }
 
@@ -463,6 +481,7 @@ class RoomClient internal constructor(
          * replay over the WebSocket (they may have been sent direct). */
         private fun removeSub(link: Link, sub: Attempt, notify: Boolean) {
             if (!link.subs.remove(sub)) return
+            logRoom("remove sub ch=${link.channel.label} wire=${sub.wireId} notify=$notify winner=${link.winner === sub} everProved=${sub.everProved} offerSeen=${sub.offerSeen}")
             val wasWinner = link.winner === sub
             if (wasWinner) link.winner = null
             val down = control("down", link).put("attempt", sub.wireId)
@@ -504,6 +523,7 @@ class RoomClient internal constructor(
          * trying to reprove, so a hiccup costs seconds, not a redial. */
         private fun suspendDirect(link: Link, sub: Attempt) {
             if (link.winner !== sub || sub.provedAt == null) return
+            logRoom("suspended ch=${link.channel.label} wire=${sub.wireId}")
             sub.provedAt = null
             for (packet in link.pending.values.toList()) {
                 if (!sendWebSocket(packet)) break
@@ -521,12 +541,16 @@ class RoomClient internal constructor(
 
         private fun publishBridge() {
             if (current !== this) return
-            _bridgeState.value = buildString {
+            val text = buildString {
                 append(if (peerReady) "ready" else "not ready")
                 append(" · gen $peerGeneration")
                 append(" · subs=${links.sumOf { it.subs.size }} launched=${links.sumOf { it.launched }}")
                 if (preOfferFailures > 0) append(" · pre-offer fails $preOfferFailures")
                 lastStartError?.let { append(" · $it") }
+            }
+            if (_bridgeState.value != text) {
+                _bridgeState.value = text
+                logRoom("bridge: $text")
             }
         }
 
@@ -577,6 +601,7 @@ class RoomClient internal constructor(
                     link.subs += sub
                     link.launched += 1
                     link.nextLaunchAt = now + SUB_STAGGER_MS
+                    logRoom("launch ch=${link.channel.label} wire=${sub.wireId} group=${link.nextAttempt}")
                     if (peer?.post(control("start", link).put("attempt", sub.wireId)) != true) {
                         removeSub(link, sub, notify = true)
                     }
@@ -627,6 +652,10 @@ class RoomClient internal constructor(
             }
             val link = link(message)
             if (message.getString("type") == "icestate") {
+                logRoom(
+                    "ice ch=${link.channel.label} wire=${message.optInt("attempt", -1)} " +
+                        "ice=${message.optString("state")} conn=${message.optString("conn")}",
+                )
                 publishIceState(
                     link.channel.label,
                     "ice=${message.optString("state")} conn=${message.optString("conn")}",
@@ -643,6 +672,7 @@ class RoomClient internal constructor(
                 // sub-attempt. Two in a row means the WebView itself is
                 // wedged: recreate it instead of dialing into the void.
                 lastStartError = message.optString("error").take(120).ifBlank { "unknown" }
+                logRoom("startfailed ch=${link.channel.label} wire=${message.optInt("attempt", -1)} err=$lastStartError")
                 preOfferFailures += 1
                 link.subs.firstOrNull { it.wireId == message.optInt("attempt", -1) }?.let { sub ->
                     removeSub(link, sub, notify = true)
@@ -656,6 +686,9 @@ class RoomClient internal constructor(
             when (message.getString("type")) {
                 "offer", "ice" -> {
                     if (message.getString("type") == "offer") {
+                        if (!sub.offerSeen) {
+                            logRoom("offer ch=${link.channel.label} wire=${sub.wireId}")
+                        }
                         sub.offerSeen = true
                         if (preOfferFailures > 0) {
                             preOfferFailures = 0
@@ -665,6 +698,7 @@ class RoomClient internal constructor(
                     sendControl(message)
                 }
                 "proved" -> {
+                    logRoom("proved ch=${link.channel.label} wire=${sub.wireId} (direct data channel echo)")
                     sub.provedAt = now()
                     sub.lastEchoAt = now()
                     sub.everProved = true
@@ -703,6 +737,7 @@ class RoomClient internal constructor(
         }
 
         private fun losePeer() {
+            logRoom("bridge lost, recreating WebView")
             peerGeneration += 1
             peer?.close()
             peer = null
