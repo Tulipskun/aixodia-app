@@ -269,6 +269,7 @@ class RoomClient internal constructor(
         fun stop(error: IOException, closeCode: Int? = null) {
             if (failure != null) return
             failure = error
+            logRoom("room stop: $error cause=${error.cause}")
             if (current === this) {
                 current = null
                 _directChannels.value = emptySet()
