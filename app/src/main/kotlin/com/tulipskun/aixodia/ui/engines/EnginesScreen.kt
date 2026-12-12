@@ -97,6 +97,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tulipskun.aixodia.data.remote.FetchReport
+import com.tulipskun.aixodia.data.remote.RoomChannel
 import kotlinx.coroutines.flow.StateFlow
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
@@ -161,6 +162,7 @@ fun EnginesScreen(
     onRefresh: () -> Unit,
     fetchReport: StateFlow<FetchReport?>,
     debugMode: kotlinx.coroutines.flow.Flow<Boolean>,
+    directChannels: StateFlow<Set<String>>,
 ) {
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -187,6 +189,7 @@ fun EnginesScreen(
     val fetchDebug = remember { mutableStateOf(false) }
     val lastFetch by fetchReport.collectAsStateWithLifecycle(initialValue = null)
     val debugOn by debugMode.collectAsStateWithLifecycle(initialValue = true)
+    val directNow by directChannels.collectAsStateWithLifecycle(initialValue = emptySet())
 
     fun openMenu(engine: EngineEntry) {
         menuNote.value = ""
@@ -648,8 +651,11 @@ fun EnginesScreen(
     if (fetchDebug.value) {
         val report = lastFetch
         val clipboard = LocalClipboardManager.current
+        val transportLine = "Transport now: " + RoomChannel.entries.joinToString(", ") { channel ->
+            "${channel.label}=" + if (channel.label in directNow) "P2P" else "WSS"
+        }
         val reportText = if (report == null) {
-            "No fetch yet — waiting for discovery…"
+            "No fetch yet — waiting for discovery…\n$transportLine"
         } else {
             val whenText = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date(report.atEpochSec * 1000))
@@ -671,6 +677,7 @@ fun EnginesScreen(
                     append("ABSENT\n")
                 }
                 append("Catalog saved: ").append(if (report.savedToCatalog) "yes" else "no").append("\n")
+                append(transportLine).append("\n")
                 if (report.movedTo.isNotBlank()) {
                     append("Active moved to: ").append(report.movedTo).append("\n")
                 }

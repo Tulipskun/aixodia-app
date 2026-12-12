@@ -67,6 +67,10 @@ class RoomClient internal constructor(
     private var rejected: Rejected? = null
     private val _state = MutableStateFlow(ConnState.OFFLINE)
     internal val state: StateFlow<ConnState> = _state.asStateFlow()
+    private val _directChannels = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Labels of channels whose direct (P2P) attempt is currently proved, for debug display. */
+    internal val directChannels: StateFlow<Set<String>> = _directChannels.asStateFlow()
 
     internal fun closeUnless(base: String, token: String) {
         val endpoint = roomUrl(base)
@@ -155,6 +159,7 @@ class RoomClient internal constructor(
         fun start() {
             val request = Request.Builder().url(endpoint).header("Authorization", authorization).build()
             socket = client.newWebSocket(request, this)
+            publishDirect()
             scope.launch {
                 while (synchronized(lock) { failure == null }) {
                     delay(500)
@@ -168,6 +173,7 @@ class RoomClient internal constructor(
             failure = error
             if (current === this) {
                 current = null
+                _directChannels.value = emptySet()
                 _state.value = if (error is RoomUpgradeException && isAuthFailure(error.status)) {
                     rejected = Rejected(endpoint, authorization, error)
                     ConnState.AUTH_FAILED
@@ -375,6 +381,15 @@ class RoomClient internal constructor(
                     if (!sendWebSocket(packet)) break
                 }
             }
+            publishDirect()
+        }
+
+        private fun publishDirect() {
+            if (current !== this) return
+            _directChannels.value = links
+                .filter { it.attempt?.provedAt != null }
+                .map { it.channel.label }
+                .toSet()
         }
 
         private fun tick() {
@@ -423,6 +438,7 @@ class RoomClient internal constructor(
                 "proved" -> {
                     attempt.provedAt = now()
                     link.retryDelay = RETRY_MIN
+                    publishDirect()
                 }
                 "down" -> fallback(link)
                 "packet" -> {

@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                             onRefresh = c.discovery::refreshNow,
                             fetchReport = c.discovery.fetchReport,
                             debugMode = c.settings.debugModeFlow,
+                            directChannels = c.room.directChannels,
                         )
                         // The phones DroidIME runs on. A place of its own, so back
                         // from it lands on the engines and the drawer says which of
