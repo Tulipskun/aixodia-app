@@ -745,6 +745,13 @@ class RoomClient internal constructor(
                 }
                 val kind = frame.kind
                 val payload = frame.payload
+                // Learn the engine endpoint from the authenticated packet
+                // source (ICE-style endpoint learning): the port the
+                // engine's NAT actually used for this flow can differ
+                // from the STUN-published port, and replies/pings must
+                // return along the flow that was just primed.
+                val source = InetSocketAddress(packet.address, packet.port)
+                if (udpEndpoint != source) udpEndpoint = source
                 udpLastRxAt = now()
                 if (!udpProvedFlag) {
                     udpProvedFlag = true
@@ -755,7 +762,7 @@ class RoomClient internal constructor(
                     }
                 }
                 when (kind.toInt()) {
-                    1 -> udpSendTo(endpoint, 2, payload)
+                    1 -> udpSendTo(source, 2, payload)
                     3 -> {
                         val whole = reassembleUdp(frags, frame, now())
                         if (whole != null) {
