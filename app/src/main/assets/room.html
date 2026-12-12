@@ -183,22 +183,19 @@ async function start(ch, attempt) {
             // detector; only the terminal states stop the peer at once.
             if (['failed', 'closed'].includes(pc.connectionState)) stop(peer, true);
         };
-        // Candidates only exist after setLocalDescription, which is
-        // deferred until the answer arrives (see below), so they can
-        // be reported immediately.
+        const local = [];
+        let offered = false;
         pc.onicecandidate = event => {
-            if (event.candidate) report(peer, 'ice', {candidate: event.candidate.toJSON()});
+            if (!event.candidate) return;
+            const candidate = event.candidate.toJSON();
+            if (offered) report(peer, 'ice', {candidate});
+            else local.push(candidate);
         };
         const offer = await pc.createOffer();
-        // Do NOT setLocalDescription yet: that is what starts ICE
-        // gathering, whose STUN binding fixes our reflexive port.
-        // Setting it seconds before the first connectivity check (the
-        // whole offer/answer round trip) let the shared NAT counter
-        // run far ahead, inflating the port delta the peer's spray
-        // must hit. Defer it until the answer is in hand; gathering
-        // and the first checks then start within ~100ms of each other.
-        peer.pendingOffer = offer;
+        await pc.setLocalDescription(offer);
         report(peer, 'offer', {sdp: offer.sdp});
+        offered = true;
+        for (const candidate of local) report(peer, 'ice', {candidate});
     } catch (error) {
         // Report the failure distinctly (with its message) instead of a
         // plain 'down': Kotlin counts pre-offer failures and recreates
@@ -231,10 +228,6 @@ window.room = command => {
         peer.signaling = peer.signaling.then(async () => {
             if (peers.get(keyOf(peer)) !== peer) return;
             if (type === 'answer') {
-                if (peer.pendingOffer) {
-                    await peer.pc.setLocalDescription(peer.pendingOffer);
-                    peer.pendingOffer = null;
-                }
                 await peer.pc.setRemoteDescription({type: 'answer', sdp: command.sdp});
                 for (const candidate of peer.remote) await addRemote(peer, candidate);
                 peer.remote.length = 0;
