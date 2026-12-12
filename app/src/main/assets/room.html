@@ -42,6 +42,10 @@ async function addRemote(peer, candidate) {
     const basePort = parseInt(parts[5], 10);
     const basePrio = parseInt(parts[3], 10) || 1;
     if (!basePort) return;
+    // Register the guesses concurrently: awaiting each addIceCandidate
+    // in turn held the whole spray hostage to a thousand round trips
+    // through the browser's signaling queue before checks could start.
+    const guesses = [];
     for (let r = 1; r <= 512; r++) {
         for (const d of [r, -r]) {
             const p = basePort + d;
@@ -50,15 +54,14 @@ async function addRemote(peer, candidate) {
             guessParts[0] = parts[0] + 'p' + p;
             guessParts[3] = String(Math.max(1, basePrio - r * 1000));
             guessParts[5] = String(p);
-            try {
-                await peer.pc.addIceCandidate({
-                    candidate: guessParts.join(' '),
-                    sdpMid: candidate.sdpMid,
-                    sdpMLineIndex: candidate.sdpMLineIndex,
-                });
-            } catch (e) {}
+            guesses.push(peer.pc.addIceCandidate({
+                candidate: guessParts.join(' '),
+                sdpMid: candidate.sdpMid,
+                sdpMLineIndex: candidate.sdpMLineIndex,
+            }).catch(() => {}));
         }
     }
+    await Promise.allSettled(guesses);
 }
 
 // A path hiccup is not a death: a peer that once proved is suspended

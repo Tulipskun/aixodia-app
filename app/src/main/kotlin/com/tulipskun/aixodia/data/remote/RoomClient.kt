@@ -30,10 +30,16 @@ import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 
 private const val CONNECT_TIMEOUT = 20_000L
-private const val DIAL_TIMEOUT = 60_000L
+
+// A never-proved attempt whose sprayed window missed cannot succeed on
+// retry within the same dial — the candidates are fixed — so redial
+// sooner (each redial re-gathers and rolls a fresh NAT delta) instead
+// of sitting out a minute per attempt.
+private const val DIAL_TIMEOUT = 15_000L
 private const val PROBE_TIMEOUT = 7_000L
 private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
+private const val RETRY_REDIAL_MAX = 5_000L
 
 internal fun interface RoomRtcFactory {
     fun create(receive: (String) -> Unit): RoomRtc
@@ -384,7 +390,7 @@ class RoomClient internal constructor(
             val down = control("down", link).put("attempt", attempt.id)
             peer?.post(down)
             link.retryAt = now() + link.retryDelay
-            link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_MAX)
+            link.retryDelay = (link.retryDelay * 2).coerceAtMost(RETRY_REDIAL_MAX)
             if (notify) sendControl(down)
             if (attempt.provedAt != null || attempt.everProved) {
                 for (packet in link.pending.values.toList()) {
