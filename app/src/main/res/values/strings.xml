@@ -19,6 +19,7 @@
     <string name="connecting">Connecting</string>
     <string name="offline">Offline</string>
     <string name="unauthorised">Not authorised</string>
+    <string name="occupied">In use by another device</string>
     <string name="copied">Copied</string>
     <string name="token_fields_label">Show token counts</string>
     <string name="token_fields_subtitle">Choose which counts appear and in what order</string>

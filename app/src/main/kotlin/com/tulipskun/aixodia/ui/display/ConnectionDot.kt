@@ -37,6 +37,7 @@ fun ConnectionDot(c: ConnState) {
         // Refusing the token is a red link too; the word is what separates it
         // from a daemon that is simply not there.
         ConnState.AUTH_FAILED -> stringResource(R.string.unauthorised) to MaterialTheme.aixodia.offline
+        ConnState.OCCUPIED -> stringResource(R.string.occupied) to MaterialTheme.aixodia.connecting
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,

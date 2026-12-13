@@ -42,6 +42,9 @@ import org.json.JSONObject
 
 private const val CONNECT_TIMEOUT = 20_000L
 
+/** The engine closes the room with this when another device holds it. */
+private const val CLOSE_OCCUPIED = 4000
+
 // A never-proved attempt whose sprayed window missed cannot succeed on
 // retry within the same dial — the candidates are fixed — so redial
 // sooner (each redial re-gathers and rolls a fresh NAT delta) instead
@@ -85,6 +88,9 @@ internal interface RoomRtc {
 }
 
 internal class RoomUpgradeException(val status: Int) : IOException("Room upgrade: HTTP $status")
+
+/** Another device holds the room session; entering needs a confirmed takeover. */
+internal class RoomOccupiedException : IOException("Another device holds the session")
 
 /** One authenticated WebSocket owns the lifetime of every logical stream. */
 class RoomClient internal constructor(
@@ -152,21 +158,45 @@ class RoomClient internal constructor(
     internal suspend fun socket(base: String, token: String, channel: RoomChannel, metadata: JSONObject): RoomSocket =
         RoomSocket(open(base, "Bearer $token", channel, metadata), scope)
 
+    /** The user declined the takeover: stay off this engine until they act
+     * again, instead of redialing into the occupied answer on a timer. */
+    internal fun stayOffline() = synchronized(lock) {
+        rejected = null
+        current?.stop(IOException("Session belongs to another device"))
+        _state.value = ConnState.OFFLINE
+    }
+
+    /** The user confirmed taking the session from the other device: redial
+     * declaring the takeover, which makes the engine evict the holder. */
+    internal suspend fun takeOver(base: String, token: String) {
+        connection(base, "Bearer $token", takeover = true, force = true)
+    }
+
     internal suspend fun open(base: String, authorization: String, channel: RoomChannel, metadata: JSONObject): RoomStream {
         val bytes = metadata.toString().encodeUtf8()
         if (bytes.size > ROOM_MAX_PAYLOAD) throw IOException("Room stream metadata is too large")
         return connection(base, authorization).open(channel, bytes)
     }
 
-    private suspend fun connection(base: String, authorization: String): Connection {
+    private suspend fun connection(
+        base: String,
+        authorization: String,
+        takeover: Boolean = false,
+        force: Boolean = false,
+    ): Connection {
         val endpoint = roomUrl(base) ?: throw IOException("Invalid engine address")
         val connection = synchronized(lock) {
             rejected?.let {
                 if (it.endpoint == endpoint && it.authorization == authorization) throw it.failure
                 rejected = null
             }
-            current?.takeIf { it.endpoint == endpoint && it.authorization == authorization }
-                ?: Connection(endpoint, authorization).also { next ->
+            // A confirmed takeover replaces whatever holds the session, so a
+            // live connection (or the OCCUPIED answer that stopped the last
+            // dial) must not short-circuit the redial.
+            current?.takeIf {
+                !force && it.endpoint == endpoint && it.authorization == authorization
+            }
+                ?: Connection(endpoint, authorization, takeover).also { next ->
                     current?.stop(IOException("Engine address or session changed"))
                     current = next
                     _state.value = ConnState.CONNECTING
@@ -239,7 +269,11 @@ class RoomClient internal constructor(
         var everProved: Boolean = false
     }
 
-    private inner class Connection(val endpoint: HttpUrl, val authorization: String) : WebSocketListener(), RoomStream.Transport {
+    private inner class Connection(
+        val endpoint: HttpUrl,
+        val authorization: String,
+        private val takeover: Boolean,
+    ) : WebSocketListener(), RoomStream.Transport {
         val hello = CompletableDeferred<Unit>()
         private val links = RoomChannel.entries.map(::Link)
         private var socket: WebSocket? = null
@@ -267,7 +301,11 @@ class RoomClient internal constructor(
         private val startedAt = now()
 
         fun start() {
-            val request = Request.Builder().url(endpoint).header("Authorization", authorization).build()
+            val request = Request.Builder()
+                .url(endpoint)
+                .header("Authorization", authorization)
+                .apply { if (takeover) header("x-aixodia-takeover", "1") }
+                .build()
             socket = client.newWebSocket(request, this)
             publishDirect()
             scope.launch {
@@ -288,11 +326,13 @@ class RoomClient internal constructor(
                 _iceStates.value = emptyMap()
                 _punchTimes.value = emptyMap()
                 _bridgeState.value = "down"
-                _state.value = if (error is RoomUpgradeException && isAuthFailure(error.status)) {
-                    rejected = Rejected(endpoint, authorization, error)
-                    ConnState.AUTH_FAILED
-                } else {
-                    ConnState.OFFLINE
+                _state.value = when {
+                    error is RoomUpgradeException && isAuthFailure(error.status) -> {
+                        rejected = Rejected(endpoint, authorization, error)
+                        ConnState.AUTH_FAILED
+                    }
+                    error is RoomOccupiedException -> ConnState.OCCUPIED
+                    else -> ConnState.OFFLINE
                 }
             }
             hello.completeExceptionally(error)
@@ -360,7 +400,9 @@ class RoomClient internal constructor(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = handle {
-            stop(IOException("Room socket closed ($code)"), if (code == 1005) 1000 else code)
+            val error = if (code == CLOSE_OCCUPIED) RoomOccupiedException()
+            else IOException("Room socket closed ($code)")
+            stop(error, if (code == 1005) 1000 else code)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = handle {

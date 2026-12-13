@@ -163,6 +163,32 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (resolved) {
+                        val roomState by c.room.state.collectAsStateWithLifecycle(initialValue = c.room.state.value)
+                        if (roomState == com.tulipskun.aixodia.data.remote.ConnState.OCCUPIED) {
+                            val scope = androidx.compose.runtime.rememberCoroutineScope()
+                            androidx.compose.material3.AlertDialog(
+                                onDismissRequest = {},
+                                title = { androidx.compose.material3.Text("Engine กำลังถูกใช้งานอยู่") },
+                                text = {
+                                    androidx.compose.material3.Text(
+                                        "เครื่องอื่นถือ session ของ engine นี้อยู่ ถ้าเข้าแทน เครื่องนั้นจะถูกตัดการเชื่อมต่อ",
+                                    )
+                                },
+                                confirmButton = {
+                                    androidx.compose.material3.TextButton(onClick = {
+                                        scope.launch {
+                                            val (base, token) = c.settings.roomSessionFlow.first()
+                                            runCatching { c.room.takeOver(base, token) }
+                                        }
+                                    }) { androidx.compose.material3.Text("เข้าแทน") }
+                                },
+                                dismissButton = {
+                                    androidx.compose.material3.TextButton(onClick = {
+                                        c.room.stayOffline()
+                                    }) { androidx.compose.material3.Text("ยกเลิก") }
+                                },
+                            )
+                        }
                         val debugOn by c.settings.debugModeFlow
                             .collectAsStateWithLifecycle(initialValue = true)
                         if (debugOn) {

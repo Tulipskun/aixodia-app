@@ -512,6 +512,7 @@ fun SettingsScreen(
                 ConnState.CONNECTING -> "Connecting…"
                 ConnState.OFFLINE -> "Offline"
                 ConnState.AUTH_FAILED -> "Not authorised"
+                ConnState.OCCUPIED -> "In use by another device"
             }) {
                 Text(
                     "session: $curSession · App v${BuildConfig.VERSION_NAME}",

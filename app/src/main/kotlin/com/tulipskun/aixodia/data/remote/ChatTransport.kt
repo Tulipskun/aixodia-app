@@ -12,8 +12,11 @@ import kotlin.math.roundToLong
  * [AUTH_FAILED] is its own state because it needs its own treatment: the daemon
  * answered and refused the credential, so the link is up and nothing a retry can
  * do will change the answer. Only the reader fixing the token changes it.
+ *
+ * [OCCUPIED] means another device holds the session. A retry would only be
+ * refused again, so the user is asked whether to take it over first.
  */
-enum class ConnState { OFFLINE, CONNECTING, ONLINE, AUTH_FAILED }
+enum class ConnState { OFFLINE, CONNECTING, ONLINE, AUTH_FAILED, OCCUPIED }
 
 /** The daemon answered and refused this credential. Another dial says the same. */
 internal fun isAuthFailure(code: Int): Boolean = code == 401 || code == 403
