@@ -1008,7 +1008,7 @@ class RoomClient internal constructor(
                     link.channel.label,
                     "ice=${message.optString("state")} conn=${message.optString("conn")}",
                 )
-                if (message.optString("conn") == "connected") {
+                if (message.optString("ice") == "connected" || message.optString("conn") == "connected") {
                     link.subs.firstOrNull { it.wireId == message.optInt("attempt", -1) }?.let { sub ->
                         if (sub.iceConnectedAt == 0L) sub.iceConnectedAt = now()
                     }
