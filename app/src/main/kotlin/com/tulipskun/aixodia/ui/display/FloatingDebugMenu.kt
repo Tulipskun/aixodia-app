@@ -61,6 +61,7 @@ fun debugSections(
     report: FetchReport?,
     directChannels: Set<String>,
     iceStates: Map<String, String>,
+    punchTimes: Map<String, Long>,
     engines: List<EngineEntry>,
     healthRttMs: Map<String, Long>,
     bridgeState: String,
@@ -92,8 +93,9 @@ fun debugSections(
     }
     val transport = listOf("bridge: $bridgeState") + RoomChannel.entries.map { channel ->
         val mode = if (channel.label in directChannels) "P2P" else "WSS"
+        val punch = punchTimes[channel.label]?.let { " punched ${it}ms" } ?: ""
         val ice = iceStates[channel.label]
-        if (ice.isNullOrBlank()) "${channel.label}: $mode" else "${channel.label}: $mode ($ice)"
+        if (ice.isNullOrBlank()) "${channel.label}: $mode$punch" else "${channel.label}: $mode$punch ($ice)"
     }
     val rtt = engines.map { entry ->
         val ms = healthRttMs[entry.url.trimEnd('/')]

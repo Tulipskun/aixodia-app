@@ -180,11 +180,14 @@ class MainActivity : ComponentActivity() {
                                 .collectAsStateWithLifecycle(initialValue = emptyMap())
                             val bridgeNow by c.room.bridgeState
                                 .collectAsStateWithLifecycle(initialValue = "starting…")
+                            val punchNow by c.room.punchTimes
+                                .collectAsStateWithLifecycle(initialValue = emptyMap())
                             FloatingDebugMenu(
                                 sections = debugSections(
                                     report = report,
                                     directChannels = directNow,
                                     iceStates = iceNow,
+                                    punchTimes = punchNow,
                                     engines = engineSnap.engines,
                                     healthRttMs = healthRtts,
                                     bridgeState = bridgeNow,

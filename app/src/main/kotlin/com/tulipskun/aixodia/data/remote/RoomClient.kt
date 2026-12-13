@@ -115,6 +115,10 @@ class RoomClient internal constructor(
 
     /** Last ICE/connection state per channel label as the phone's stack reports it, for debug display. */
     internal val iceStates: StateFlow<Map<String, String>> = _iceStates.asStateFlow()
+    private val _punchTimes = MutableStateFlow<Map<String, Long>>(emptyMap())
+
+    /** How long each channel took from dial start to its first direct proof, in ms, for debug display. */
+    internal val punchTimes: StateFlow<Map<String, Long>> = _punchTimes.asStateFlow()
     private val _bridgeState = MutableStateFlow("starting…")
 
     /** WebView RTC bridge health for debug display: ready/not-ready plus
@@ -203,6 +207,10 @@ class RoomClient internal constructor(
         var retryAt = 0L
         var retryDelay = RETRY_MIN
 
+        /** When the current group started dialing; provedAt - this is the
+         * punch time reported in the log. */
+        var groupStartedAt = 0L
+
         fun wake() { changed.value += 1 }
     }
 
@@ -274,6 +282,7 @@ class RoomClient internal constructor(
                 current = null
                 _directChannels.value = emptySet()
                 _iceStates.value = emptyMap()
+                _punchTimes.value = emptyMap()
                 _bridgeState.value = "down"
                 _state.value = if (error is RoomUpgradeException && isAuthFailure(error.status)) {
                     rejected = Rejected(endpoint, authorization, error)
@@ -913,6 +922,7 @@ class RoomClient internal constructor(
                     link.nextAttempt += 1
                     link.groupActive = true
                     link.groupEverProved = false
+                    link.groupStartedAt = now
                     link.nextLaunchAt = now
                 }
                 // Launch staggered cold sub-attempts until one wins. The
@@ -1032,9 +1042,14 @@ class RoomClient internal constructor(
                     sendControl(message)
                 }
                 "proved" -> {
-                    logRoom("proved ch=${link.channel.label} wire=${sub.wireId} (direct data channel echo)")
                     sub.provedAt = now()
                     sub.lastEchoAt = now()
+                    val punch = if (!sub.everProved) " punch=${sub.provedAt!! - link.groupStartedAt}ms" else ""
+                    logRoom("proved ch=${link.channel.label} wire=${sub.wireId} (direct data channel echo)$punch")
+                    if (!sub.everProved) {
+                        val ms = sub.provedAt!! - link.groupStartedAt
+                        _punchTimes.value = _punchTimes.value + (link.channel.label to ms)
+                    }
                     sub.everProved = true
                     link.groupEverProved = true
                     link.retryDelay = RETRY_MIN
