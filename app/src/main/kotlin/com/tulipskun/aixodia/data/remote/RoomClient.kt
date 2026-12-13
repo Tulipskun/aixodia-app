@@ -993,7 +993,12 @@ class RoomClient internal constructor(
                     link.launched += 1
                     link.nextLaunchAt = now + SUB_STAGGER_MS
                     logRoom("launch ch=${link.channel.label} wire=${sub.wireId} group=${link.nextAttempt}")
-                    if (peer?.post(control("start", link).put("attempt", sub.wireId)) != true) {
+                    // Only a redial sprays: the first group checks the exact
+                    // candidates, which is the pair that actually matched.
+                    val start = control("start", link)
+                        .put("attempt", sub.wireId)
+                        .put("spray", link.nextAttempt > 1)
+                    if (peer?.post(start) != true) {
                         removeSub(link, sub, notify = true)
                     }
                 }

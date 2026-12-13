@@ -39,8 +39,14 @@ function send(peer, message) {
 // neighbourhood (the same birthday-style spray a mesh VPN does) lands
 // on the live mapping often enough to matter. Bounded to ±512 ports of
 // each received srflx candidate, nearest first.
+//
+// The first dial does not spray: the measured path is a plain
+// host/srflx match, and a thousand guesses only keep the ICE agent busy
+// while DTLS and SCTP are trying to finish. Spray belongs to a retry,
+// where the previous exact pair already failed.
 async function addRemote(peer, candidate) {
     await peer.pc.addIceCandidate(candidate);
+    if (!peer.spray) return;
     const parts = (candidate.candidate || '').trim().split(/\s+/);
     if (parts.length < 8 || parts[6] !== 'typ' || parts[7] !== 'srflx') return;
     const basePort = parseInt(parts[5], 10);
@@ -144,14 +150,14 @@ function receive(peer, message) {
     }
 }
 
-async function start(ch, attempt) {
+async function start(ch, attempt, spray = false) {
     const key = `${ch}#${attempt}`;
     const old = peers.get(key);
     if (old) stop(old, false);
     let peer;
     try {
         const pc = new RTCPeerConnection({iceServers});
-        peer = {ch, attempt, pc, nonce: 0, proved: false, out: [], remote: [], signaling: Promise.resolve()};
+        peer = {ch, attempt, pc, nonce: 0, proved: false, out: [], remote: [], signaling: Promise.resolve(), spray};
         peers.set(key, peer);
         const dc = pc.createDataChannel(ch, {ordered: true});
         peer.dc = dc;
@@ -210,7 +216,7 @@ async function start(ch, attempt) {
 window.room = command => {
     const {type, ch, attempt} = command;
     if (type === 'start') {
-        start(ch, attempt);
+        start(ch, attempt, command.spray === true);
         return;
     }
     const peer = peers.get(`${ch}#${attempt}`);
