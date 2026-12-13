@@ -223,6 +223,10 @@ class RoomClient internal constructor(
          * the start command at all (wedged renderer, ready flag stale). */
         var offerSeen: Boolean = false
 
+        /** Local ICE candidates the bridge reported for this sub, so the
+         * log can tell "WebView emitted none" from "engine received none". */
+        var localCandidates: Int = 0
+
         /** When this sub's ICE first connected (0 = not yet). The dial
          * deadline counts from here when present, and no further subs
          * launch while one is connected: its DTLS/probe stage is the
@@ -1038,6 +1042,8 @@ class RoomClient internal constructor(
                             preOfferFailures = 0
                             publishBridge()
                         }
+                    } else {
+                        sub.localCandidates += 1
                     }
                     sendControl(message)
                 }
