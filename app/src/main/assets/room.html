@@ -37,13 +37,21 @@ function send(peer, message) {
 // so the srflx candidate learned via STUN is not the port the peer can
 // reach — but allocations are usually near-sequential, and checking the
 // neighbourhood (the same birthday-style spray a mesh VPN does) lands
-// on the live mapping often enough to matter. Bounded to ±512 ports of
+// on the live mapping often enough to matter. Bounded to ±120 ports of
 // each received srflx candidate, nearest first.
 //
-// The first dial does not spray: the measured path is a plain
-// host/srflx match, and a thousand guesses only keep the ICE agent busy
-// while DTLS and SCTP are trying to finish. Spray belongs to a retry,
-// where the previous exact pair already failed.
+// The window is capped by the ICE agent, not by taste: it holds at most
+// 256 remote candidates and silently drops the rest, so ±512 never
+// existed — it only filled the table with guesses and shoved out the
+// peer-reflexive candidate the agent learns from an inbound binding
+// request, the one path that needs no guessing. 240 guesses leave room
+// for the originals and those slots, and match the engine's own band
+// (see crates/aixodia-relay/src/rtc.rs).
+//
+// Which dials spray is decided by the Kotlin side (`spray`): a group's
+// first sub checks only the measured pair, and the group's second,
+// staggered sub carries the spray — so a NAT whose exact pair misses is
+// covered within ~2s instead of after the whole dial deadline.
 async function addRemote(peer, candidate) {
     await peer.pc.addIceCandidate(candidate);
     if (!peer.spray) return;
@@ -57,7 +65,7 @@ async function addRemote(peer, candidate) {
     // candidate (including the peer's srflx trickle) behind a thousand
     // adds, postponing this side's first connectivity checks — and
     // inflating the NAT port delta the peer's spray must hit.
-    for (let r = 1; r <= 512; r++) {
+    for (let r = 1; r <= 120; r++) {
         for (const d of [r, -r]) {
             const p = basePort + d;
             if (p < 1 || p > 65535) continue;

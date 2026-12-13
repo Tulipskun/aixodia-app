@@ -9,7 +9,9 @@ import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RoomClientTest {
@@ -133,6 +135,49 @@ class RoomClientTest {
             assertEquals(RoomChannel.FILES, overSocket.channel)
             assertEquals(filesOpen.seq + 1, overSocket.seq)
             assertEquals(1, server.upgradeCount)
+        }
+    }
+
+    @Test
+    fun aGroupSpraysWhileItsExactDialHasNotConnected() = runBlocking {
+        val created = CompletableDeferred<TestRtc>()
+        RoomTestServer(RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } }).use { server ->
+            val peer = server.enqueueRoom()
+            val client = server.client
+            client.open(server.base, "Bearer test", RoomChannel.TERM, JSONObject())
+            peer.next()
+            val rtc = withTimeout(5_000) { created.await() }
+            rtc.event(JSONObject().put("type", "bridge"))
+
+            val exact = rtc.next("start")
+            assertFalse("the first sub checks the exact pair", exact.getBoolean("spray"))
+
+            // The exact pair has not connected, so the same group's next sub
+            // carries the spray at once instead of waiting out the whole
+            // dial deadline before the first retry.
+            val sprayed = rtc.next("start")
+            assertEquals(exact.getInt("attempt") + 1, sprayed.getInt("attempt"))
+            assertTrue(sprayed.getBoolean("spray"))
+            assertEquals(1, server.upgradeCount)
+        }
+    }
+
+    @Test
+    fun aConnectedDialDoesNotRaceASecondSub() = runBlocking {
+        val created = CompletableDeferred<TestRtc>()
+        RoomTestServer(RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } }).use { server ->
+            val peer = server.enqueueRoom()
+            val client = server.client
+            client.open(server.base, "Bearer test", RoomChannel.TERM, JSONObject())
+            peer.next()
+            val rtc = withTimeout(5_000) { created.await() }
+            rtc.event(JSONObject().put("type", "bridge"))
+
+            val exact = rtc.next("start")
+            rtc.event(rtc.term("icestate", exact.getInt("attempt")).put("state", "connected"))
+            // A connected handshake is the likely winner: a second sub would
+            // only contend with it for the engine's CPU.
+            assertNull(withTimeoutOrNull(2_600) { rtc.next("start") })
         }
     }
 

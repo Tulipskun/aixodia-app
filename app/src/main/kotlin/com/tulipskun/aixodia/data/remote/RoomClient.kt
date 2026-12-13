@@ -58,13 +58,30 @@ private const val RETRY_MIN = 2_000L
 private const val RETRY_MAX = 30_000L
 private const val RETRY_REDIAL_MAX = 5_000L
 
-/** Sub-attempts raced per channel group. Kept at 1: racing three subs
- * per channel put a dozen DTLS handshakes on the engine's ~1.5 cores at
- * once and none finished inside the peer's SCTP patience — ICE connected
- * and then everything aborted before the data channel could open. The
- * group machinery stays so this is a one-line change if engines grow. */
-private const val SUBS_PER_GROUP = 1
-private const val SUB_STAGGER_MS = 1_200L
+/** Sub-attempts per transported path: sub 0 is the exact-pair dial, sub 1
+ * the same group's sprayed retry. A NAT whose exact pair misses (the
+ * provider hands out an endpoint-dependent mapping, so the STUN port is
+ * not the port the peer can reach) used to wait out the whole dial
+ * deadline before the first spray, which is what made punching take
+ * 15s+ per attempt. Sub 1 only launches while sub 0 has not connected,
+ * so the two handshakes never race each other on the engine's ~1.5
+ * cores — 3 subs per channel was what aborted those handshakes. */
+private const val SUBS_PER_GROUP = 2
+private const val SUB_STAGGER_MS = 2_000L
+
+/** The paths dialed for the whole room. Slot 0 carries traffic, slot 1 is
+ * a punched spare: it proves, then sits idle with only its probes, so a
+ * dead path is a switch instead of a redial and a 15s stall. Dialing one
+ * path per channel is what made rpc — the busiest channel — the one that
+ * had to win its own handshake, and left it alone on the WebSocket while
+ * term and screen were direct. Replenishing is automatic: a slot whose
+ * winner dies schedules its next group after the backoff. */
+private val TRANSPORT_SLOTS = listOf(RoomChannel.RPC, RoomChannel.TERM)
+
+/** Delay between the two paths starting their first dial. Two simultaneous
+ * DTLS/SCTP handshakes on the engine's ~1.5 cores contend; staggering keeps
+ * both dials real instead of aborting one. */
+private const val CHANNEL_STAGGER_MS = 600L
 
 /** Wire attempt ids are group*WIRE_STRIDE+sub, keeping them monotonic per
  * link (the engine accepts increasing ids) with room for every sub. */
@@ -311,12 +328,34 @@ class RoomClient internal constructor(
                 .build()
             socket = client.newWebSocket(request, this)
             publishDirect()
+            // Stagger each transported path's first dial (see
+            // CHANNEL_STAGGER_MS).
+            transportSlots().forEachIndexed { index, link ->
+                link.retryAt = now() + index * CHANNEL_STAGGER_MS
+            }
+            // Load the WebView bridge alongside the WebSocket handshake
+            // instead of on the first tick after hello: its cold start was
+            // dead time in front of every dial.
+            createPeer()
             scope.launch {
                 while (synchronized(lock) { failure == null }) {
                     delay(500)
                     handle(::tick)
                 }
             }
+        }
+
+        private fun createPeer() {
+            if (peer != null || rtcFactory == null || now() < peerRetryAt) return
+            val generation = ++peerGeneration
+            peer = rtcFactory.create { message ->
+                handle {
+                    if (generation == peerGeneration) peerEvent(JSONObject(message))
+                }
+            }
+            peerRetryAt = now() + RETRY_MAX
+            peerReadyDeadline = now() + PEER_READY_TIMEOUT
+            publishBridge()
         }
 
         fun stop(error: IOException, closeCode: Int? = null) {
@@ -559,16 +598,37 @@ class RoomClient internal constructor(
             if (udpActive() && sendUdpPacket(packet)) {
                 return
             }
-            val winner = link.winner?.takeIf { it.provedAt != null }
-            if (winner != null) {
-                val direct = control("packet", link).put("attempt", winner.wireId).put("bytes", packet.base64())
+            // One punched path carries every channel (the frame names its
+            // own channel), so a packet rides whichever slot is proved —
+            // this channel's own slot first, then any other. Nothing proved
+            // means the WebSocket carries it.
+            val transport = transportFor(link.channel)
+            val winner = transport?.winner?.takeIf { it.provedAt != null }
+            if (transport != null && winner != null) {
+                val direct = control("packet", transport)
+                    .put("attempt", winner.wireId)
+                    .put("bytes", packet.base64())
                 if (peer?.post(direct) != true) {
-                    removeSub(link, winner, notify = true)
-                    endGroupIfDead(link)
+                    removeSub(transport, winner, notify = true)
+                    endGroupIfDead(transport)
                 }
             } else {
                 sendWebSocket(packet)
             }
+        }
+
+        /** The two paths dialed for the whole room: the first carries
+         * traffic, the second is a punched spare kept warm by its own probes
+         * so a dead path is a switch, not a redial. */
+        private fun transportSlots(): List<Link> = TRANSPORT_SLOTS.map { links[it.ordinal] }
+
+        /** Which punched path a channel should ride. A slot's own path is
+         * preferred so a room that still has an engine dialing per channel
+         * behaves as before; otherwise any proved path will do. */
+        private fun transportFor(channel: RoomChannel): Link? {
+            val own = links[channel.ordinal]
+            if (own in transportSlots() && own.winner?.provedAt != null) return own
+            return transportSlots().firstOrNull { it.winner?.provedAt != null }
         }
 
         private fun sendWebSocket(packet: ByteString): Boolean {
@@ -587,16 +647,29 @@ class RoomClient internal constructor(
             if (!link.subs.remove(sub)) return
             logRoom("remove sub ch=${link.channel.label} wire=${sub.wireId} notify=$notify winner=${link.winner === sub} everProved=${sub.everProved} offerSeen=${sub.offerSeen}")
             val wasWinner = link.winner === sub
-            if (wasWinner) link.winner = null
+            if (wasWinner) {
+                link.winner = null
+                // A group whose winner proved is spent: its redial is a new
+                // group (a fresh attempt id and a fresh NAT delta), not
+                // another sub of the old one.
+                if (sub.everProved) link.launched = SUBS_PER_GROUP
+            }
             val down = control("down", link).put("attempt", sub.wireId)
             peer?.post(down)
             if (notify) sendControl(down)
-            if (wasWinner && sub.everProved) {
-                for (packet in link.pending.values.toList()) {
-                    if (!sendWebSocket(packet)) break
+            if (wasWinner && sub.everProved) replayAll()
+            publishDirect()
+        }
+
+        /** A proved path carried every channel's packets, so one that dies
+         * replays every channel's unacknowledged journal — the engine drops
+         * whatever it already saw by sequence number. */
+        private fun replayAll() {
+            for (each in links) {
+                for (packet in each.pending.values.toList()) {
+                    if (!sendWebSocket(packet)) return
                 }
             }
-            publishDirect()
         }
 
         /** A group whose sub-attempts all launched and all died schedules
@@ -629,17 +702,18 @@ class RoomClient internal constructor(
             if (link.winner !== sub || sub.provedAt == null) return
             logRoom("suspended ch=${link.channel.label} wire=${sub.wireId}")
             sub.provedAt = null
-            for (packet in link.pending.values.toList()) {
-                if (!sendWebSocket(packet)) break
-            }
+            replayAll()
             publishDirect()
         }
 
         private fun publishDirect() {
             if (current !== this) return
+            // A proved slot carries every channel, so one path makes them
+            // all direct; the spare keeps that true when the first one dies.
             val udp = udpActive()
+            val punched = transportSlots().any { it.winner?.provedAt != null }
             _directChannels.value = links
-                .filter { it.channel != RoomChannel.FILES && (udp || it.winner?.provedAt != null) }
+                .filter { it.channel != RoomChannel.FILES && (udp || punched) }
                 .map { it.channel.label }
                 .toSet()
         }
@@ -954,21 +1028,10 @@ class RoomClient internal constructor(
                 if (now - startedAt >= CONNECT_TIMEOUT) stop(SocketTimeoutException("Room hello timed out"))
                 return
             }
-            if (peer == null && rtcFactory != null && now >= peerRetryAt) {
-                val generation = ++peerGeneration
-                peer = rtcFactory.create { message ->
-                    handle {
-                        if (generation == peerGeneration) peerEvent(JSONObject(message))
-                    }
-                }
-                peerRetryAt = now + RETRY_MAX
-                peerReadyDeadline = now + PEER_READY_TIMEOUT
-                publishBridge()
-            }
+            if (peer == null) createPeer()
             if (peer != null && !peerReady && now >= peerReadyDeadline) losePeer()
             if (!peerReady) return
-            for (link in links) {
-                if (link.channel == RoomChannel.FILES) continue
+            for (link in transportSlots()) {
                 // Start a new dial group when the previous one is gone.
                 if (!link.groupActive && link.subs.isEmpty() && now >= link.retryAt) {
                     link.nextAttempt += 1
@@ -984,20 +1047,22 @@ class RoomClient internal constructor(
                     link.subs.none { it.iceConnectedAt > 0 } &&
                     now >= link.nextLaunchAt
                 ) {
+                    val index = link.launched
                     val sub = Attempt(
                         link.nextAttempt,
-                        link.nextAttempt * WIRE_STRIDE + link.launched,
+                        link.nextAttempt * WIRE_STRIDE + index,
                         now,
                     )
                     link.subs += sub
                     link.launched += 1
                     link.nextLaunchAt = now + SUB_STAGGER_MS
-                    logRoom("launch ch=${link.channel.label} wire=${sub.wireId} group=${link.nextAttempt}")
-                    // Only a redial sprays: the first group checks the exact
-                    // candidates, which is the pair that actually matched.
+                    logRoom("launch ch=${link.channel.label} wire=${sub.wireId} group=${link.nextAttempt} sub=$index")
+                    // Sub 0 checks the exact candidates — the pair that
+                    // matched on a port-preserving NAT. Later subs and later
+                    // groups spray the port neighbourhood around them.
                     val start = control("start", link)
                         .put("attempt", sub.wireId)
-                        .put("spray", link.nextAttempt > 1)
+                        .put("spray", index > 0 || link.nextAttempt > 1)
                     if (peer?.post(start) != true) {
                         removeSub(link, sub, notify = true)
                     }
@@ -1135,7 +1200,9 @@ class RoomClient internal constructor(
                     } catch (_: IOException) {
                         null
                     }
-                    if (packet?.channel == link.channel) receive(link, packet)
+                    // The frame names its own channel: a punched path is not
+                    // tied to the channel whose slot dialed it.
+                    if (packet != null) receive(links[packet.channel.ordinal], packet)
                     else {
                         removeSub(link, sub, notify = true)
                         endGroupIfDead(link)
