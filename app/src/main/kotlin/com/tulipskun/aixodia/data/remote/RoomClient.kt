@@ -42,8 +42,11 @@ import org.json.JSONObject
 
 private const val CONNECT_TIMEOUT = 20_000L
 
-/** The engine closes the room with this when another device holds it. */
+/** The engine closed the room with this when another device holds it. */
 private const val CLOSE_OCCUPIED = 4000
+
+/** The engine closed the room with this when a takeover replaced us. */
+private const val CLOSE_REPLACED = 4001
 
 // A never-proved attempt whose sprayed window missed cannot succeed on
 // retry within the same dial — the candidates are fixed — so redial
@@ -400,8 +403,11 @@ class RoomClient internal constructor(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = handle {
-            val error = if (code == CLOSE_OCCUPIED) RoomOccupiedException()
-            else IOException("Room socket closed ($code)")
+            val error = when (code) {
+                CLOSE_OCCUPIED -> RoomOccupiedException()
+                CLOSE_REPLACED -> IOException("Another device took the session")
+                else -> IOException("Room socket closed ($code)")
+            }
             stop(error, if (code == 1005) 1000 else code)
         }
 
