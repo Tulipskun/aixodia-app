@@ -734,37 +734,42 @@ class RoomClient internal constructor(
             var nextHelloAt = 0L
             val helloPayload = ByteArray(8).also { udpRandom.nextBytes(it) }
             // STUN from this very socket: our mapped endpoint is what the
-            // engine must prime (guessing ports only works by luck), so
-            // report it over the room socket before entering the loop.
-            try {
-                val txn = ByteArray(12).also { udpRandom.nextBytes(it) }
-                val request = ByteArray(20)
-                request[1] = 1
-                request[4] = 0x21
-                request[5] = 0x12
-                request[6] = 0xA4.toByte()
-                request[7] = 0x42.toByte()
-                txn.copyInto(request, 8)
-                val server = InetSocketAddress(InetAddress.getByName("stun.l.google.com"), 19302)
-                socket.soTimeout = 1_500
-                socket.send(DatagramPacket(request, request.size, server))
-                val buf = ByteArray(2048)
-                val response = DatagramPacket(buf, buf.size)
-                socket.receive(response)
-                socket.soTimeout = 200
-                val mapped = parseXorMapped(buf, response.length)
-                if (mapped != null) {
-                    logRoom("udp peer srflx $mapped")
-                    sendControl(JSONObject().put("type", "udp_peer").put("ch", "rpc").put("addr", mapped))
-                }
-            } catch (err: Exception) {
-                if (!socket.isClosed) logRoom("udp peer stun failed: ${err.message}")
-                try { socket.soTimeout = 200 } catch (_: Exception) {}
-            }
+            // engine must prime. Our NAT can hand out a different public
+            // port per destination flow, so the report is refreshed until
+            // the path proves — a stale report is a missed endpoint.
+            var nextReportAt = 0L
             while (!socket.isClosed) {
               try {
-                val endpoint = udpEndpoint
                 val nowMs = now()
+                if (!udpProvedFlag && nowMs >= nextReportAt) {
+                    nextReportAt = nowMs + 5_000
+                    try {
+                        val txn = ByteArray(12).also { udpRandom.nextBytes(it) }
+                        val request = ByteArray(20)
+                        request[1] = 1
+                        request[4] = 0x21
+                        request[5] = 0x12
+                        request[6] = 0xA4.toByte()
+                        request[7] = 0x42.toByte()
+                        txn.copyInto(request, 8)
+                        val server = InetSocketAddress(InetAddress.getByName("stun.l.google.com"), 19302)
+                        socket.soTimeout = 1_500
+                        socket.send(DatagramPacket(request, request.size, server))
+                        val buf = ByteArray(2048)
+                        val response = DatagramPacket(buf, buf.size)
+                        socket.receive(response)
+                        socket.soTimeout = 200
+                        val mapped = parseXorMapped(buf, response.length)
+                        if (mapped != null && !udpProvedFlag) {
+                            logRoom("udp peer srflx $mapped")
+                            sendControl(JSONObject().put("type", "udp_peer").put("ch", "rpc").put("addr", mapped))
+                        }
+                    } catch (err: Exception) {
+                        if (!socket.isClosed) logRoom("udp peer stun failed: ${err.message}")
+                        try { socket.soTimeout = 200 } catch (_: Exception) {}
+                    }
+                }
+                val endpoint = udpEndpoint
                 if (endpoint != null && nowMs >= nextHelloAt) {
                     if (udpLastRxAt == 0L) {
                         udpSendTo(endpoint, 1, helloPayload)
