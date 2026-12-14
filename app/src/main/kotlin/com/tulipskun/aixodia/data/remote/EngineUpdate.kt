@@ -8,9 +8,10 @@ import org.json.JSONObject
  * The three answers are the three real outcomes, and none of them is a guess:
  *
  * * [Current] — the release page was read and the running bytes are it.
- * * [Queued] — a newer build exists and the engine will swap itself when it is
- *   idle. The swap is an `execve`, so the request is answered *before* it and
- *   the pid never changes; "queued" is the only honest word for it.
+ * * [Queued] — a newer build exists and the engine has started installing it.
+ *   The swap is an `execve`, so the request is answered *before* it, which is
+ *   why the answer cannot wait for the result. Nothing is queued behind a turn:
+ *   the install begins as the answer is written.
  * * [Failed] — the engine could not ask the release page. Nothing was installed,
  *   because installing on an unanswered question would replace a working engine
  *   with whatever came back.
@@ -26,7 +27,7 @@ sealed interface EngineUpdateAnswer {
     /** One line a reader can act on, and the truth when there is nothing to do. */
     fun headline(): String = when (this) {
         is Current -> "Already the published build" + say(published)
-        is Queued -> "Update queued — the engine installs it and restarts" + say(published)
+        is Queued -> "Update started — the engine installs it and restarts" + say(published)
         is Failed -> "Cannot check the release page: $reason"
     }
 

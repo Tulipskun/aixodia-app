@@ -24,7 +24,7 @@ class EngineUpdateTest {
         // The engine answers before it replaces itself, so the honest word is
         // "queued" — and it names the version it will become.
         assertEquals(
-            "Update queued — the engine installs it and restarts · 2026-11-24T01:00:00Z",
+            "Update started — the engine installs it and restarts · 2026-11-24T01:00:00Z",
             answer.headline(),
         )
     }

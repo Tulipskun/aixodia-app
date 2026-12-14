@@ -72,7 +72,7 @@ class EngineActionsSnapshots {
                 engine = engine,
                 open = MutableTransitionState(true),
                 working = "",
-                note = "Update queued — the engine installs it and restarts",
+                note = "Update started — the engine installs it and restarts",
                 onUpdate = {},
                 onBackup = {},
                 onRename = {},
