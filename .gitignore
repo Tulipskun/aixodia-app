@@ -20,3 +20,4 @@ AIxodia.apk
 # snapshot tests compare against live in app/src/test/snapshots.
 shots/
 shot.jpg
+target_shots_*.png
