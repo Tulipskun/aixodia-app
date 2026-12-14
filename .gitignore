@@ -17,3 +17,9 @@ config/aixodia.json
 
 # Kotlin 2.x build session cache
 .kotlin/
+
+# Screenshots and screen recordings taken while reviewing the UI by eye. They
+# are evidence for one conversation, not an input to the build; the goldens the
+# snapshot tests compare against live in app/src/test/snapshots.
+shots/
+shot.jpg
