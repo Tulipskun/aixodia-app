@@ -117,6 +117,17 @@ class SettingsStore(private val ctx: Context) {
     private val enginesJson = stringPreferencesKey("engines_json")
     private val activeEngineId = stringPreferencesKey("active_engine_id")
     private val enginesFetchedAt = stringPreferencesKey("engines_fetched_at")
+    // Whether the app may punch a direct path to an engine at all: WebRTC data
+    // channels and the UDP transport both count as one. Off unless asked for —
+    // a direct path is only ever faster on a network that lets it through, and
+    // every attempt that does not lands as a stalled dial in front of a
+    // WebSocket that worked. Per-engine exceptions live in p2pOverrides.
+    private val p2pDirect = booleanPreferencesKey("p2p_direct")
+    // Engine id -> whether that one engine may be dialed directly, as JSON. An
+    // id that is absent follows p2pDirect: a phone that has never expressed an
+    // opinion about an engine must not have one stored for it, or turning the
+    // default on later would silently skip the machines nobody chose for.
+    private val p2pOverrides = stringPreferencesKey("p2p_overrides")
     // The folder the file manager was last looking at. It is the machine's path,
     // not the phone's, and the reader expects to come back to where they were.
     private val filesPath = stringPreferencesKey("files_path")
@@ -389,6 +400,9 @@ class SettingsStore(private val ctx: Context) {
             val parsed = EngineCatalog.parse(prefs[enginesJson].orEmpty())
             val entries = parsed.filter { it.id != id }
             prefs.writeCatalogEntries(entries)
+            // The engine's direct-path exception goes with it: a machine that
+            // comes back on the same id is a machine nobody has chosen for.
+            prefs.writeP2pOverrides(readP2pOverrides(prefs).minus(id))
             if (prefs[activeEngineId] == id) {
                 prefs[activeEngineId] = ""
                 prefs.writeDaemon("")
@@ -427,6 +441,38 @@ class SettingsStore(private val ctx: Context) {
         ctx.ds.edit { it[debugMode] = on }
     }
 
+    /**
+     * Whether an engine may be reached over a direct (P2P) path: WebRTC data
+     * channels and the UDP transport, both of which are a hole punched through
+     * NAT. Off until turned on, because the WebSocket works everywhere and a
+     * punched path that fails costs a dial that has to time out first.
+     */
+    val p2pDirectFlow: Flow<Boolean> =
+        ctx.ds.data.map { it[p2pDirect] ?: false }.distinctUntilChanged()
+
+    suspend fun saveP2pDirect(on: Boolean) {
+        ctx.ds.edit { it[p2pDirect] = on }
+    }
+
+    /** Engine id -> that engine's own answer, overriding [p2pDirectFlow]. */
+    internal val p2pOverridesFlow: Flow<Map<String, Boolean>> =
+        ctx.ds.data.map { readP2pOverrides(it) }.distinctUntilChanged()
+
+    /**
+     * What this engine does, in words the menu can draw: on, off, or following
+     * the app's setting. `null` removes the exception, which is the only way
+     * back to following the default.
+     */
+    suspend fun saveP2pOverride(id: String, on: Boolean?) {
+        val clean = id.trim()
+        if (clean.isEmpty()) return
+        ctx.ds.edit { prefs ->
+            val next = readP2pOverrides(prefs).toMutableMap()
+            if (on == null) next.remove(clean) else next[clean] = on
+            prefs.writeP2pOverrides(next)
+        }
+    }
+
     /** The last settled keyboard height in px; 0 until learned. */
     val keyboardHeightFlow: Flow<Int> =
         ctx.ds.data.map { it[keyboardHeightPx] ?: 0 }
@@ -434,6 +480,29 @@ class SettingsStore(private val ctx: Context) {
     suspend fun saveKeyboardHeight(px: Int) {
         if (px <= 0) return
         ctx.ds.edit { it[keyboardHeightPx] = px }
+    }
+
+    private fun readP2pOverrides(prefs: Preferences): Map<String, Boolean> {
+        val raw = prefs[p2pOverrides].orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        val body = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return emptyMap()
+        }
+        val out = LinkedHashMap<String, Boolean>(body.length())
+        for (key in body.keys()) out[key] = body.optBoolean(key, false)
+        return out
+    }
+
+    private fun MutablePreferences.writeP2pOverrides(map: Map<String, Boolean>) {
+        if (map.isEmpty()) {
+            remove(p2pOverrides)
+            return
+        }
+        val body = JSONObject()
+        map.forEach { (id, on) -> body.put(id, on) }
+        this[p2pOverrides] = body.toString()
     }
 
     private val tokenRefreshLock = Mutex()

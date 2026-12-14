@@ -116,8 +116,14 @@ internal class RoomOccupiedException : IOException("Another device holds the ses
 class RoomClient internal constructor(
     private val client: OkHttpClient,
     private val rtcFactory: RoomRtcFactory? = null,
+    /** Whether one engine's address may be dialed directly; asked once per
+     * connection, so a change of setting lands on the next dial. */
+    private val directAllowed: (String) -> Boolean = { true },
 ) {
-    constructor(context: Context) : this(
+    constructor(
+        context: Context,
+        directAllowed: (String) -> Boolean = { true },
+    ) : this(
         OkHttpClient.Builder()
             .dns(ReachableDns)
             .connectTimeout(CONNECT_TIMEOUT, TimeUnit.MILLISECONDS)
@@ -125,6 +131,7 @@ class RoomClient internal constructor(
             .followRedirects(false)
             .build(),
         RoomRtcFactory { WebViewRoomRtc(context.applicationContext, it) },
+        directAllowed,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -216,7 +223,7 @@ class RoomClient internal constructor(
             current?.takeIf {
                 !force && it.endpoint == endpoint && it.authorization == authorization
             }
-                ?: Connection(endpoint, authorization, takeover).also { next ->
+                ?: Connection(endpoint, authorization, takeover, directAllowed(base)).also { next ->
                     current?.stop(IOException("Engine address or session changed"))
                     current = next
                     _state.value = ConnState.CONNECTING
@@ -293,6 +300,11 @@ class RoomClient internal constructor(
         val endpoint: HttpUrl,
         val authorization: String,
         private val takeover: Boolean,
+        /** Whether this connection may punch a direct path at all. When false
+         * no peer bridge is created, no dial group starts and the engine's UDP
+         * endpoint is ignored: every channel rides the room WebSocket, which is
+         * the path that already carries them when a punch fails. */
+        private val direct: Boolean,
     ) : WebSocketListener(), RoomStream.Transport {
         val hello = CompletableDeferred<Unit>()
         private val links = RoomChannel.entries.map(::Link)
@@ -328,15 +340,17 @@ class RoomClient internal constructor(
                 .build()
             socket = client.newWebSocket(request, this)
             publishDirect()
-            // Stagger each transported path's first dial (see
-            // CHANNEL_STAGGER_MS).
-            transportSlots().forEachIndexed { index, link ->
-                link.retryAt = now() + index * CHANNEL_STAGGER_MS
+            if (direct) {
+                // Stagger each transported path's first dial (see
+                // CHANNEL_STAGGER_MS).
+                transportSlots().forEachIndexed { index, link ->
+                    link.retryAt = now() + index * CHANNEL_STAGGER_MS
+                }
+                // Load the WebView bridge alongside the WebSocket handshake
+                // instead of on the first tick after hello: its cold start was
+                // dead time in front of every dial.
+                createPeer()
             }
-            // Load the WebView bridge alongside the WebSocket handshake
-            // instead of on the first tick after hello: its cold start was
-            // dead time in front of every dial.
-            createPeer()
             scope.launch {
                 while (synchronized(lock) { failure == null }) {
                     delay(500)
@@ -346,7 +360,7 @@ class RoomClient internal constructor(
         }
 
         private fun createPeer() {
-            if (peer != null || rtcFactory == null || now() < peerRetryAt) return
+            if (!direct || peer != null || rtcFactory == null || now() < peerRetryAt) return
             val generation = ++peerGeneration
             peer = rtcFactory.create { message ->
                 handle {
@@ -548,7 +562,10 @@ class RoomClient internal constructor(
             // resolving a link for them used to throw before the type
             // dispatch could ignore them.
             if (message.getString("type") == "udp_endpoint") {
-                startUdp(message.optString("addr"))
+                // A direct transport was not asked for: the announcement is
+                // read and dropped, so no socket is opened and udpActive()
+                // stays false for the life of this connection.
+                if (direct) startUdp(message.optString("addr"))
                 return
             }
             val link = link(message)

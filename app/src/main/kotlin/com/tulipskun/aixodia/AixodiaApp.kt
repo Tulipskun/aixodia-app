@@ -3,11 +3,13 @@ package com.tulipskun.aixodia
 import android.app.Application
 import com.tulipskun.aixodia.data.remote.ChatTransport
 import com.tulipskun.aixodia.data.remote.ClientToken
+import com.tulipskun.aixodia.data.remote.ConnState
 import com.tulipskun.aixodia.data.remote.DaemonDiscovery
 import com.tulipskun.aixodia.data.remote.DeviceDirectory
 import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.data.remote.EngineRequests
 import com.tulipskun.aixodia.data.remote.HistoryApi
+import com.tulipskun.aixodia.data.remote.P2pPolicy
 import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.RunSocket
 import com.tulipskun.aixodia.data.remote.execute
@@ -15,6 +17,8 @@ import com.tulipskun.aixodia.readings.EngineReadingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 class AixodiaApp : Application() {
@@ -44,7 +48,10 @@ class AppContainer(app: Application) {
     // One app-wide provider: API calls pass the already-issued Engine session.
     // GitHub OAuth stays with sign-in and discovery.
     val clientToken: ClientToken = ClientToken.shared
-    val room = RoomClient(app)
+    // Whether the transport may punch a direct path, per engine: off unless the
+    // reader asks for it, and read by the transport at the start of each dial.
+    val p2p = P2pPolicy(settings, scope)
+    val room = RoomClient(app, p2p::invoke)
     val historyApi = HistoryApi(settings, EngineRequests(room::execute), clientToken)
     val chat: ChatTransport = RunSocket(settings, room, app, clientToken)
     val discovery = DaemonDiscovery(settings, historyApi, chat, scope)
@@ -58,6 +65,20 @@ class AppContainer(app: Application) {
     init {
         scope.launch {
             settings.roomSessionFlow.collect { (base, token) -> room.closeUnless(base, token) }
+        }
+        // The transport reads the policy once per dial, so a changed answer has
+        // to arrive as a new dial: a live room otherwise keeps the transport it
+        // was opened with, and the switch would look broken until a restart.
+        // Closing is enough of a redial here — the chat transport is what
+        // reconnects, exactly as it does after signing in.
+        scope.launch {
+            combine(settings.p2pDirectFlow, settings.p2pOverridesFlow) { on, per -> on to per }
+                .drop(1)
+                .collect {
+                    if (room.state.value == ConnState.OFFLINE) return@collect
+                    room.close()
+                    chat.reconnect()
+                }
         }
     }
 

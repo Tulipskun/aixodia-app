@@ -41,6 +41,8 @@ class EngineActionsSnapshots {
                 onBackup = {},
                 onRename = {},
                 onDelete = {},
+                direct = true,
+                onDirect = {},
                 onDismiss = {},
             )
         }
@@ -59,6 +61,8 @@ class EngineActionsSnapshots {
                 onBackup = {},
                 onRename = {},
                 onDelete = {},
+                direct = true,
+                onDirect = {},
                 onDismiss = {},
             )
         }
@@ -77,6 +81,8 @@ class EngineActionsSnapshots {
                 onBackup = {},
                 onRename = {},
                 onDelete = {},
+                direct = true,
+                onDirect = {},
                 onDismiss = {},
             )
         }
@@ -95,6 +101,8 @@ class EngineActionsSnapshots {
                 onBackup = {},
                 onRename = {},
                 onDelete = {},
+                direct = true,
+                onDirect = {},
                 onDismiss = {},
             )
         }
@@ -113,6 +121,8 @@ class EngineActionsSnapshots {
                 onBackup = {},
                 onRename = {},
                 onDelete = {},
+                direct = true,
+                onDirect = {},
                 onDismiss = {},
             )
         }

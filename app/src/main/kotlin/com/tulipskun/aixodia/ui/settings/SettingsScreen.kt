@@ -398,6 +398,26 @@ fun SettingsScreen(
                         },
                     )
                 }
+                val direct by settings.p2pDirectFlow.collectAsStateWithLifecycle(initialValue = false)
+                SectionCard(
+                    "Direct connections",
+                    "Off unless turned on. When off, every channel rides the engine's WebSocket, " +
+                        "which always works. When on, the app also tries to punch a path straight to " +
+                        "the engine and uses it when it proves; the attempt costs a dial before the " +
+                        "WebSocket is used. One engine can differ from this: More on its card.",
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Allow direct connections", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = direct,
+                            onCheckedChange = { on -> scope.launch { settings.saveP2pDirect(on) } },
+                        )
+                    }
+                }
             }
 
             if (page == SettingsPage.Agent) {

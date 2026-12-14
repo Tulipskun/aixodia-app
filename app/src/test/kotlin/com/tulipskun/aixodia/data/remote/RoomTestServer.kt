@@ -21,10 +21,13 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 
 /** A loopback peer that speaks the room protocol and leaves each response to the test. */
-internal class RoomTestServer(rtc: RoomRtcFactory? = null) : AutoCloseable {
+internal class RoomTestServer(
+    rtc: RoomRtcFactory? = null,
+    directAllowed: (String) -> Boolean = { true },
+) : AutoCloseable {
     private val http = MockWebServer()
     val base = http.url("/engine").toString()
-    val client = RoomClient(OkHttpClient(), rtc)
+    val client = RoomClient(OkHttpClient(), rtc, directAllowed)
     val upgradeCount: Int get() = http.requestCount
 
     fun enqueueRoom(): RoomTestPeer = RoomTestPeer().also { peer ->
