@@ -61,7 +61,7 @@ import java.util.Locale
 /**
  * The engine's own backup, on a page of its own.
  *
- * Every action here is a request to the daemon: it holds the hub token in D1, it
+ * Every action here is a request to the daemon: it holds the credentials, it
  * walks the tree and it is the only thing that talks to the bucket. What this
  * page adds over the line of text it replaces is a run that can be watched from
  * anywhere and an outcome that is still here after the watch stops — the job
@@ -760,7 +760,8 @@ internal fun RestoreCard(
                         "Nothing to restore yet — back up at least once before restoring."
                     } else {
                         "A restore still needs: " +
-                            status.needsRestore.joinToString(", ").ifBlank { "the hub token and the bucket" }
+                            status.needsRestore.joinToString(", ") { needLabel(it) }
+                                .ifBlank { "the credentials and the bucket" }
                     }
                     else -> "Idle."
                 },
@@ -814,7 +815,7 @@ fun ScopeCard(
     }
 }
 
-/** Where the tree goes: the hub token, the bucket and the prefix it owns there. */
+/** Where the tree goes: which store, its credentials, and the prefix it owns there. */
 @Composable
 internal fun BucketCard(
     status: BackupStatus?,
