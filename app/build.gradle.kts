@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -6,18 +8,27 @@ plugins {
     id("app.cash.paparazzi")
 }
 
-// The password of the signing key is not in this repository: this repo is
-// public, and the key it signs releases with must not have its password
-// published next to it. It arrives in the environment instead, from the CI
-// secret or the shell of whoever is building. A build that has the keystore but
-// not the password stops here rather than producing an APK signed by a
-// different key, which would force every phone to uninstall first.
-fun signingSecret(name: String): String =
-    System.getenv(name)?.takeIf { it.isNotBlank() }
-        ?: throw GradleException(
-            "$name is not set. The AIxodia signing key's password is not stored in " +
-                "this repository; export $name before building."
-        )
+// The signing material is not in this repository: this repo is public, and the
+// key that signs its own updates must not be published with it. The keystore
+// and the signing.properties that describes it arrive together from the private
+// Tulipskun/aixodia-keys repo -- CI stages them over a read-only deploy key, and
+// a local build copies them with that repo's fetch.sh.
+//
+// No key material means a debug key, as before. A keystore without its
+// properties would mean signing with a key nobody described, so that stops
+// instead: an APK signed by the wrong key forces every phone to uninstall
+// first, and that is not something to discover after a release.
+val signing: Properties? =
+    file("signing.properties").takeIf { it.exists() }?.let { f ->
+        Properties().apply { f.inputStream().use { load(it) } }
+    }
+
+if (file("aixodia-debug.keystore").exists() && signing == null) {
+    throw GradleException(
+        "aixodia-debug.keystore is present but signing.properties is not. Both come " +
+            "from the private Tulipskun/aixodia-keys repo; copy them together."
+    )
+}
 
 android {
     namespace = "com.tulipskun.aixodia"
@@ -57,27 +68,24 @@ android {
         // in this repository was replaced on 2026-09-25: a public repository
         // must not publish the key that signs its own updates.
         create("stable") {
-            val stableKeystore = file("aixodia-debug.keystore")
-            if (stableKeystore.exists()) {
-                storeFile = stableKeystore
-                storeType = "PKCS12"
-                storePassword = signingSecret("AIXODIA_KEYSTORE_PASSWORD")
-                keyAlias = "aixodia-debug"
-                keyPassword = signingSecret("AIXODIA_KEY_PASSWORD")
+            if (signing != null) {
+                storeFile = file(signing.getProperty("storeFile"))
+                storeType = signing.getProperty("storeType")
+                storePassword = signing.getProperty("storePassword")
+                keyAlias = signing.getProperty("keyAlias")
+                keyPassword = signing.getProperty("keyPassword")
             }
         }
     }
 
     buildTypes {
         getByName("debug") {
-            val stableKeystore = file("aixodia-debug.keystore")
-            if (stableKeystore.exists()) {
+            if (signing != null) {
                 signingConfig = signingConfigs.getByName("stable")
             }
         }
         release {
-            val stableKeystore = file("aixodia-debug.keystore")
-            if (stableKeystore.exists()) {
+            if (signing != null) {
                 signingConfig = signingConfigs.getByName("stable")
             }
             isMinifyEnabled = true

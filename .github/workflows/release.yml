@@ -61,7 +61,9 @@ jobs:
       # The stable signing key lives in the private Tulipskun/aixodia-keys repo
       # and arrives over SSH with a read-only deploy key, the same way DroidIME's
       # does. It is a file in version control rather than a repository secret so
-      # that the key can be read back and fingerprinted; a secret cannot.
+      # that the key can be read back and fingerprinted; a secret cannot. The
+      # password travels with it in signing.properties, so there is no signing
+      # secret on this repository at all.
       - name: Check out private signing key
         if: github.event_name != 'pull_request'
         uses: actions/checkout@v4
@@ -75,17 +77,18 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           test -s .signing-key/aixodia-debug.keystore
+          test -s .signing-key/signing.properties
           install -m 600 .signing-key/aixodia-debug.keystore app/aixodia-debug.keystore
+          install -m 600 .signing-key/signing.properties app/signing.properties
 
       - name: Build, sign and publish
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AIXODIA_KEYSTORE_PASSWORD: ${{ secrets.AIXODIA_KEYSTORE_PASSWORD }}
-          AIXODIA_KEY_PASSWORD: ${{ secrets.AIXODIA_KEY_PASSWORD }}
         run: bash scripts/release.sh
 
       - name: Remove signing key
         if: always() && github.event_name != 'pull_request'
         run: |
-          rm -f app/aixodia-debug.keystore .signing-key/aixodia-debug.keystore
+          rm -f app/aixodia-debug.keystore app/signing.properties
+          rm -rf .signing-key

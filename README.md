@@ -169,19 +169,21 @@ versionCode burned into the APK, which is what the in-app checker compares —
 the tag itself has no version to parse. The shared key plus a rising versionCode
 means an install updates over the previous APK — no uninstall, cache kept.
 
-The key is not in this repository: it lives in the private
+Neither the key nor its password is in this repository: both live in the private
 `Tulipskun/aixodia-keys` repo, whose `fetch.sh` installs `app/aixodia-debug.keystore`
-(alias `aixodia-debug`, SHA-1
-`A5:5B:56:94:85:81:23:4D:83:58:86:C1:E7:90:98:95:FA:C3:2B:41`).
+and `app/signing.properties` (alias `aixodia-debug`, SHA-1
+`A5:5B:56:94:85:81:23:4D:83:58:86:C1:E7:90:98:95:FA:C3:2B:41`). `signing.properties`
+is five keys — `storeFile`, `storeType`, `keyAlias`, `storePassword`,
+`keyPassword` — and `build.gradle.kts` reads them from there.
 
-Its password is not in this repository either — this repo is public. Export it
-before a local build, or Gradle stops with the variable it wants:
-
-    export AIXODIA_KEYSTORE_PASSWORD=... AIXODIA_KEY_PASSWORD=...
+    # fetch.sh lives in Tulipskun/aixodia-keys and installs both files
+    ../aixodia-keys/fetch.sh .
     scripts/release.sh
 
-CI gets both from the `AIXODIA_KEYSTORE_PASSWORD` and `AIXODIA_KEY_PASSWORD`
-repository secrets.
+There are no signing secrets on this repository. The only credential it holds is
+the read-only deploy key `AIXODIA_KEY_SSH_KEY`, which is what lets the release
+workflow check the key repository out. The same two files and the same password
+serve `Tulipskun/droidime`, so one build script fits both.
 
 ## Test it right now
 
