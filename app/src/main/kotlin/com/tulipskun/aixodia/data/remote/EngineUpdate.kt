@@ -26,7 +26,7 @@ sealed interface EngineUpdateAnswer {
     /** One line a reader can act on, and the truth when there is nothing to do. */
     fun headline(): String = when (this) {
         is Current -> "Already the published build" + say(published)
-        is Queued -> "Update queued — it swaps when no chat is running" + say(published)
+        is Queued -> "Update queued — the engine installs it and restarts" + say(published)
         is Failed -> "Cannot check the release page: $reason"
     }
 

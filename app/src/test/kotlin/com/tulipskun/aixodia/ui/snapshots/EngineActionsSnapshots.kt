@@ -72,7 +72,7 @@ class EngineActionsSnapshots {
                 engine = engine,
                 open = MutableTransitionState(true),
                 working = "",
-                note = "Update queued — it swaps when no chat is running",
+                note = "Update queued — the engine installs it and restarts",
                 onUpdate = {},
                 onBackup = {},
                 onRename = {},
