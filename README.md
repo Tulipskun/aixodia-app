@@ -195,8 +195,13 @@ phone (AX-083..094).
 
 ## Terminal transport
 
-There is no P2P/WebRTC/TURN path. The terminal is a dedicated WebSocket through
-the same Cloudflare Named Tunnel. The app owns both halves of the screen —
+The terminal is a dedicated WebSocket through the same Cloudflare Named Tunnel.
+Every channel rides that room socket, and nothing else is required: a direct
+path — WebRTC data channels, or UDP through the engine's announced endpoint —
+is a switch that starts **off** and is turned on per phone in Settings →
+Connection, with an exception per engine from the engine card's More menu. When
+it is on and proves, traffic moves there; when it is off, or does not prove, the
+WebSocket carries it unchanged. The app owns both halves of the screen —
 `TerminalEmulator` parses VT/ANSI and `TerminalView` paints the grid — and sends
 binary input; output is replayed from a 4 MiB ring preceded by a reset and the
 saved terminal modes, with no external terminal library involved.
