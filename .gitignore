@@ -12,9 +12,6 @@ app/signing.properties
 local.env.json
 AIxodia.apk
 
-# runtime config + secrets (never commit)
-config/aixodia.json
-
 # Kotlin 2.x build session cache
 .kotlin/
 
