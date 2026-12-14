@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -49,6 +50,7 @@ internal const val UPDATE = "update"
 internal const val BACKUP = "backup"
 internal const val RENAME = "rename"
 internal const val DELETE = "delete"
+internal const val DIRECT = "direct"
 
 /**
  * The veil over the page: a very pale grey, not white.
@@ -94,10 +96,15 @@ internal fun EngineActions(
     open: MutableTransitionState<Boolean>,
     working: String,
     note: String,
+    /** Whether this engine is reached directly right now, after its own
+     * exception and the app-wide switch are both applied. The tile is muted
+     * when it is not, so the menu answers "direct or not" without being opened. */
+    direct: Boolean,
     onUpdate: () -> Unit,
     onBackup: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onDirect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val idle = working.isEmpty()
@@ -154,7 +161,8 @@ internal fun EngineActions(
                             busy = tile.working?.let { working == it } ?: false,
                             enabled = idle,
                             destructive = tile.destructive,
-                            onClick = tile.act(onUpdate, onBackup, onRename, onDelete),
+                            muted = tile.verb == DIRECT && !direct,
+                            onClick = tile.act(onUpdate, onBackup, onRename, onDelete, onDirect),
                         )
                     }
                 }
@@ -193,6 +201,11 @@ private val TILES = listOf(
     Tile(Icons.Default.SystemUpdateAlt, "Update", working = UPDATE, verb = UPDATE),
     Tile(Icons.Default.CloudUpload, "Back up", working = BACKUP, verb = BACKUP),
     Tile(Icons.Default.DriveFileRenameOutline, "Rename", working = RENAME, verb = RENAME),
+    // The transport this one engine may use. It is a choice, not a verb, and it
+    // asks its question in a dialog: three answers (on, off, follow the app)
+    // cannot be cycled through one tile without the tap meaning something
+    // different each time it is pressed.
+    Tile(Icons.Default.Bolt, "Direct", verb = DIRECT),
     Tile(Icons.Default.DeleteOutline, "Delete", working = DELETE, destructive = true, verb = DELETE),
 )
 
@@ -202,11 +215,13 @@ private fun Tile.act(
     onBackup: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onDirect: () -> Unit,
 ): () -> Unit = when (verb) {
     UPDATE -> onUpdate
     BACKUP -> onBackup
     RENAME -> onRename
     DELETE -> onDelete
+    DIRECT -> onDirect
     else -> error("a tile with no verb")
 }
 
@@ -226,10 +241,12 @@ private fun FloatingAction(
     busy: Boolean,
     enabled: Boolean,
     destructive: Boolean = false,
+    /** Drawn quiet: the tile is still pressable, but what it names is off. */
+    muted: Boolean = false,
     onClick: () -> Unit,
 ) {
     val ink = when {
-        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        !enabled || muted -> MaterialTheme.colorScheme.onSurfaceVariant
         destructive -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurface
     }
@@ -258,7 +275,7 @@ private fun FloatingAction(
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
                 tint = when {
-                    !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    !enabled || muted -> MaterialTheme.colorScheme.onSurfaceVariant
                     destructive -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.primary
                 },

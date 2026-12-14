@@ -138,6 +138,39 @@ class RoomClientTest {
         }
     }
 
+    /**
+     * With the switch off there is nothing to dial: no bridge is created, the
+     * engine's UDP announcement is dropped, and the room socket carries the
+     * traffic on its own. That is the whole of "turn P2P off" — the fallback is
+     * not a degraded path here, it is the only path.
+     */
+    @Test
+    fun withDirectOffNoDialIsMadeAndTheSocketCarriesEverything() = runBlocking {
+        val created = CompletableDeferred<TestRtc>()
+        RoomTestServer(
+            RoomRtcFactory { receive -> TestRtc(receive).also { created.complete(it) } },
+            directAllowed = { false },
+        ).use { server ->
+            val peer = server.enqueueRoom()
+            val client = server.client
+            val term = client.open(server.base, "Bearer test", RoomChannel.TERM, JSONObject())
+            peer.next()
+
+            // The engine offers a direct transport anyway; it is read and
+            // dropped, so no socket is opened and no attempt is announced.
+            peer.control(JSONObject().put("type", "udp_endpoint").put("addr", "127.0.0.1:9"))
+            term.send(RoomKind.DATA, "over the socket".encodeUtf8())
+            val packet = peer.next()
+            assertEquals(RoomKind.DATA, packet.kind)
+            assertEquals("over the socket", packet.bytes.utf8())
+
+            // No bridge was ever asked for, so no dial can have been made, and
+            // the room reports no direct channel.
+            assertNull(withTimeoutOrNull(1_000) { created.await() })
+            assertTrue(client.directChannels.value.isEmpty())
+        }
+    }
+
     @Test
     fun aGroupSpraysWhileItsExactDialHasNotConnected() = runBlocking {
         val created = CompletableDeferred<TestRtc>()

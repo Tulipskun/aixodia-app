@@ -58,6 +58,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -100,6 +101,7 @@ import com.tulipskun.aixodia.data.remote.RoomChannel
 import kotlinx.coroutines.flow.StateFlow
 import androidx.lifecycle.repeatOnLifecycle
 import com.tulipskun.aixodia.EngineEntry
+import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
 import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.data.remote.Health
@@ -135,6 +137,16 @@ private const val EXIT_HOLD_MS = 160L
 private const val ALIAS_MAX = 40
 
 /**
+ * The three answers the direct-path question has, in the order it asks them:
+ * follow the app's switch (no exception stored), always, never.
+ */
+private val DIRECT_CHOICES = listOf<Pair<Boolean?, String>>(
+    null to "Follow the app setting",
+    true to "Always direct",
+    false to "Never direct",
+)
+
+/**
  * The first screen: the engines the gateway knows about.
  *
  * It is a screen of the same console the web draws. The bar is [ConsoleBar], the
@@ -152,6 +164,7 @@ private const val ALIAS_MAX = 40
 @Composable
 fun EnginesScreen(
     engines: EngineDirectory,
+    settings: SettingsStore,
     readings: EngineReadingsStore,
     history: HistoryApi,
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
@@ -180,6 +193,13 @@ fun EnginesScreen(
     val renameEngine = remember { mutableStateOf<EngineEntry?>(null) }
     val renameText = remember { mutableStateOf("") }
     val deleteEngine = remember { mutableStateOf<EngineEntry?>(null) }
+    // The engine whose direct-path question is open, and the answers it is
+    // choosing between: its own on, its own off, or whatever the app is set to.
+    val directEngine = remember { mutableStateOf<EngineEntry?>(null) }
+    val directDefault by settings.p2pDirectFlow.collectAsStateWithLifecycle(initialValue = false)
+    val directOverrides by settings.p2pOverridesFlow
+        .collectAsStateWithLifecycle(initialValue = emptyMap())
+    fun directOf(engine: EngineEntry): Boolean = directOverrides[engine.id] ?: directDefault
     val directNow by directChannels.collectAsStateWithLifecycle(initialValue = emptySet())
 
     fun openMenu(engine: EngineEntry) {
@@ -542,7 +562,59 @@ fun EnginesScreen(
             // the reader typed, the other cannot be undone.
             onRename = { renameEngine.value = engine; renameText.value = engine.alias },
             onDelete = { deleteEngine.value = engine },
+            direct = directOf(engine),
+            onDirect = { directEngine.value = engine },
             onDismiss = { closeMenu() },
+        )
+    }
+
+    // Direct or not is a question about one machine on one network, so it is
+    // asked per machine. "Follow the app" is a third answer rather than a
+    // consequence of the other two: an engine that has been set once has to be
+    // able to go back to following the switch, or the switch stops meaning
+    // anything for it.
+    directEngine.value?.let { engine ->
+        val chosen = directOverrides[engine.id]
+        AlertDialog(
+            onDismissRequest = { directEngine.value = null },
+            title = { Text("Direct path to ${engine.displayName}") },
+            text = {
+                Column {
+                    Text(
+                        "A direct path is faster when it works and costs a dial that has to time " +
+                            "out when it does not. The WebSocket carries every channel either way.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(Space.s2))
+                    DIRECT_CHOICES.forEach { (value, label) ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = menuWorking.value.isEmpty()) {
+                                    directEngine.value = null
+                                    scope.launch {
+                                        settings.saveP2pOverride(engine.id, value)
+                                    }
+                                }
+                                .padding(vertical = Space.s1),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = chosen == value, onClick = null)
+                            Spacer(Modifier.size(Space.s2))
+                            Text(
+                                if (value == null) "$label — currently " +
+                                    (if (directDefault) "on" else "off")
+                                else label,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { directEngine.value = null }) { Text("Done") }
+            },
         )
     }
 

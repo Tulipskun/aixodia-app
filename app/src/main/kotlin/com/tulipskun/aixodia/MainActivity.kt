@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
                     } else when (nav.current) {
                         Place.Engines -> EnginesScreen(
                             engines = c.engines,
+                            settings = c.settings,
                             readings = c.readings,
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
