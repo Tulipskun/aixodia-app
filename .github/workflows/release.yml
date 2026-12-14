@@ -81,8 +81,9 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AIXODIA_KEYSTORE_PASSWORD: ${{ secrets.AIXODIA_KEYSTORE_PASSWORD }}
-          AIXODIA_KEY_PASSWORD: ${{ secrets.AIXODIA_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: bash scripts/release.sh
 
       - name: Remove signing key

@@ -109,14 +109,16 @@ if [ ! -f "$KEYSTORE" ]; then
   chmod 600 "$KEYSTORE"
 fi
 
-# app/build.gradle.kts refuses to sign without the password, but failing here
-# names the cause before a Gradle daemon starts. The password is not in this
-# repository -- it is public -- so it comes from the CI secret or the shell.
-if [ -z "${AIXODIA_KEYSTORE_PASSWORD:-}" ] || [ -z "${AIXODIA_KEY_PASSWORD:-}" ]; then
-  echo "error: AIXODIA_KEYSTORE_PASSWORD and AIXODIA_KEY_PASSWORD must be set to sign a release" >&2
-  echo "       they are not stored in this repository; export them before running" >&2
-  exit 1
-fi
+# app/build.gradle.kts refuses to sign without these, but failing here names the
+# cause before a Gradle daemon starts. They are not in this repository -- it is
+# public -- so they come from CI secrets or the shell, under the same names
+# DroidIME uses.
+for v in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+  if [ -z "${!v:-}" ]; then
+    echo "error: $v is not set; it is required to sign a release and is not stored in this repository" >&2
+    exit 1
+  fi
+done
 
 # The build tools live under the SDK; apksigner is what proves the signature.
 BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)

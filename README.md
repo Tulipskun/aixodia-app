@@ -177,11 +177,12 @@ The key is not in this repository: it lives in the private
 Its password is not in this repository either — this repo is public. Export it
 before a local build, or Gradle stops with the variable it wants:
 
-    export AIXODIA_KEYSTORE_PASSWORD=... AIXODIA_KEY_PASSWORD=...
+    export ANDROID_KEYSTORE_PASSWORD=... ANDROID_KEY_ALIAS=aixodia-debug ANDROID_KEY_PASSWORD=...
     scripts/release.sh
 
-CI gets both from the `AIXODIA_KEYSTORE_PASSWORD` and `AIXODIA_KEY_PASSWORD`
-repository secrets.
+CI gets all three from the `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
+`ANDROID_KEY_PASSWORD` repository secrets — the same names DroidIME uses, so
+the signing setup of the two apps is configured the same way.
 
 ## Test it right now
 

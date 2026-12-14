@@ -6,12 +6,13 @@ plugins {
     id("app.cash.paparazzi")
 }
 
-// The password of the signing key is not in this repository: this repo is
-// public, and the key it signs releases with must not have its password
-// published next to it. It arrives in the environment instead, from the CI
-// secret or the shell of whoever is building. A build that has the keystore but
-// not the password stops here rather than producing an APK signed by a
-// different key, which would force every phone to uninstall first.
+// The password and alias of the signing key are not in this repository: this
+// repo is public, and the key it signs releases with must not have its password
+// published next to it. They arrive in the environment instead, from the CI
+// secret or the shell of whoever is building, under the same names DroidIME
+// uses so the two apps are configured the same way. A build that has the
+// keystore but not the password stops here rather than producing an APK signed
+// by a different key, which would force every phone to uninstall first.
 fun signingSecret(name: String): String =
     System.getenv(name)?.takeIf { it.isNotBlank() }
         ?: throw GradleException(
@@ -61,9 +62,9 @@ android {
             if (stableKeystore.exists()) {
                 storeFile = stableKeystore
                 storeType = "PKCS12"
-                storePassword = signingSecret("AIXODIA_KEYSTORE_PASSWORD")
-                keyAlias = "aixodia-debug"
-                keyPassword = signingSecret("AIXODIA_KEY_PASSWORD")
+                storePassword = signingSecret("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = signingSecret("ANDROID_KEY_ALIAS")
+                keyPassword = signingSecret("ANDROID_KEY_PASSWORD")
             }
         }
     }
