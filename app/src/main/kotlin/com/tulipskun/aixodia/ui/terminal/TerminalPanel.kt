@@ -140,6 +140,7 @@ import com.tulipskun.aixodia.term.TerminalOutput
 import com.tulipskun.aixodia.term.TerminalView
 import com.tulipskun.aixodia.ui.display.drawerFloorGuard
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
+import com.tulipskun.aixodia.ui.theme.Palette
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -156,28 +157,28 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * The panel's own surfaces, taken from the console's terminal so the phone and the web
- * draw the same terminal: the page nearly black, the bar a step above it, and a hairline
- * where the two meet. Nothing here is a colour the chat does not also own.
+ * The panel's surfaces, named for what they are in a terminal: the page nearly black,
+ * the bar a step above it, and a hairline where the two meet. The values come from the
+ * theme's one palette, so a terminal here and a card there cannot drift apart.
  */
-private val Ink = Color(0xFF060607)
-private val InkRaised = Color(0xFF141417)
-private val InkLine = Color(0x17FFFFFF)
-private val InkSeam = Color(0x2BFFFFFF)
-private val InkActive = Color(0xFF1D1D21)
-private val InkText = Color(0xFFF2F2F3)
-private val KeyActiveFill = Color(0xFF1D1D21)
-private val KeyActiveText = Color(0xFFF2F2F3)
+private val Ink = Palette.page
+private val InkRaised = Palette.surface2
+private val InkLine = Palette.line
+private val InkSeam = Palette.lineStrong
+private val InkActive = Palette.surface3
+private val InkText = Palette.ink
+private val KeyActiveFill = Palette.surface3
+private val KeyActiveText = Palette.ink
 
 /** The arrow glyphs draw smaller than the same size of word, so they carry a size up. */
 private val Arrows = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Medium)
 
 /** A pressed state layer is a step above the bar it sits on. */
-private val KeyPressedFill = Color(0xFF1D1D21)
-private val InkDim = Color(0xFFA3A3AB)
-private val Signal = Color(0xFF4FBF8B)
-private val Warn = Color(0xFFD3B27F)
-private val Danger = Color(0xFFE0636E)
+private val KeyPressedFill = Palette.surface3
+private val InkDim = Palette.muted
+private val Signal = Palette.signal
+private val Warn = Palette.warn
+private val Danger = Palette.danger
 
 /**
  * A held arrow starts repeating after the first pause, then fires once per
@@ -970,14 +971,14 @@ internal fun TerminalSidebar(
             .fillMaxHeight()
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
     ) {
         // The header names the place and gives the sheet its own way out. A
         // modal drawer must be dismissable without knowing the swipe.
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
                 color = InkRaised,
-                shape = RoundedCornerShape(14.dp),
+                shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.size(44.dp),
             ) {
@@ -1025,11 +1026,11 @@ internal fun TerminalSidebar(
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         // The sheet is the page here too: one hairline under the header, the
         // same line the console draws between two darks.
         HorizontalDivider(color = InkLine)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         // What the running program calls itself (OSC 0/2). tmux answers the
         // program itself and keeps the title, so it lives here beside the shell
@@ -1037,7 +1038,7 @@ internal fun TerminalSidebar(
         if (title.isNotBlank()) {
             Surface(
                 color = InkRaised,
-                shape = RoundedCornerShape(14.dp),
+                shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -1057,7 +1058,7 @@ internal fun TerminalSidebar(
                     )
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
         }
 
         Column(
@@ -1081,12 +1082,12 @@ internal fun TerminalSidebar(
                 onLongPressed = { id, label -> pendingClose = id to label },
             )
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(18.dp))
             SectionLabel(label = stringResource(R.string.terminal_connection))
             Spacer(Modifier.height(8.dp))
             Surface(
                 color = InkRaised,
-                shape = RoundedCornerShape(14.dp),
+                shape = MaterialTheme.shapes.medium,
                 border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -1227,7 +1228,7 @@ private fun NewSessionButton(
         Row(
             Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = 44.dp)
+                .defaultMinSize(minHeight = 42.dp)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1257,7 +1258,7 @@ private fun SidebarAction(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.small)
             .clickable(role = Role.Button, onClick = onClick)
             .defaultMinSize(minHeight = 48.dp)
             .padding(horizontal = 10.dp, vertical = 12.dp),
@@ -1425,7 +1426,7 @@ private fun KeySurface(
         animationSpec = tween(durationMillis = 120),
         label = "keyFill",
     )
-    val shape = RoundedCornerShape(10.dp)
+    val shape = MaterialTheme.shapes.small
     // The caller's modifier carries the touch target and owns the whole cell;
     // the fill is inset inside it, so two latched modifiers side by side stay
     // two keys instead of merging into one wide pill.
@@ -1792,7 +1793,7 @@ internal fun TerminalSessionList(
     if (sessions.isEmpty()) {
         Surface(
             color = InkRaised,
-            shape = RoundedCornerShape(14.dp),
+            shape = MaterialTheme.shapes.medium,
             border = BorderStroke(1.dp, InkLine),
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -1806,7 +1807,7 @@ internal fun TerminalSessionList(
         return
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         sessions.forEachIndexed { i, id ->
             // The pid is what makes a tab a shell and not a position: closing
             // Shell 2 used to renumber Shell 3, so "Shell 1" no longer told
@@ -1824,7 +1825,7 @@ internal fun TerminalSessionList(
             // back to "the last tab" when nothing is attached marked a closed
             // tab as the live one.
             val selected = active.isNotBlank() && id == active
-            val shape = RoundedCornerShape(14.dp)
+            val shape = MaterialTheme.shapes.medium
             Surface(
                 color = if (selected) InkActive else InkRaised,
                 shape = shape,

@@ -4,6 +4,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -25,23 +26,58 @@ import androidx.compose.ui.unit.sp
 // black, a surface sits a step above it, and each step up is a surface the
 // reader is meant to notice. There is no elevation anywhere — the console draws
 // a hairline where two darks meet instead of a shadow, and so does this.
-private val Page = Color(0xFF060607)
-private val Surface1 = Color(0xFF0D0D0F)
-private val Surface2 = Color(0xFF141417)
-private val Surface3 = Color(0xFF1D1D21)
-/** The hairline that keeps two darks meeting each other from reading as one. */
-private val Line = Color(0x17FFFFFF)
-/** The same line, said louder, for a control's own edge. */
-private val LineStrong = Color(0x2BFFFFFF)
-private val Ink = Color(0xFFF2F2F3)
-private val Muted = Color(0xFFA3A3AB)
-private val Dim = Color(0xFF6F6F78)
+/**
+ * The palette, in one place.
+ *
+ * The scheme below is built out of these, and so are the panels that cannot read
+ * a composition local from where they paint — the terminal's canvas, the video
+ * overlay's scrim. A second copy of a colour is how two screens that once agreed
+ * stop agreeing, so there is exactly one copy and it lives here.
+ */
+internal object Palette {
+    val page = Color(0xFF060607)
+    val surface1 = Color(0xFF0D0D0F)
+    val surface2 = Color(0xFF141417)
+    val surface3 = Color(0xFF1D1D21)
 
-/** The accent: icons, the owner's own words, the one button worth hitting. */
-private val Accent = Color(0xFF7FA6D3)
-private val Signal = Color(0xFF4FBF8B)
-private val Warn = Color(0xFFD3B27F)
-private val Danger = Color(0xFFE0636E)
+    /** The hairline that keeps two darks meeting each other from reading as one. */
+    val line = Color(0x17FFFFFF)
+
+    /** The same line, said louder, for a control's own edge. */
+    val lineStrong = Color(0x2BFFFFFF)
+    val ink = Color(0xFFF2F2F3)
+    val muted = Color(0xFFA3A3AB)
+
+    /**
+     * Still quieter than [muted], but not below it: at #6F6F78 a caption measured
+     * 3.4:1 on the raised surfaces, which is under AA for body text — and a dim
+     * line nobody can read is not quiet, it is absent.
+     */
+    val dim = Color(0xFF8A8A93)
+
+    /** The accent: icons, the owner's own words, the one button worth hitting. */
+    val accent = Color(0xFF7FA6D3)
+    val signal = Color(0xFF4FBF8B)
+    val warn = Color(0xFFD3B27F)
+    val danger = Color(0xFFE0636E)
+
+    /** What a pane over a live picture is dimmed with. */
+    val scrim = Color(0xE6000000)
+}
+
+private val Page = Palette.page
+private val Surface1 = Palette.surface1
+private val Surface2 = Palette.surface2
+private val Surface3 = Palette.surface3
+private val Line = Palette.line
+private val LineStrong = Palette.lineStrong
+private val Ink = Palette.ink
+private val Muted = Palette.muted
+private val Dim = Palette.dim
+private val Accent = Palette.accent
+private val Signal = Palette.signal
+private val Warn = Palette.warn
+private val Danger = Palette.danger
 
 private val Blue900 = Color(0xFF060607)
 private val Blue200 = Color(0xFFF2F2F3)
@@ -245,6 +281,10 @@ fun AIxodiaTheme(
     ) {
         CompositionLocalProvider(
             LocalAixodiaColors provides if (dark) DarkExtras else LightExtras,
+            // Nothing here is wrapped in a Surface, and a MaterialTheme does not
+            // set a content colour of its own: without this, any Text that did
+            // not name a colour was drawn black on a near-black page.
+            LocalContentColor provides scheme.onBackground,
             content = content,
         )
     }

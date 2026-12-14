@@ -293,9 +293,12 @@ fun LoginScreen(
                 enabled = attempt == null || code != null,
                 onClick = { approval?.let(::copyAndOpen) ?: signIn() },
                 shape = MaterialTheme.shapes.extraLarge,
+                // The one button on this screen is the accent, not a grey box
+                // with a hairline: on a page this empty, a neutral fill reads as
+                // "nothing to do here".
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                     disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
@@ -325,9 +328,9 @@ fun LoginScreen(
                 }))
             }
             Spacer(Modifier.size(Space.s3))
-            Box(
-                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().heightIn(min = 112.dp),
-            ) {
+            // No reservation here: the column animates its own height, so the card
+            // can appear where it belongs instead of leaving a hole under the button.
+            Box(modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth()) {
                 androidx.compose.animation.AnimatedVisibility(
                     visible = code != null,
                     enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(220)),

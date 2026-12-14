@@ -13,15 +13,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,13 +44,17 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tulipskun.aixodia.ui.theme.Palette
 import kotlin.math.roundToInt
 
 /** The pictures the rail offers, drawn rather than borrowed from a font. */
@@ -220,7 +228,7 @@ private fun Rail(
                 .tapped("Show controls") { onOpen(true) },
             contentAlignment = Alignment.Center,
         ) {
-            Drawn(Glyph.MENU, Color.White)
+            Drawn(Glyph.MENU, Palette.ink)
         }
         return
     }
@@ -252,15 +260,16 @@ private fun Item(
     glyph: Glyph,
     label: String,
     active: Boolean = false,
-    tint: Color = Color.White,
+    tint: Color = Palette.ink,
     onTap: () -> Unit,
 ) {
     Box(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .size(SessionLayout.ITEM_DP.dp)
             .background(
                 if (active) Color(SessionLayout.ACTIVE_COLOUR) else Color.Transparent,
-                RoundedCornerShape(10.dp),
+                MaterialTheme.shapes.small,
             )
             .tapped(label, onTap),
         contentAlignment = Alignment.Center,
@@ -285,10 +294,10 @@ private fun MousePane(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pane = RoundedCornerShape(16.dp)
+    val pane = MaterialTheme.shapes.large
     Column(
         modifier = modifier
-            .background(Color(0xE6000000), pane)
+            .background(Palette.scrim, pane)
             .border(1.dp, Color(SessionLayout.EDGE_COLOUR), pane)
             .padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -297,14 +306,25 @@ private fun MousePane(
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (button in PointerPlan.BUTTONS) {
+                val label = PointerPlan.label(button)
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(SessionLayout.ITEM_DP.dp)
-                        .background(Color(0xFF1E1E1E), RoundedCornerShape(10.dp))
-                        .held(onHold = { onHold(button) }, onRelease = onRelease),
+                        .background(Palette.surface3, MaterialTheme.shapes.small)
+                        .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
+                        .held(
+                            label = label,
+                            onHold = { onHold(button) },
+                            onRelease = onRelease,
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(PointerPlan.label(button), color = Color.White, fontSize = 15.sp)
+                    Text(
+                        label,
+                        color = Palette.ink,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
         }
@@ -312,8 +332,9 @@ private fun MousePane(
         Box(
             modifier = Modifier
                 .width(SessionLayout.ITEM_DP.dp * 3 + 12.dp)
-                .height(26.dp)
-                .background(Color(0xFF1E1E1E), RoundedCornerShape(8.dp))
+                .heightIn(min = 32.dp)
+                .background(Palette.surface3, MaterialTheme.shapes.small)
+                .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
                 .tapped("Hide mouse buttons", onDismiss),
             contentAlignment = Alignment.Center,
         ) {
@@ -331,7 +352,8 @@ private fun Wheel(onScroll: (Int) -> Unit) {
         modifier = Modifier
             .width(SessionLayout.ITEM_DP.dp * 3 + 12.dp)
             .height(40.dp)
-            .background(Color(0xFF1E1E1E), RoundedCornerShape(8.dp))
+            .background(Palette.surface3, MaterialTheme.shapes.small)
+            .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
             .pointerInput(step) {
                 detectDragGestures { change, drag ->
                     change.consume()
@@ -384,11 +406,11 @@ private fun SettingsPane(
     onFit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pane = RoundedCornerShape(16.dp)
+    val pane = MaterialTheme.shapes.large
     Column(
         modifier = modifier
             .width(SessionLayout.PILL_DP.dp)
-            .background(Color(0xE6000000), pane)
+            .background(Palette.scrim, pane)
             .border(1.dp, Color(SessionLayout.EDGE_COLOUR), pane)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
@@ -413,14 +435,23 @@ private fun SettingsPane(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("fps", color = Color(SessionLayout.EDGE_COLOUR), fontSize = 12.sp)
+            Text(
+                "fps",
+                color = Color(SessionLayout.EDGE_COLOUR),
+                style = MaterialTheme.typography.labelMedium,
+            )
             for (rate in intArrayOf(8, 15, 24, 30)) {
                 Choice(fps == rate, "$rate") { onFps(rate) }
             }
         }
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("$quality%", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(44.dp))
+            Text(
+                "$quality%",
+                color = Palette.ink,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.width(40.dp),
+            )
             Slider(
                 value = quality.toFloat(),
                 onValueChange = { onQuality(it.roundToInt()) },
@@ -431,7 +462,7 @@ private fun SettingsPane(
                 colors = SliderDefaults.colors(
                     thumbColor = Color(SessionLayout.ACTIVE_COLOUR),
                     activeTrackColor = Color(SessionLayout.ACTIVE_COLOUR),
-                    inactiveTrackColor = Color(0xFF1E1E1E),
+                    inactiveTrackColor = Palette.surface3,
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -443,13 +474,15 @@ private fun SettingsPane(
 private fun Choice(selected: Boolean, label: String, onTap: () -> Unit) {
     Text(
         label,
-        fontSize = 12.sp,
-        color = if (selected) Color.White else Color(SessionLayout.EDGE_COLOUR),
+        style = MaterialTheme.typography.labelMedium,
+        color = if (selected) Palette.ink else Color(SessionLayout.EDGE_COLOUR),
         modifier = Modifier
+            .heightIn(min = 32.dp)
             .background(
-                if (selected) Color(SessionLayout.ACTIVE_COLOUR) else Color(0xFF1E1E1E),
-                RoundedCornerShape(8.dp),
+                if (selected) Color(SessionLayout.ACTIVE_COLOUR) else Palette.surface3,
+                MaterialTheme.shapes.small,
             )
+            .wrapContentHeight(Alignment.CenterVertically)
             .padding(horizontal = 10.dp, vertical = 5.dp)
             .tapped(label, onTap),
     )
@@ -522,10 +555,26 @@ private fun Modifier.tapped(label: String, onTap: () -> Unit): Modifier {
         .clickable(interactionSource = source, indication = null, onClick = onTap)
 }
 
-/** Press-and-hold, with the release guaranteed even if the finger leaves. */
+/**
+ * Press-and-hold, with the release guaranteed even if the finger leaves.
+ *
+ * A screen reader has no way to hold, so the same control also answers a plain
+ * click: a press and its release are sent together, which is what a click on a
+ * mouse button means.
+ */
 @Composable
-private fun Modifier.held(onHold: () -> Unit, onRelease: () -> Unit): Modifier =
-    this.pointerInput(Unit) {
+private fun Modifier.held(label: String, onHold: () -> Unit, onRelease: () -> Unit): Modifier =
+    this
+        .semantics {
+            contentDescription = label
+            role = Role.Button
+            onClick(label = "Click $label") {
+                onHold()
+                onRelease()
+                true
+            }
+        }
+        .pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent()

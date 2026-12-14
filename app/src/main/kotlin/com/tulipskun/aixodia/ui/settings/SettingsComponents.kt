@@ -76,8 +76,11 @@ fun SectionCard(
         shape = MaterialTheme.shapes.large,
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            // 14/8 rather than 16/10: a page of cards is read as one column, and
+            // the extra four pixels a card used to spend on its own edges bought
+            // nothing but a longer scroll.
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             if (subtitle.isNotBlank()) {

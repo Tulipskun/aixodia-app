@@ -75,6 +75,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.tulipskun.aixodia.BuildConfig
+import com.tulipskun.aixodia.ui.theme.Space
 import com.tulipskun.aixodia.CrashLog
 import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.HapticStrength
@@ -256,7 +257,7 @@ fun SettingsScreen(
                     .widthIn(max = 760.dp)
                     .padding(pad)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                    .padding(horizontal = Space.s3, vertical = Space.s4),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
             if (providersMsg.isNotBlank()) StatusBanner(providersMsg, true)
@@ -622,7 +623,7 @@ private fun ProviderSheet(
     }
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = { BottomSheetDefaults.DragHandle() }) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
+            Modifier.fillMaxWidth().padding(horizontal = Space.s4).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium)
@@ -688,7 +689,7 @@ private fun ModelSheet(
     }
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = { BottomSheetDefaults.DragHandle() }) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
+            Modifier.fillMaxWidth().padding(horizontal = Space.s4).padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium)

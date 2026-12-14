@@ -239,8 +239,8 @@ private fun FloatingAction(
             // The page behind this is blurred, so a tile has to be lit: the
             // highest surface step and the louder hairline, or dark squares on a
             // dark page read as nothing to press.
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest, TileShape)
-            .border(1.dp, MaterialTheme.aixodia.lineStrong, TileShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.medium)
+            .border(1.dp, MaterialTheme.aixodia.lineStrong, MaterialTheme.shapes.medium)
             .clickable(enabled = enabled, onClickLabel = description, onClick = onClick),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -276,4 +276,4 @@ private fun FloatingAction(
 }
 
 /** A tile's corners: the cards' radius, one step tighter. */
-private val TileShape = RoundedCornerShape(12.dp)
+

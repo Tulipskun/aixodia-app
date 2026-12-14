@@ -720,7 +720,7 @@ internal fun EngineCard(
                 MaterialTheme.shapes.medium,
             )
             .border(1.dp, MaterialTheme.aixodia.line, MaterialTheme.shapes.medium)
-            .padding(Space.s4),
+            .padding(Space.s3),
     ) {
         // Band one — who it is, and whether it is up. State is a light and a
         // duration, not a pill.
@@ -775,7 +775,7 @@ internal fun EngineCard(
             }
         }
         Box(
-            Modifier.fillMaxWidth().padding(top = Space.s3, bottom = Space.s3)
+            Modifier.fillMaxWidth().padding(top = Space.s2, bottom = Space.s2)
                 .height(1.dp).background(MaterialTheme.aixodia.line),
         )
 
@@ -831,7 +831,7 @@ internal fun EngineCard(
         // opens the sheet of everything a card has no room for.
         Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.aixodia.line))
         Row(
-            Modifier.fillMaxWidth().padding(top = Space.s3),
+            Modifier.fillMaxWidth().padding(top = Space.s2),
             horizontalArrangement = Arrangement.spacedBy(Space.s2),
         ) {
             EngineAction(Icons.Default.Terminal, "Terminal", offline || busy) { onOpen(Place.Terminal) }
@@ -918,9 +918,9 @@ internal fun RowScope.MetricCell(
                 }
             }
             Spacer(Modifier.height(Space.s1))
-            Sparkline(series, ceiling, Modifier.fillMaxWidth().height(18.dp))
+            Sparkline(series, ceiling, Modifier.fillMaxWidth().height(14.dp))
         }
-        Spacer(Modifier.size(Space.s3))
+        Spacer(Modifier.size(Space.s2))
     }
 }
 
@@ -972,7 +972,7 @@ internal fun RowScope.EngineAction(
     Column(
         Modifier
             .weight(1f)
-            .height(52.dp)
+            .height(46.dp)
             .clickable(enabled = !disabled, onClick = onClick)
             .background(
                 MaterialTheme.colorScheme.surfaceContainerHigh,

@@ -45,7 +45,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tulipskun.aixodia.ui.theme.Space
 import com.tulipskun.aixodia.data.runCatchingCancellable
 import com.tulipskun.aixodia.data.model.AttachmentRef
 import com.tulipskun.aixodia.data.remote.BackupRun
@@ -232,7 +234,7 @@ fun BackupScreen(history: HistoryApi, onBack: () -> Unit) {
                     .fillMaxWidth()
                     .widthIn(max = 760.dp)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                    .padding(horizontal = Space.s3, vertical = Space.s4),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 if (readError.isNotBlank()) StatusBanner(readError, error = true)
@@ -477,7 +479,10 @@ internal fun RunCard(
         StatusBanner(
             when {
                 s.running -> "A ${s.operation} is running on the engine"
-                s.configured -> "Ready — ${s.bucket} · ${s.prefix} · root ${s.root}"
+                // Where it goes is the bucket and the prefix inside it; the root
+                // is the machine's own path and belongs with the other details,
+                // not in the one line that answers "is this set up".
+                s.configured -> "Ready — ${s.bucket} · ${s.prefix}"
                 // The tree is not on this machine yet, which stops a backup and
                 // is precisely what a restore is for.
                 s.restorable -> "A restore can still run; backing up needs: " +
@@ -488,6 +493,15 @@ internal fun RunCard(
             },
             error = !s.running && !s.configured,
         )
+        if (s.configured) {
+            Text(
+                "root ${s.root}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Text(
             if (s.store == "s3") {
                 "S3 · ${s.endpoint.ifBlank { "no endpoint" }} · " + if (s.accessKeyTail.isBlank()) {
