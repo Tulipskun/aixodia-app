@@ -347,6 +347,18 @@ class BackupScreenSnapshots {
             stack {
                 BucketCard(
                     status = idle,
+                    store = "hub",
+                    onStore = {},
+                    endpoint = "",
+                    onEndpoint = {},
+                    region = "",
+                    onRegion = {},
+                    accessKey = "",
+                    onAccessKey = {},
+                    secretKey = "",
+                    onSecretKey = {},
+                    showSecret = false,
+                    onToggleSecret = {},
                     token = "",
                     onToken = {},
                     bucket = idle.bucket,

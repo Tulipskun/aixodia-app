@@ -56,6 +56,35 @@ class BackupStatusParseTest {
     }
 
     @Test
+    fun `an s3 engine reports its endpoint and the tail of its access key`() {
+        val s = parseBackupStatus(
+            JSONObject(
+                """
+                {
+                  "configured": true, "store": "s3",
+                  "endpoint": "https://abc123.r2.cloudflarestorage.com", "region": "auto",
+                  "access_key": {"set": true, "tail": "X7QD"},
+                  "bucket": "aixodia-backup", "prefix": "aixodia/root"
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("s3", s.store)
+        assertEquals("https://abc123.r2.cloudflarestorage.com", s.endpoint)
+        assertEquals("auto", s.region)
+        assertEquals("X7QD", s.accessKeyTail)
+        assertEquals("aixodia-backup", s.bucket)
+    }
+
+    @Test
+    fun `an engine with no store named is a hub engine`() {
+        val s = parseBackupStatus(JSONObject("""{"configured": true, "token": {"set": true, "tail": "abcd"}}"""))
+        assertEquals("hub", s.store)
+        assertEquals("abcd", s.tokenTail)
+        assertTrue(s.accessKeyTail.isBlank())
+    }
+
+    @Test
     fun `an engine that does not name its scope is unknown, not empty`() {
         val silent = parseBackupStatus(JSONObject("""{"configured": true}"""))
         assertNull(silent.excludes)

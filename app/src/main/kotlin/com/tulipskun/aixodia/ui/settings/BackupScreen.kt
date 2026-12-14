@@ -13,10 +13,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -39,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -82,12 +86,20 @@ fun BackupScreen(history: HistoryApi, onBack: () -> Unit) {
     // Config fields, filled from the engine once per visit: refilling on every
     // poll would overwrite whatever the reader is halfway through typing.
     var token by rememberSaveable { mutableStateOf("") }
+    // "hub" or "s3": which store the engine writes to. Both are kept here so
+    // switching back and forth does not lose what was typed for the other.
+    var store by rememberSaveable { mutableStateOf("hub") }
+    var endpoint by rememberSaveable { mutableStateOf("") }
+    var region by rememberSaveable { mutableStateOf("") }
+    var accessKey by rememberSaveable { mutableStateOf("") }
+    var secretKey by rememberSaveable { mutableStateOf("") }
     var bucket by rememberSaveable { mutableStateOf("") }
     var prefix by rememberSaveable { mutableStateOf("") }
     // A newline-joined list rather than a List<String>, so selected paths
     // survive the process being recreated. An empty list means no selection.
     var includesText by rememberSaveable { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
+    var showSecret by remember { mutableStateOf(false) }
     var filled by remember { mutableStateOf(false) }
 
     // Sheets, one at a time: the scope sheet's "Add a folder" hands over to the
@@ -111,6 +123,9 @@ fun BackupScreen(history: HistoryApi, onBack: () -> Unit) {
                 filled = true
                 bucket = s.bucket
                 prefix = s.prefix
+                store = s.store.ifBlank { "hub" }
+                endpoint = s.endpoint
+                region = s.region
                 // The picker speaks in paths relative to `/` — the engine refuses
                 // an include that starts with one. A rule carrying the old root
                 // as a prefix is unwrapped here so the browser can match it;
@@ -328,6 +343,12 @@ fun BackupScreen(history: HistoryApi, onBack: () -> Unit) {
                         }
                         BucketCard(
                             status = s,
+                            store = store, onStore = { store = it },
+                            endpoint = endpoint, onEndpoint = { endpoint = it },
+                            region = region, onRegion = { region = it },
+                            accessKey = accessKey, onAccessKey = { accessKey = it },
+                            secretKey = secretKey, onSecretKey = { secretKey = it },
+                            showSecret = showSecret, onToggleSecret = { showSecret = !showSecret },
                             token = token, onToken = { token = it },
                             bucket = bucket, onBucket = { bucket = it },
                             prefix = prefix, onPrefix = { prefix = it },
@@ -340,6 +361,11 @@ fun BackupScreen(history: HistoryApi, onBack: () -> Unit) {
                                         token = token,
                                         bucket = bucket,
                                         prefix = prefix,
+                                        store = store,
+                                        endpoint = endpoint,
+                                        region = region,
+                                        accessKey = accessKey,
+                                        secretKey = secretKey,
                                         // The engine keeps an omitted field: the
                                         // selection is resent as relative paths so
                                         // saving the bucket never strands old-root
@@ -442,7 +468,7 @@ internal fun RunCard(
     onStart: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    SectionCard("Backup", "The engine keeps its own tree on a Hugging Face bucket.") {
+    SectionCard("Backup", "The engine keeps its own tree in the storage chosen below.") {
         val s = status
         if (s == null) {
             Text("Reading the engine's backup state…", style = MaterialTheme.typography.bodyMedium)
@@ -455,14 +481,27 @@ internal fun RunCard(
                 // The tree is not on this machine yet, which stops a backup and
                 // is precisely what a restore is for.
                 s.restorable -> "A restore can still run; backing up needs: " +
-                    s.needs.joinToString(", ")
+                    s.needs.joinToString(", ") { needLabel(it) }
                 else -> "Not ready — still needs: " +
-                    s.needs.joinToString(", ").ifBlank { "the hub token and the bucket" }
+                    s.needs.joinToString(", ") { needLabel(it) }
+                        .ifBlank { "the credentials and the bucket" }
             },
             error = !s.running && !s.configured,
         )
         Text(
-            "hub token: " + if (s.tokenTail.isBlank()) "not stored" else "stored (ends …${s.tokenTail})",
+            if (s.store == "s3") {
+                "S3 · ${s.endpoint.ifBlank { "no endpoint" }} · " + if (s.accessKeyTail.isBlank()) {
+                    "no access key"
+                } else {
+                    "access key stored (ends …${s.accessKeyTail})"
+                }
+            } else {
+                "Hugging Face · " + if (s.tokenTail.isBlank()) {
+                    "no token"
+                } else {
+                    "token stored (ends …${s.tokenTail})"
+                }
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -779,6 +818,18 @@ fun ScopeCard(
 @Composable
 internal fun BucketCard(
     status: BackupStatus?,
+    store: String,
+    onStore: (String) -> Unit,
+    endpoint: String,
+    onEndpoint: (String) -> Unit,
+    region: String,
+    onRegion: (String) -> Unit,
+    accessKey: String,
+    onAccessKey: (String) -> Unit,
+    secretKey: String,
+    onSecretKey: (String) -> Unit,
+    showSecret: Boolean,
+    onToggleSecret: () -> Unit,
     token: String,
     onToken: (String) -> Unit,
     bucket: String,
@@ -790,42 +841,139 @@ internal fun BucketCard(
     busy: Boolean,
     onSave: () -> Unit,
 ) {
-    SectionCard("Where it goes", "Stored on the engine, in D1. The hub token never comes back out.") {
-        LabelledField(
-            value = token,
-            onValueChange = onToken,
-            label = "HF hub token",
-            hint = if (status?.tokenTail.isNullOrBlank()) {
-                "Not stored yet — paste a write token from huggingface.co/settings/tokens"
-            } else {
-                "Stored (ends …${status?.tokenTail}); leave blank to keep it"
-            },
-            visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-            trailing = {
-                IconButton(onClick = onToggleToken) {
-                    Icon(
-                        if (showToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = if (showToken) "Hide token" else "Show token",
-                    )
-                }
-            },
-        )
-        LabelledField(
-            value = bucket,
-            onValueChange = onBucket,
-            label = "Bucket",
-            placeholder = "namespace/name",
-            hint = "The Hugging Face storage bucket, as its API spells it",
-        )
+    val s3 = store == "s3"
+    SectionCard(
+        "Where it goes",
+        if (s3) {
+            "Stored on the engine, in its own state. The keys never come back out."
+        } else {
+            "Stored on the engine, in D1. The hub token never comes back out."
+        },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StoreChip("Hugging Face", selected = !s3) { onStore("hub") }
+            StoreChip("S3-compatible", selected = s3) { onStore("s3") }
+        }
+        if (s3) {
+            LabelledField(
+                value = endpoint,
+                onValueChange = onEndpoint,
+                label = "Endpoint",
+                placeholder = "https://<account>.r2.cloudflarestorage.com",
+                hint = "R2, B2, MinIO or any S3-compatible store. Path-style addressing is used.",
+            )
+            LabelledField(
+                value = region,
+                onValueChange = onRegion,
+                label = "Region",
+                placeholder = "auto",
+                hint = "R2 and MinIO accept auto; AWS wants the bucket's own region",
+            )
+            LabelledField(
+                value = accessKey,
+                onValueChange = onAccessKey,
+                label = "Access key id",
+                hint = if (status?.accessKeyTail.isNullOrBlank()) {
+                    "Not stored yet"
+                } else {
+                    "Stored (ends …${status?.accessKeyTail}); leave blank to keep it"
+                },
+            )
+            LabelledField(
+                value = secretKey,
+                onValueChange = onSecretKey,
+                label = "Secret access key",
+                hint = "Stored on the engine; leave blank to keep the one it has",
+                visualTransformation = if (showSecret) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailing = {
+                    IconButton(onClick = onToggleSecret) {
+                        Icon(
+                            if (showSecret) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showSecret) "Hide secret" else "Show secret",
+                        )
+                    }
+                },
+            )
+            LabelledField(
+                value = bucket,
+                onValueChange = onBucket,
+                label = "Bucket",
+                placeholder = "aixodia-backup",
+                hint = "The bucket's own name, not namespace/name",
+            )
+        } else {
+            LabelledField(
+                value = token,
+                onValueChange = onToken,
+                label = "HF hub token",
+                hint = if (status?.tokenTail.isNullOrBlank()) {
+                    "Not stored yet — paste a write token from huggingface.co/settings/tokens"
+                } else {
+                    "Stored (ends …${status?.tokenTail}); leave blank to keep it"
+                },
+                visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                trailing = {
+                    IconButton(onClick = onToggleToken) {
+                        Icon(
+                            if (showToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showToken) "Hide token" else "Show token",
+                        )
+                    }
+                },
+            )
+            LabelledField(
+                value = bucket,
+                onValueChange = onBucket,
+                label = "Bucket",
+                placeholder = "namespace/name",
+                hint = "The Hugging Face storage bucket, as its API spells it",
+            )
+        }
         LabelledField(
             value = prefix,
             onValueChange = onPrefix,
             label = "Key prefix",
-            hint = "The part of the bucket this backup owns; nothing outside it is touched",
+            hint = "The part of the store this backup owns; nothing outside it is touched",
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onSave, enabled = !busy) { Text("Save bucket settings") }
+            Button(onClick = onSave, enabled = !busy) { Text("Save storage settings") }
         }
+    }
+}
+
+/** What a field the engine is still missing is called on screen. */
+private fun needLabel(field: String): String = when (field) {
+    "token" -> "the hub token"
+    "bucket" -> "the bucket"
+    "endpoint" -> "the endpoint"
+    "region" -> "the region"
+    "access_key" -> "the access key"
+    "root" -> "the root folder"
+    else -> field
+}
+
+/** One of the two stores, as a chip: the chosen one is filled, the other is not. */
+@Composable
+private fun StoreChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+        border = BorderStroke(
+            1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+        ),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        )
     }
 }
 

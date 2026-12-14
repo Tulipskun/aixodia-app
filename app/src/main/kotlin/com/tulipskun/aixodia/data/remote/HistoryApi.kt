@@ -291,6 +291,12 @@ data class BackupStatus(
     val restorable: Boolean = false,
     /** Field names a restore still needs — usually token and bucket only. */
     val needsRestore: List<String> = emptyList(),
+    /** Which store the engine writes to: "hub" or "s3". */
+    val store: String = "hub",
+    val endpoint: String = "",
+    val region: String = "",
+    /** The tail of the S3 access key id, the same way [tokenTail] is shown. */
+    val accessKeyTail: String = "",
     val bucket: String = "",
     val prefix: String = "",
     val root: String = "",
@@ -470,6 +476,10 @@ internal fun parseBackupStatus(o: JSONObject): BackupStatus {
         needs = stringList(o.optJSONArray("needs")),
         restorable = restorable,
         needsRestore = stringList(o.optJSONArray("needs_restore")),
+        store = o.optString("store").ifBlank { "hub" },
+        endpoint = o.optString("endpoint"),
+        region = o.optString("region"),
+        accessKeyTail = o.optJSONObject("access_key")?.optString("tail").orEmpty(),
         bucket = o.optString("bucket"),
         prefix = o.optString("prefix"),
         root = o.optString("root"),
@@ -1470,6 +1480,11 @@ class HistoryApi internal constructor(
         token: String,
         bucket: String,
         prefix: String,
+        store: String? = null,
+        endpoint: String? = null,
+        region: String? = null,
+        accessKey: String? = null,
+        secretKey: String? = null,
         excludes: List<String>? = null,
         includes: List<String>? = null,
         root: String? = null,
@@ -1477,6 +1492,11 @@ class HistoryApi internal constructor(
         val c = engineConfig()
         val base = absoluteUrl(c.daemonUrl) ?: return@withContext "Daemon URL not configured"
         val body = JSONObject().apply {
+            store?.takeIf { it.isNotBlank() }?.let { put("store", it.trim()) }
+            endpoint?.takeIf { it.isNotBlank() }?.let { put("endpoint", it.trim()) }
+            region?.takeIf { it.isNotBlank() }?.let { put("region", it.trim()) }
+            accessKey?.takeIf { it.isNotBlank() }?.let { put("access_key", it.trim()) }
+            secretKey?.takeIf { it.isNotBlank() }?.let { put("secret_key", it.trim()) }
             if (token.isNotBlank()) put("token", token.trim())
             if (bucket.isNotBlank()) put("bucket", bucket.trim())
             if (prefix.isNotBlank()) put("prefix", prefix.trim())
