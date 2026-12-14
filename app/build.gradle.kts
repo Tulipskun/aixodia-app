@@ -6,6 +6,19 @@ plugins {
     id("app.cash.paparazzi")
 }
 
+// The password of the signing key is not in this repository: this repo is
+// public, and the key it signs releases with must not have its password
+// published next to it. It arrives in the environment instead, from the CI
+// secret or the shell of whoever is building. A build that has the keystore but
+// not the password stops here rather than producing an APK signed by a
+// different key, which would force every phone to uninstall first.
+fun signingSecret(name: String): String =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: throw GradleException(
+            "$name is not set. The AIxodia signing key's password is not stored in " +
+                "this repository; export $name before building."
+        )
+
 android {
     namespace = "com.tulipskun.aixodia"
     compileSdk = 35
@@ -36,20 +49,21 @@ android {
 
     signingConfigs {
         // Stable key for sideload: every build signs with the SAME key, so
-        // updates install over the old APK with data preserved. CI stages the
-        // keystore from the private Tulipskun/aixodia-keys repo over a read-only
-        // deploy key; a local build without it falls back to the default debug
-        // key. The key that
-        // used to sit in this repository was replaced on 2026-09-25: a public
-        // repository must not publish the key that signs its own updates.
+        // updates install over the old APK with data preserved. The keystore is
+        // not in this repository either: CI stages it from the private
+        // Tulipskun/aixodia-keys repo over a read-only deploy key, and a local
+        // build gets it from that repo's fetch.sh. A local build without a
+        // keystore falls back to the default debug key. The key that used to sit
+        // in this repository was replaced on 2026-09-25: a public repository
+        // must not publish the key that signs its own updates.
         create("stable") {
             val stableKeystore = file("aixodia-debug.keystore")
             if (stableKeystore.exists()) {
                 storeFile = stableKeystore
                 storeType = "PKCS12"
-                storePassword = "aixodiadebug"
+                storePassword = signingSecret("AIXODIA_KEYSTORE_PASSWORD")
                 keyAlias = "aixodia-debug"
-                keyPassword = "aixodiadebug"
+                keyPassword = signingSecret("AIXODIA_KEY_PASSWORD")
             }
         }
     }

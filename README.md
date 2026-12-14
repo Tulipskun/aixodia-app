@@ -171,8 +171,17 @@ means an install updates over the previous APK — no uninstall, cache kept.
 
 The key is not in this repository: it lives in the private
 `Tulipskun/aixodia-keys` repo, whose `fetch.sh` installs `app/aixodia-debug.keystore`
-(alias `aixodia-debug`, password `aixodiadebug`, SHA-1
+(alias `aixodia-debug`, SHA-1
 `A5:5B:56:94:85:81:23:4D:83:58:86:C1:E7:90:98:95:FA:C3:2B:41`).
+
+Its password is not in this repository either — this repo is public. Export it
+before a local build, or Gradle stops with the variable it wants:
+
+    export AIXODIA_KEYSTORE_PASSWORD=... AIXODIA_KEY_PASSWORD=...
+    scripts/release.sh
+
+CI gets both from the `AIXODIA_KEYSTORE_PASSWORD` and `AIXODIA_KEY_PASSWORD`
+repository secrets.
 
 ## Test it right now
 
