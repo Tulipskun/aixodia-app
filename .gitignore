@@ -6,6 +6,7 @@ local.properties
 build/
 app/build/
 app/*.keystore
+app/signing.properties
 *.jks
 .signing-key/
 local.env.json

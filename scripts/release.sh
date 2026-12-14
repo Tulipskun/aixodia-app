@@ -20,10 +20,10 @@
 #
 # The same script runs in GitHub Actions (.github/workflows/release.yml). There
 # the runner provides the SDK, JDK and an authenticated gh (GH_TOKEN), the key
-# is checked out from Tulipskun/aixodia-keys over a read-only deploy key before
-# this script starts (``Prepare signing key''), the checkout is already the
-# commit being released so nothing is pushed, and the project's ./gradlew is
-# used so the Gradle version is the one the project pins.
+# and its signing.properties are checked out from Tulipskun/aixodia-keys over a
+# read-only deploy key before this script starts (``Prepare signing key''), the
+# checkout is already the commit being released so nothing is pushed, and the
+# project's ./gradlew is used so the Gradle version is the one the project pins.
 #
 set -euo pipefail
 
@@ -84,38 +84,35 @@ export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$PATH"
 command -v gh >/dev/null 2>&1 || { echo "error: gh is not on PATH" >&2; exit 1; }
 
 KEYSTORE="app/aixodia-debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-  # The stable key is not in this repo (it is gitignored here).
+SIGNING="app/signing.properties"
+EXPECT_MD5="e2bd480f0307726079e3ed0a8ddb020f"
+if [ ! -f "$KEYSTORE" ] || [ ! -f "$SIGNING" ]; then
+  # The stable key and the file that describes it are not in this repo (both are
+  # gitignored here). They travel together: a keystore without its password is
+  # not a signing configuration, so neither is fetched on its own.
   if [ -n "${GITHUB_ACTIONS:-}" ]; then
-    # CI stages the key before this script runs; reaching here means the staging
+    # CI stages them before this script runs; reaching here means the staging
     # step did not do its job, and signing with any other key would publish an
     # APK that cannot install over the current one.
-    echo "error: $KEYSTORE is missing; the workflow did not stage it from Tulipskun/aixodia-keys" >&2
+    echo "error: $KEYSTORE and $SIGNING must be staged before this script runs" >&2
     echo "       check the AIXODIA_KEY_SSH_KEY deploy key secret and the 'Prepare signing key' step" >&2
     exit 1
   fi
-  # A release machine: it lives in the private Tulipskun/aixodia-keys repo.
-  # Fetch it there so a release machine can go straight from clone to build
-  # instead of someone copying the file by hand.
+  # A release machine: both live in the private Tulipskun/aixodia-keys repo.
+  # Fetch them here so a release machine can go straight from clone to build
+  # instead of someone copying the files by hand.
   echo "no $KEYSTORE found; fetching the stable key from Tulipskun/aixodia-keys"
   gh api "repos/Tulipskun/aixodia-keys/contents/aixodia-debug.keystore" --jq .content \
     | base64 -d > "$KEYSTORE"
+  gh api "repos/Tulipskun/aixodia-keys/contents/signing.properties" --jq .content \
+    | base64 -d > "$SIGNING"
   got=$(md5sum "$KEYSTORE" | cut -d' ' -f1)
-  if [ "$got" != "30b3cd5702f8bac4139efeb414cd20c8" ]; then
-    rm -f "$KEYSTORE"
-    echo "error: keystore md5 mismatch (got $got, want 30b3cd5702f8bac4139efeb414cd20c8); refusing to sign" >&2
+  if [ "$got" != "$EXPECT_MD5" ]; then
+    rm -f "$KEYSTORE" "$SIGNING"
+    echo "error: keystore md5 mismatch (got $got, want $EXPECT_MD5); refusing to sign" >&2
     exit 1
   fi
-  chmod 600 "$KEYSTORE"
-fi
-
-# app/build.gradle.kts refuses to sign without the password, but failing here
-# names the cause before a Gradle daemon starts. The password is not in this
-# repository -- it is public -- so it comes from the CI secret or the shell.
-if [ -z "${AIXODIA_KEYSTORE_PASSWORD:-}" ] || [ -z "${AIXODIA_KEY_PASSWORD:-}" ]; then
-  echo "error: AIXODIA_KEYSTORE_PASSWORD and AIXODIA_KEY_PASSWORD must be set to sign a release" >&2
-  echo "       they are not stored in this repository; export them before running" >&2
-  exit 1
+  chmod 600 "$KEYSTORE" "$SIGNING"
 fi
 
 # The build tools live under the SDK; apksigner is what proves the signature.
