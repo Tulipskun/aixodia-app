@@ -156,9 +156,10 @@ seconds:
 
     scripts/release.sh
 
-In CI the key comes from the `AIXODIA_KEYSTORE_B64` repository secret
-(`base64 -w0 app/aixodia-debug.keystore | gh secret set AIXODIA_KEYSTORE_B64`);
-without it the job fails instead of signing with another key. Locally the
+In CI the key is checked out from the private `Tulipskun/aixodia-keys` repo over
+a read-only deploy key (`secrets.AIXODIA_KEY_SSH_KEY`) and staged into
+`app/aixodia-debug.keystore` before the script runs; without a key the job fails
+instead of signing with another one. Locally the
 script refuses a dirty tree, pushes the current branch (the release is created
 against that commit), signs with the stable key (`app/aixodia-debug.keystore`),
 checks the signature really is that key, and updates the single rolling

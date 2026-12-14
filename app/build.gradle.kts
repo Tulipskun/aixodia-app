@@ -36,9 +36,10 @@ android {
 
     signingConfigs {
         // Stable key for sideload: every build signs with the SAME key, so
-        // updates install over the old APK with data preserved. CI reads the
-        // keystore from the AIXODIA_KEYSTORE_B64 repository secret; a local
-        // build without it falls back to the default debug key. The key that
+        // updates install over the old APK with data preserved. CI stages the
+        // keystore from the private Tulipskun/aixodia-keys repo over a read-only
+        // deploy key; a local build without it falls back to the default debug
+        // key. The key that
         // used to sit in this repository was replaced on 2026-09-25: a public
         // repository must not publish the key that signs its own updates.
         create("stable") {
