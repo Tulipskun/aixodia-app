@@ -97,6 +97,8 @@ private const val PEER_RECREATE_DELAY = 5_000L
  * zombie (its JS peer froze without reporting down): reap it so the
  * group can redial instead of waiting forever on a dead peer. */
 private const val WINNER_REAP_MS = 30_000L
+private const val UDP_DATA_STALL_MS = 4_000L
+private const val UDP_STALL_BACKOFF_MS = 15_000L
 
 internal fun interface RoomRtcFactory {
     fun create(receive: (String) -> Unit): RoomRtc
@@ -327,6 +329,8 @@ class RoomClient internal constructor(
         @Volatile private var udpEndpoint: InetSocketAddress? = null
         @Volatile private var udpLastRxAt: Long = 0
         @Volatile private var udpProvedFlag: Boolean = false
+    @Volatile private var udpDataPendingSince: Long = 0L
+    @Volatile private var udpBackoffUntil: Long = 0L
         private val udpRandom = SecureRandom()
         private val udpSendCounter = java.util.concurrent.atomic.AtomicLong(1)
         private val udpFragSeq = java.util.concurrent.atomic.AtomicInteger(1)
@@ -398,6 +402,8 @@ class RoomClient internal constructor(
             udpSocket = null
             udpLastRxAt = 0
             udpProvedFlag = false
+        udpDataPendingSince = 0L
+        udpBackoffUntil = 0L
             links.forEach { link ->
                 link.streams.values.forEach { it.incoming.close(error) }
                 link.streams.clear()
@@ -736,7 +742,7 @@ class RoomClient internal constructor(
         }
 
         private fun udpActive(): Boolean =
-            udpLastRxAt > 0 && now() - udpLastRxAt < 15_000
+        now() >= udpBackoffUntil && udpLastRxAt > 0 && now() - udpLastRxAt < 15_000
 
         private fun udpKey(): ByteArray {
             val token = authorization.removePrefix("Bearer ").trim()
@@ -871,6 +877,7 @@ class RoomClient internal constructor(
                         index++
                     }
                 }
+            if (udpDataPendingSince == 0L) udpDataPendingSince = now()
                 true
             } catch (err: Exception) {
                 logRoom("udp data send failed: ${err.message}")
@@ -962,7 +969,7 @@ class RoomClient internal constructor(
                 val source = InetSocketAddress(packet.address, packet.port)
                 if (udpEndpoint != source) udpEndpoint = source
                 udpLastRxAt = now()
-                if (!udpProvedFlag) {
+                    if (!udpProvedFlag && now() >= udpBackoffUntil) {
                     udpProvedFlag = true
                     handle {
                         logRoom("udp proved via kind=$kind from ${packet.address}:${packet.port}")
@@ -975,6 +982,7 @@ class RoomClient internal constructor(
                     3 -> {
                         val whole = reassembleUdp(frags, frame, now())
                         if (whole != null) {
+                                udpDataPendingSince = 0L
                             handle {
                                 val decoded = try {
                                     RoomPacket.decode(whole.toByteString())
@@ -1116,9 +1124,17 @@ class RoomClient internal constructor(
                 }
                 endGroupIfDead(link)
             }
-            if (udpProvedFlag && !udpActive()) {
+        if (udpDataPendingSince > 0L && now() - udpDataPendingSince >= UDP_DATA_STALL_MS) {
+            logRoom("udp data stalled, falling back")
+            udpDataPendingSince = 0L
+            udpProvedFlag = false
+            udpLastRxAt = 0L
+            udpBackoffUntil = now() + UDP_STALL_BACKOFF_MS
+            replayAll()
+        } else if (udpProvedFlag && !udpActive()) {
                 udpProvedFlag = false
                 logRoom("udp lapsed, direct path suspended")
+            replayAll()
             }
             publishDirect()
             publishBridge()
