@@ -302,7 +302,7 @@ fun ScreenPanel(
                     clearPicture()
                 }
                 ScreenSocket.Event.Closed -> {
-                    failure = null
+                    failure = failure ?: "the screen link closed"
                     clearPicture()
                 }
             }
