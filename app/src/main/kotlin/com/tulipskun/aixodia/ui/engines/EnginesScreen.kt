@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
@@ -169,7 +168,6 @@ fun EnginesScreen(
     history: HistoryApi,
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenDroidime: () -> Unit,
     onOpenBackup: () -> Unit,
     onRefresh: () -> Unit,
     directChannels: StateFlow<Set<String>>,
@@ -377,12 +375,6 @@ fun EnginesScreen(
                         label = "Engines",
                         current = true,
                         onClick = { scope.launch { drawer.close() } },
-                    )
-                    DrawerNavRow(
-                        icon = Icons.Default.Smartphone,
-                        label = "Droidime",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenDroidime() },
                     )
                     Spacer(Modifier.height(Space.s2))
                     DrawerSectionLabel("Machine")

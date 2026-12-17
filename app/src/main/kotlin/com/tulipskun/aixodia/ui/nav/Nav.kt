@@ -23,7 +23,6 @@ enum class Place {
      * console separates them at the same place — one menu entry each — and the
      * two screens must not disagree about what a phone is.
      */
-    Droidime,
 
     /** One engine's shells. */
     Terminal,

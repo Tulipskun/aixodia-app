@@ -25,7 +25,6 @@ import com.tulipskun.aixodia.data.remote.EngineDirectory
 import com.tulipskun.aixodia.ui.display.FloatingDebugMenu
 import com.tulipskun.aixodia.ui.display.debugSections
 import com.tulipskun.aixodia.ui.login.LoginScreen
-import com.tulipskun.aixodia.ui.droidime.DroidimeScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.files.FilesScreen
 import com.tulipskun.aixodia.ui.nav.Nav
@@ -107,22 +106,12 @@ class MainActivity : ComponentActivity() {
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenDroidime = { nav.open(Place.Droidime) },
                             onOpenBackup = { nav.open(Place.Backup) },
                             onRefresh = c.discovery::refreshNow,
                             directChannels = c.room.directChannels,
                         )
-                        // The phones DroidIME runs on. A place of its own, so back
-                        // from it lands on the engines and the drawer says which of
-                        // the two is showing — the console's own two menu entries.
                         // The machine's own controls are places at this level: the
                         // list a reader lands on first had no way to the keys at all.
-                        Place.Droidime -> DroidimeScreen(
-                            devices = c.devices,
-                            onOpenEngines = { nav.backTo(Place.Engines) },
-                            onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenBackup = { nav.open(Place.Backup) },
-                        )
                         // A backup is a control over the machine, not a corner of
                         // one engine's settings: it was the only screen reachable
                         // from Settings alone, one level deeper than the drawers
