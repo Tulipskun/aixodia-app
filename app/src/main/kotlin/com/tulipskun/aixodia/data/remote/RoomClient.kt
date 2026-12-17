@@ -744,10 +744,16 @@ class RoomClient internal constructor(
         private fun udpActive(): Boolean =
         now() >= udpBackoffUntil && udpLastRxAt > 0 && now() - udpLastRxAt < 15_000
 
-        private fun udpKey(): ByteArray {
+        @Volatile private var cachedUdpKeyPair: Pair<String, ByteArray>? = null
+
+    private fun udpKey(): ByteArray {
             val token = authorization.removePrefix("Bearer ").trim()
-            return MessageDigest.getInstance("SHA-256")
+        val cached = cachedUdpKeyPair
+        if (cached != null && cached.first == token) return cached.second
+        val derived = MessageDigest.getInstance("SHA-256")
                 .digest(token.toByteArray(Charsets.UTF_8) + "aixodia-udp-v1".toByteArray(Charsets.UTF_8))
+        cachedUdpKeyPair = token to derived
+        return derived
         }
 
         private fun startUdp(addrText: String) {
@@ -767,7 +773,11 @@ class RoomClient internal constructor(
             logRoom("udp endpoint $endpoint")
             if (udpSocket == null) {
                 try {
-                    udpSocket = DatagramSocket().apply { soTimeout = 200 }
+                    udpSocket = DatagramSocket().apply {
+                    soTimeout = 200
+                    runCatching { receiveBufferSize = 256 * 1024 }
+                    runCatching { sendBufferSize = 256 * 1024 }
+                }
                     udpSendCounter.set((udpRandom.nextLong() and 0x3FFFFFFFFFFFFFFFL) or 1L)
                 } catch (err: Exception) {
                     logRoom("udp socket failed: ${err.message}")
@@ -856,6 +866,7 @@ class RoomClient internal constructor(
         }
 
         private fun sendUdpPacket(packet: ByteString): Boolean {
+        if (packet.size > MAX_UDP_ASSEMBLED) return false
             val endpoint = udpEndpoint ?: return false
             val socket = udpSocket ?: return false
             val bytes = packet.toByteArray()
@@ -897,6 +908,7 @@ class RoomClient internal constructor(
             // port per destination flow, so the report is refreshed until
             // the path proves — a stale report is a missed endpoint.
             var nextReportAt = 0L
+        var stunTxn: ByteArray? = null
             while (!socket.isClosed) {
               try {
                 val nowMs = now()
@@ -912,20 +924,10 @@ class RoomClient internal constructor(
                         request[7] = 0x42.toByte()
                         txn.copyInto(request, 8)
                         val server = InetSocketAddress(InetAddress.getByName("stun.l.google.com"), 19302)
-                        socket.soTimeout = 1_500
+                        stunTxn = txn
                         socket.send(DatagramPacket(request, request.size, server))
-                        val buf = ByteArray(2048)
-                        val response = DatagramPacket(buf, buf.size)
-                        socket.receive(response)
-                        socket.soTimeout = 200
-                        val mapped = parseXorMapped(buf, response.length)
-                        if (mapped != null && !udpProvedFlag) {
-                            logRoom("udp peer srflx $mapped")
-                            sendControl(JSONObject().put("type", "udp_peer").put("ch", "rpc").put("addr", mapped))
-                        }
                     } catch (err: Exception) {
                         if (!socket.isClosed) logRoom("udp peer stun failed: ${err.message}")
-                        try { socket.soTimeout = 200 } catch (_: Exception) {}
                     }
                 }
                 val endpoint = udpEndpoint
@@ -952,6 +954,16 @@ class RoomClient internal constructor(
                 // endpoint: the engine NAT's mapping for us can differ
                 // per destination, so its spray arrives from a different
                 // port than the announced one. The IP must match; the
+                val activeTxn = stunTxn
+                if (activeTxn != null && packet.length >= 20 && buffer[0] == 0x01.toByte() && buffer[1] == 0x01.toByte() && buffer[4] == 0x21.toByte() && buffer[5] == 0x12.toByte() && buffer[6] == 0xA4.toByte() && buffer[7] == 0x42.toByte() && activeTxn.indices.all { buffer[8 + it] == activeTxn[it] }) {
+                    stunTxn = null
+                    val mapped = parseXorMapped(buffer, packet.length)
+                    if (mapped != null && !udpProvedFlag) {
+                        logRoom("udp peer srflx $mapped")
+                        sendControl(JSONObject().put("type", "udp_peer").put("ch", "rpc").put("addr", mapped))
+                    }
+                    continue
+                }
                 // AEAD decryption below is the authentication.
                 if (endpoint == null || packet.address != endpoint.address) continue
                 val frame = udpOpen(packet.data, packet.length) ?: continue
@@ -1006,8 +1018,8 @@ class RoomClient internal constructor(
             frame: UdpFrame,
             nowMs: Long,
         ): ByteArray? {
-            if (frame.fragCount <= 1) return frame.payload
-            if (frame.fragCount == 0 || frame.fragIndex >= frame.fragCount) return null
+        if (frame.fragCount <= 0 || frame.fragCount > 64 || frame.fragIndex < 0 || frame.fragIndex >= frame.fragCount) return null
+        if (frame.fragCount == 1) return if (frame.payload.size <= MAX_UDP_ASSEMBLED) frame.payload else null
             frags.entries.removeIf { it.value.expiresAtMs < nowMs }
             val buf = frags.getOrPut(frame.fragId) {
                 UdpFrag(frame.fragCount, expiresAtMs = nowMs + 5_000)
@@ -1018,6 +1030,10 @@ class RoomClient internal constructor(
             }
             buf.expiresAtMs = nowMs + 5_000
             buf.chunks[frame.fragIndex] = frame.payload
+        if (buf.chunks.values.sumOf { it.size } > MAX_UDP_ASSEMBLED) {
+            frags.remove(frame.fragId)
+            return null
+        }
             if (buf.chunks.size < frame.fragCount) return null
             frags.remove(frame.fragId)
             val out = java.io.ByteArrayOutputStream()
@@ -1262,6 +1278,7 @@ class RoomClient internal constructor(
     }
 
     companion object {
+        private const val MAX_UDP_ASSEMBLED = 65_536
         internal fun roomUrl(base: String): HttpUrl? {
             val url = base.trim().toHttpUrlOrNull() ?: return null
             return url.newBuilder().encodedPath(url.encodedPath.trimEnd('/') + "/room")
@@ -1321,23 +1338,25 @@ private class UdpFrame(
 /** Sliding replay window over sender counters: newest wins, unseen
  * counters within the previous 64 still accept, replays drop. */
 private class ReplayWindow {
+    private var initialized: Boolean = false
     private var max: Long = 0
     private var seen: Long = 0
 
     fun accept(counter: Long): Boolean {
-        if (max == 0L) {
+        if (!initialized) {
+            initialized = true
             max = counter
-            seen = 1
+            seen = 1L
             return true
         }
-        if (counter > max) {
-            val shift = minOf(counter - max, 63).toInt()
-            seen = (seen shl shift) or 1
+        if (java.lang.Long.compareUnsigned(counter, max) > 0) {
+            val delta = counter - max
+            seen = if (java.lang.Long.compareUnsigned(delta, 64L) >= 0) 1L else (seen shl delta.toInt()) or 1L
             max = counter
             return true
         }
         val back = max - counter
-        if (back >= 64) return false
+        if (java.lang.Long.compareUnsigned(back, 64L) >= 0) return false
         val bit = 1L shl back.toInt()
         if (seen and bit != 0L) return false
         seen = seen or bit
