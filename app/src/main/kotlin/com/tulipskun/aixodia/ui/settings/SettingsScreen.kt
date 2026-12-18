@@ -385,6 +385,7 @@ fun SettingsScreen(
         }
         }
     }
+}
 
 /**
  * The row that opens the engine picker. It names the engine in use from the
