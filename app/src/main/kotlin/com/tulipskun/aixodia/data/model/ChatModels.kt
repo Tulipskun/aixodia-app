@@ -122,24 +122,6 @@ data class ProviderStatus(
 @JsonClass(generateAdapter = true)
 data class ProvidersPage(@Json(name = "providers") val providers: List<ProviderStatus> = emptyList())
 
-@JsonClass(generateAdapter = true)
-data class AgentRoute(
-    @Json(name = "provider") val provider: String = "",
-    @Json(name = "model") val model: String = "",
-)
-
-@JsonClass(generateAdapter = true)
-data class AgentSettings(
-    @Json(name = "provider") val provider: String = "",
-    @Json(name = "model") val model: String = "",
-    @Json(name = "generation") val generation: GenerationSettings = GenerationSettings(),
-)
-
-@JsonClass(generateAdapter = true)
-data class SettingsView(
-    @Json(name = "main") val main: AgentSettings = AgentSettings(),
-)
-
 /** One tool step of the turn being streamed: call, then its result. */
 data class ToolStep(
     /**

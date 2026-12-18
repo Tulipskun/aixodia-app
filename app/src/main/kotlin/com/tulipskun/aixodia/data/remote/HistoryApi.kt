@@ -10,9 +10,7 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import com.tulipskun.aixodia.ConnConfig
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.runCatchingCancellable
-import com.tulipskun.aixodia.data.model.AgentSettings
 import com.tulipskun.aixodia.data.model.GenerationSettings
-import com.tulipskun.aixodia.data.model.SettingsView
 import com.tulipskun.aixodia.data.model.ModelsPage
 import com.tulipskun.aixodia.data.model.ProvidersPage
 import com.tulipskun.aixodia.data.model.ProviderStatus
@@ -657,7 +655,6 @@ class HistoryApi internal constructor(
     private val providersAdapter = moshi.adapter(ProvidersPage::class.java)
     private val providerListAdapter = moshi.adapter<List<ProviderStatus>>(Types.newParameterizedType(List::class.java, ProviderStatus::class.java))
     private val providerAdapter = moshi.adapter(ProviderStatus::class.java)
-    private val settingsAdapter = moshi.adapter(SettingsView::class.java)
 
     /**
      * A config snapshot whose [ConnConfig.token] is the already-issued Engine
@@ -1184,71 +1181,6 @@ class HistoryApi internal constructor(
                 failure("Removed $providerId", r).let { if (r.isSuccessful) it else "Remove failed: $it" }
             }
         }.getOrDefault("Remove failed")
-    }
-
-    /**
-     * Saves where each agent runs and how it is asked to answer. The knobs are
-     * only written when the caller set one: an unset knob is left to the
-     * provider's own default, and sending a zero would be an instruction.
-     */
-    suspend fun saveAgentSettings(
-        settingsBody: SettingsView,
-        clearMain: List<String> = emptyList(),
-    ): String = withContext(Dispatchers.IO) {
-        val c = engineConfig()
-        val base = absoluteUrl(c.daemonUrl) ?: return@withContext "Daemon URL not configured"
-        val body = JSONObject()
-            .put("main", agentBody(settingsBody.main, clearMain))
-            .toString()
-        runCatchingCancellable {
-            val req = Request.Builder().url("$base/api/settings")
-                .header("Authorization", "Bearer " + c.token)
-                .header("Content-Type", "application/json")
-                .put(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            requests.execute(base, req).use { r ->
-                failure("Agent settings saved", r).let { if (r.isSuccessful) it else "Save failed: $it" }
-            }
-        }.getOrDefault("Save failed")
-    }
-
-    /**
-     * One agent's route plus its knobs. A knob the caller left unset is not sent,
-     * and a knob the reader cleared is named in clear_knobs: the daemon has to be
-     * able to tell "I did not touch this" from "take this away".
-     */
-    private fun agentBody(agent: AgentSettings, clearKnobs: List<String> = emptyList()): JSONObject {
-        val body = JSONObject()
-            .put("provider", agent.provider)
-            .put("model", agent.model)
-        val g = agent.generation
-        val generation = JSONObject()
-        if (g.thinkingLevel.isNotBlank()) generation.put("thinking_level", g.thinkingLevel)
-        g.temperature?.let { generation.put("temperature", it) }
-        g.topP?.let { generation.put("top_p", it) }
-        g.topK?.let { generation.put("top_k", it) }
-        if (!g.stopSequences.isNullOrEmpty()) {
-            generation.put("stop_sequences", JSONArray(g.stopSequences))
-        }
-        g.presencePenalty?.let { generation.put("presence_penalty", it) }
-        g.frequencyPenalty?.let { generation.put("frequency_penalty", it) }
-        g.seed?.let { generation.put("seed", it) }
-        if (g.maxOutputTokens != 0) generation.put("max_output_tokens", g.maxOutputTokens)
-        body.put("generation", generation)
-        if (clearKnobs.isNotEmpty()) body.put("clear_knobs", JSONArray(clearKnobs))
-        return body
-    }
-
-    suspend fun agentSettings(): SettingsView? = withContext(Dispatchers.IO) {
-        val c = engineConfig()
-        val base = absoluteUrl(c.daemonUrl) ?: return@withContext null
-        runCatchingCancellable {
-            val req = Request.Builder().url("$base/api/settings")
-                .header("Authorization", "Bearer " + c.token).get().build()
-            requests.execute(base, req).use { r ->
-                if (r.isSuccessful) settingsAdapter.fromJson(r.body!!.source()) else null
-            }
-        }.getOrNull()
     }
 
     /** Ends a shell the phone closed, even when another tab is attached. */
