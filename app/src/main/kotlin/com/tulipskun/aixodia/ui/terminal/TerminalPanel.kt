@@ -1875,12 +1875,12 @@ internal fun TerminalSessionList(
                         )
                     }
             IconButton(
-                onClick = { onLongPressed(id, \"Shell ${i + 1} · $subtitle\") },
+                onClick = { onLongPressed(id, "Shell ${i + 1} · $subtitle") },
                 modifier = Modifier.size(36.dp),
             ) {
                 Icon(
                     Icons.Default.Close,
-                    contentDescription = \"Close session\",
+                    contentDescription = "Close session",
                     tint = InkDim,
                     modifier = Modifier.size(16.dp),
                 )
