@@ -367,7 +367,7 @@ fun EnginesScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                "Console · v${BuildConfig.VERSION_NAME}",
+                                "v${BuildConfig.VERSION_NAME}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -719,7 +719,7 @@ internal fun DrawerNavRow(
         label = { Text(label, style = MaterialTheme.typography.titleSmall) },
         selected = current,
         onClick = onClick,
-        shape = CircleShape,
+        shape = MaterialTheme.shapes.small,
         colors = NavigationDrawerItemDefaults.colors(
             selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
             selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -736,11 +736,10 @@ internal fun DrawerNavRow(
 @Composable
 internal fun DrawerSectionLabel(label: String) {
     Text(
-        label.uppercase(),
+        label,
         modifier = Modifier.padding(start = Space.s3, top = Space.s2, bottom = Space.s1),
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        letterSpacing = 0.9.sp,
     )
 }
 
@@ -769,7 +768,7 @@ internal fun EngineCard(
                 else MaterialTheme.colorScheme.surfaceContainerHigh,
                 MaterialTheme.shapes.medium,
             )
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.large)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.medium)
             .padding(Space.s3),
     ) {
         // Band one — who it is, and whether it is up. State is a light and a
@@ -1028,7 +1027,7 @@ internal fun RowScope.EngineAction(
                 MaterialTheme.colorScheme.surfaceContainerHigh,
                 MaterialTheme.shapes.medium,
             )
-            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.large)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.medium)
             .padding(vertical = Space.s1),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,

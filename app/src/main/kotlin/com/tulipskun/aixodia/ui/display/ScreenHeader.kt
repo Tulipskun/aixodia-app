@@ -41,47 +41,10 @@ internal fun ScreenHeader(
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
         )
-        val badgeBg = if (highlightMeta) {
-            MaterialTheme.aixodia.online.copy(alpha = 0.14f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        }
-        val badgeFg = if (highlightMeta) {
-            MaterialTheme.aixodia.online
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        }
-        val badgeBorder = if (highlightMeta) {
-            BorderStroke(0.5.dp, MaterialTheme.aixodia.online.copy(alpha = 0.30f))
-        } else {
-            null
-        }
-        Surface(
-            color = badgeBg,
-            contentColor = badgeFg,
-            shape = CircleShape,
-            border = badgeBorder,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (highlightMeta) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.aixodia.online),
-                    )
-                }
-                Text(
-                    text = meta,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = badgeFg,
-                )
-            }
-        }
+        Text(
+            text = meta,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

@@ -73,10 +73,10 @@ fun SectionCard(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
-                text = title.uppercase(),
-                style = MaterialTheme.typography.labelMedium,
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (subtitle.isNotEmpty()) {
                 Text(
@@ -88,7 +88,7 @@ fun SectionCard(
         }
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            shape = MaterialTheme.shapes.large,
+            shape = MaterialTheme.shapes.medium,
             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f)),
             modifier = Modifier.fillMaxWidth(),
         ) {

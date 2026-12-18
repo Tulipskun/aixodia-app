@@ -1241,10 +1241,9 @@ private fun SectionLabel(label: String, count: Int? = null) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            label.uppercase(),
+            label,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            letterSpacing = 0.9.sp,
         )
         if (count != null && count > 0) {
             Text(
