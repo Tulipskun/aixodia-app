@@ -20,9 +20,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.FitScreen
-import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +60,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
@@ -454,6 +456,7 @@ fun ScreenPanel(
             onRightUp = { view?.releaseButton() },
             onScroll = { notches -> view?.scroll(notches) },
             onSendText = { text -> socket.text(text) },
+            onKey = { socket.key(it) },
         )
     }
 }
@@ -578,17 +581,18 @@ private fun ScreenBottomControls(
     onRightUp: () -> Unit,
     onScroll: (Int) -> Unit,
     onSendText: (String) -> Unit,
+    onKey: (String) -> Unit,
 ) {
     var draft by rememberSaveable { mutableStateOf("") }
     val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
         Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-            MouseClickCell(label = "Left click", modifier = Modifier.weight(1f), onDown = onLeftDown, onUp = onLeftUp)
+            MouseClickCell(label = "Left click", modifier = Modifier.weight(1.6f), onDown = onLeftDown, onUp = onLeftUp)
             VerticalDivider(thickness = 0.5.dp, color = dividerColor)
-            ScrollStripCell(modifier = Modifier.weight(1f), onScroll = onScroll)
+            ScrollStripCell(modifier = Modifier.weight(0.55f), onScroll = onScroll)
             VerticalDivider(thickness = 0.5.dp, color = dividerColor)
-            MouseClickCell(label = "Right click", modifier = Modifier.weight(1f), onDown = onRightDown, onUp = onRightUp)
+            MouseClickCell(label = "Right click", modifier = Modifier.weight(1.6f), onDown = onRightDown, onUp = onRightUp)
         }
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
         Row(
@@ -610,17 +614,23 @@ private fun ScreenBottomControls(
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, capitalization = KeyboardCapitalization.None, imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (draft.isNotEmpty()) { onSendText(draft); draft = "" } }),
+                    keyboardActions = KeyboardActions(onSend = { if (draft.isNotEmpty()) { onSendText(draft); draft = "" } else { onKey("Return") } }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             Box(
-                Modifier.size(40.dp).clip(MaterialTheme.shapes.small).background(if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainer).border(0.5.dp, if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small).clickable(enabled = draft.isNotEmpty()) { onSendText(draft); draft = "" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp), tint = if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            Modifier.size(40.dp).clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainer).border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small).clickable { onKey("BackSpace") },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = "Backspace", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        Box(
+            Modifier.size(40.dp).clip(MaterialTheme.shapes.small).background(if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainer).border(0.5.dp, if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small).clickable { if (draft.isNotEmpty()) { onSendText(draft); draft = "" } else { onKey("Return") } },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Enter", modifier = Modifier.size(18.dp), tint = if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
     }
 }
 
@@ -628,12 +638,11 @@ private fun ScreenBottomControls(
 private fun MouseClickCell(label: String, modifier: Modifier = Modifier, onDown: () -> Unit, onUp: () -> Unit) {
     var pressed by remember { mutableStateOf(false) }
     Box(
-        modifier.fillMaxHeight().background(if (pressed) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
+        modifier.semantics { contentDescription = label }.fillMaxHeight().background(if (pressed) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
             detectTapGestures(onPress = { pressed = true; onDown(); try { tryAwaitRelease() } finally { pressed = false; onUp() } })
         },
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = if (pressed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
     }
 }
 
@@ -641,7 +650,7 @@ private fun MouseClickCell(label: String, modifier: Modifier = Modifier, onDown:
 private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Unit) {
     var dragging by remember { mutableStateOf(false) }
     Row(
-        modifier.fillMaxHeight().background(if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
+        modifier.semantics { contentDescription = "Scroll" }.fillMaxHeight().background(if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
             var acc = 0f
             detectVerticalDragGestures(
                 onDragStart = { dragging = true; acc = 0f },
@@ -660,8 +669,14 @@ private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Un
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp), tint = if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.width(4.dp))
-        Text("Scroll", style = MaterialTheme.typography.labelMedium, color = if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(
+            modifier = Modifier.width(12.dp).height(26.dp).clip(MaterialTheme.shapes.small).border(1.dp, if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small),
+            verticalArrangement = Arrangement.SpaceEvenly,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            repeat(3) {
+                Box(Modifier.width(6.dp).height(1.dp).background(if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)))
+            }
+        }
     }
 }
