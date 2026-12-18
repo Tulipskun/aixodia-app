@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -124,11 +126,18 @@ fun FileViewer(
                     when (kind) {
                         PreviewKind.Text -> {
                             val text = remember(loaded) { String(loaded.bytes, Charsets.UTF_8) }
-                            Text(
-                                text,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                            )
+                            SelectionContainer(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .horizontalScroll(rememberScrollState()),
+                            ) {
+                                Text(
+                                    text,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    softWrap = false,
+                                )
+                            }
                         }
                         PreviewKind.Image -> {
                             val bitmap = remember(loaded) {

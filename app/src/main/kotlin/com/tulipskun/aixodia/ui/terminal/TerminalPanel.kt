@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,6 +51,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Close
@@ -643,6 +645,45 @@ fun TerminalWindow(
                     // The terminal takes every pixel above the keys, so the grid
                     // always matches the visible area. Session controls live in
                     // the drawer instead of eating a header row.
+                    val header = ComposeView(ctx).apply {
+                        setContent {
+                            MaterialTheme {
+                                Column(Modifier.fillMaxWidth().background(InkRaised)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().height(46.dp).padding(horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        IconButton(onClick = { drawerScope.launch { drawerState.open() } }) {
+                                            Icon(Icons.Default.Menu, contentDescription = "Sessions", tint = InkText)
+                                        }
+                                        Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor(state)))
+                                        Spacer(Modifier.width(8.dp))
+                                        val idx = sessions.indexOfFirst { it.id == activeSessionId }
+                                        val title = if (idx >= 0) "Shell ${idx + 1}" else "Terminal"
+                                        Text(title, color = InkText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = { socket.newSession() }) {
+                                            Icon(Icons.Default.Add, contentDescription = "New shell", tint = InkText)
+                                        }
+                                        IconButton(onClick = { currentOnLeave() }) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Leave terminal", tint = InkText)
+                                        }
+                                    }
+                                    HorizontalDivider(color = InkLine, thickness = 0.5.dp)
+                                    if (state != TermState.OPEN) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().background(Warn.copy(alpha = 0.14f)).padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(status, color = InkText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                            TextButton(onClick = { socket.newSession() }) { Text("Retry") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
                     val middle = FrameLayout(ctx)
                     val view = TerminalView(ctx).apply {
                         setBackgroundColor(Ink.toArgb())
@@ -695,12 +736,16 @@ fun TerminalWindow(
                                         Surface(
                                             color = InkRaised,
                                             shape = CircleShape,
-                                            modifier = Modifier.clickable {
-                                                view.scrollToBottom()
-                                                view.keepSoftKeyboardIfShown()
-                                            },
+                                            border = BorderStroke(0.5.dp, InkLine),
+                                            shadowElevation = 4.dp,
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    view.scrollToBottom()
+                                                    view.keepSoftKeyboardIfShown()
+                                                },
                                         ) {
-                                            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                                            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                                                 Icon(
                                                     Icons.Default.KeyboardArrowDown,
                                                     contentDescription = "Scroll to bottom",
@@ -1313,94 +1358,43 @@ internal fun TerminalKeys(
     onKey: (ByteArray) -> Unit,
     onCursor: (final: Char) -> Unit,
 ) {
-    // Exactly two rows, seven keys each. The navigation cluster owns the
-    // middle: page-up, up and page-down sit above left, down and right, so the
-    // up arrow stays directly above the down arrow and the thumb finds all six
-    // without reaching for an edge. The modifiers hold the left of the lower
-    // row in the order Ctrl, Shift, Alt. The two job keys share the right edge:
-    // the whole-line erase (Ctrl-U then Ctrl-K, so it works from the middle
-    // too) sits above Enter, the byte a shell needs to accept a line and the
-    // one key a phone keyboard puts elsewhere on its own. Every arrow and page
-    // key holds and repeats: nobody walks a file one tap at a time. The chips
-    // latch for one key, so every key on the bar is built with them: Ctrl then
-    // Esc is Ctrl+Esc's bytes, Shift then Tab is the backtab, and a latched
-    // modifier plus an arrow becomes the xterm modified cursor key.
-    val mods = KeyMods(ctrlOn, altOn, shiftOn)
-    Column(Modifier.fillMaxWidth()) {
-        // The bar keeps the terminal's own background, so only this line
-        // separates the keys from the grid; at a pixel it read as one surface.
-        Box(Modifier.fillMaxWidth().height(1.dp).background(InkSeam))
-        Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(0.dp),
-        ) {
-            Box(Modifier.weight(1f)) {
-                KeyChip("Esc", onClick = { onKey(TerminalKeys.escape(mods).toByteArray(Charsets.US_ASCII)) })
-            }
-            Box(Modifier.weight(1f)) {
-                KeyChip("Tab", onClick = { onKey(TerminalKeys.tab(mods).toByteArray(Charsets.US_ASCII)) })
-            }
-            Box(Modifier.weight(1f)) {
-                KeyChip("CMD", onClick = { onKey(byteArrayOf(16)) })
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("PgUp", onClick = { onKey(TerminalKeys.tilde(5, mods).toByteArray(Charsets.US_ASCII)) })
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2191", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('A') })
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("PgDn", onClick = { onKey(TerminalKeys.tilde(6, mods).toByteArray(Charsets.US_ASCII)) })
-            }
-            Box(Modifier.weight(1f)) {
-                IconKey(
-                    icon = Icons.Default.DeleteSweep,
-                    contentDescription = "Delete line",
-                    onClick = { onKey(byteArrayOf(21, 11)) },
-                )
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(0.dp),
-        ) {
-            Box(Modifier.weight(1f)) {
-                KeyChip("Ctrl", active = ctrlOn, onClick = onCtrl)
-            }
-            Box(Modifier.weight(1f)) {
-                KeyChip("Shift", active = shiftOn, onClick = onShift)
-            }
-            Box(Modifier.weight(1f)) {
-                KeyChip("Alt", active = altOn, onClick = onAlt)
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2190", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('D') })
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2193", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('B') })
-            }
-            Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2192", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('C') })
-            }
-            Box(Modifier.weight(1f)) {
-                KeyChip("\u23CE", onClick = { onKey(TerminalKeys.enter(mods).toByteArray(Charsets.US_ASCII)) })
-            }
-        }
-        Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(InkRaised)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+            .height(40.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KeyChip("Esc") { onKey(byteArrayOf(0x1b)) }
+        KeyChip("Tab") { onKey(byteArrayOf(0x09)) }
+        KeyChip("Ctrl", active = ctrlOn, onClick = onCtrl)
+        KeyChip("Alt", active = altOn, onClick = onAlt)
+        KeyChip("Shift", active = shiftOn, onClick = onShift)
+        KeyChip("^C") { onKey(byteArrayOf(3)) }
+        KeyChip("^D") { onKey(byteArrayOf(4)) }
+        KeyChip("^Z") { onKey(byteArrayOf(26)) }
+        HoldableKeyChip("←") { onCursor('D') }
+        HoldableKeyChip("↓") { onCursor('B') }
+        HoldableKeyChip("↑") { onCursor('A') }
+        HoldableKeyChip("→") { onCursor('C') }
+        KeyChip("Home") { onKey(byteArrayOf(0x1b, 0x5b, 0x48)) }
+        KeyChip("End") { onKey(byteArrayOf(0x1b, 0x5b, 0x46)) }
+        KeyChip("PgUp") { onKey(byteArrayOf(0x1b, 0x5b, 0x35, 0x7e)) }
+        KeyChip("PgDn") { onKey(byteArrayOf(0x1b, 0x5b, 0x36, 0x7e)) }
+        KeyChip("^P") { onKey(byteArrayOf(16)) }
+        KeyChip("|") { onKey("|".toByteArray(Charsets.UTF_8)) }
+        KeyChip("/") { onKey("/".toByteArray(Charsets.UTF_8)) }
+        KeyChip("~") { onKey("~".toByteArray(Charsets.UTF_8)) }
+        KeyChip("-") { onKey("-".toByteArray(Charsets.UTF_8)) }
+        KeyChip("⌫") { onKey(byteArrayOf(0x7f)) }
+        KeyChip("Del") { onKey(byteArrayOf(21)) }
+        KeyChip("⏎") { onKey(byteArrayOf(0x0d)) }
     }
 }
 
-/**
- * One key's container, shared by every chip on the bar. A key at rest is only
- * its label: the bar keeps the terminal's own background, the way Termux's
- * extra-keys row does, so sixteen filled boxes do not sit on top of the grid
- * the thumb is reading. A press fills the cell and dips it a few percent, both
- * settling on a no-bounce spring (m3.material.io/components/buttons/specs — a
- * pressed state layer is 10% of the foreground, which is [KeyPressedFill]). A
- * latched modifier keeps its fill and brightens its label instead, so a thumb
- * resting on Ctrl sees the latch without the key moving under it.
- */
 @Composable
 private fun KeySurface(
     pressed: Boolean,
@@ -1438,6 +1432,7 @@ private fun KeySurface(
         Surface(
             color = fill,
             shape = shape,
+            border = if (active) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
             // The fill dips under the thumb; the touch target does not, so a
             // press never walks the key out from under the tap that started it.
             modifier = Modifier
@@ -1775,7 +1770,12 @@ private fun TerminalComposer(
             placeholder = { Text("Type a command…", color = InkDim) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = InkText),
             maxLines = 3,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
+            keyboardOptions = KeyboardOptions(
+                autoCorrectEnabled = false,
+                capitalization = KeyboardCapitalization.None,
+                keyboardType = KeyboardType.Ascii,
+                imeAction = ImeAction.Send,
+            ),
         )
         }
     }
@@ -1874,6 +1874,17 @@ internal fun TerminalSessionList(
                             modifier = Modifier.size(18.dp),
                         )
                     }
+            IconButton(
+                onClick = { onLongPressed(id, \"Shell ${i + 1} · $subtitle\") },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = \"Close session\",
+                    tint = InkDim,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
                 }
             }
         }
