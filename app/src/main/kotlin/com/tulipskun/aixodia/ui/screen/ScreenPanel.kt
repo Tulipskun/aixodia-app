@@ -4,6 +4,38 @@ import android.util.Size
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -87,9 +119,8 @@ fun ScreenPanel(
     // The viewer's rail: closed until the three dots are pressed, and each pane
     // it opens is remembered separately, the way a viewer does — the mouse pane
     // can stay up while the settings pane is opened and closed again.
-    var railOpen by rememberSaveable { mutableStateOf(false) }
-    var mouseOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var actualSize by remember { mutableStateOf(false) }
     val surface = remember { ScreenSurface() }
     val currentSocket by rememberUpdatedState(socket)
     var view by remember { mutableStateOf<ScreenView?>(null) }
@@ -162,7 +193,7 @@ fun ScreenPanel(
     // screen. The keyboard is the thing on top, and a viewer whose first press of
     // back throws away the whole desktop is a viewer that loses its place; this
     // handler is composed here, so it is asked before the history pops.
-    BackHandler(enabled = keyboardShown) { keyboardShown = false }
+    BackHandler(enabled = settingsOpen) { settingsOpen = false }
 
     // The phone's keyboard can go away without this pane being told: the IME
     // consumes the back gesture itself, and the system can dismiss it for its own
@@ -312,7 +343,55 @@ fun ScreenPanel(
     // The system bars are drawn over the app (edge-to-edge), so the picture is
     // laid out inside them: without this the rail sits under the navigation bar
     // and cannot be reached.
-    Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        ScreenTopBar(
+            mode = mode,
+            actualSize = actualSize,
+            settingsOpen = settingsOpen,
+            onLeave = onLeave,
+            onToggleMode = {
+                val wanted = if (mode == InputMode.TRACKPAD) InputMode.DIRECT else InputMode.TRACKPAD
+                mode = wanted
+                socket.keepInputMode(wanted.stored)
+            },
+            onToggleFit = {
+                if (view?.isActualSize() == true) {
+                    view?.fitScreen()
+                    actualSize = false
+                } else {
+                    view?.actualSize()
+                    actualSize = true
+                }
+            },
+            onToggleSettings = { settingsOpen = !settingsOpen },
+        )
+        if (settingsOpen) {
+            ScreenSettingsBar(
+                preferredCodec = preferredCodec,
+                fps = fps,
+                quality = quality,
+                onCodec = { wanted ->
+                    preferredCodec = wanted
+                    socket.settings(codec = wanted)
+                    socket.keepCodec(wanted)
+                },
+                onFps = { value ->
+                    fps = value
+                    socket.settings(fps = value)
+                    socket.keepFps(value)
+                },
+                onQuality = { value ->
+                    quality = value
+                    socket.settings(quality = value)
+                },
+                onQualitySettled = { socket.keepQuality(quality) },
+            )
+        }
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(MaterialTheme.colorScheme.background)) {
             // The decoded video sits under the touch view, which is transparent
             // and owns the gestures: one view reads the fingers whether the
@@ -367,66 +446,15 @@ fun ScreenPanel(
                     contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator() }
             }
-            // The viewer's own chrome: a draggable three-dot rail that opens into
-            // a black pill, exactly where RealVNC puts it, so the picture is the
-            // screen rather than the top of a form.
-            SessionChrome(
-                // The chrome is laid over the whole picture: without a size of its
-                // own it is anchored to its own content, which puts a rail that
-                // should float in the corner of the screen at the corner of a
-                // 54dp box — seen on the phone as a pill hanging off the edge.
-                modifier = Modifier.fillMaxSize(),
-                open = railOpen,
-                mouse = mouseOpen,
-                settings = settingsOpen,
-                keyboard = keyboardShown,
-                quality = quality,
-                fps = fps,
-                mode = mode,
-                codec = preferredCodec ?: if (videoMode) "h264" else "jpeg",
-                onOpen = { railOpen = it },
-                onMouse = { mouseOpen = it },
-                onSettings = { settingsOpen = it },
-                onKeyboard = {
-                    keyboardShown = !keyboardShown
-                    if (keyboardShown) keyboardAsk++
-                },
-                onLeave = onLeave,
-                onScroll = { notches ->
-                    val (x, y) = surface.cursor
-                        ?: surface.size?.let { it.width / 2 to it.height / 2 }
-                        ?: (0 to 0)
-                    socket.wheel(x, y, notches)
-                },
-                onMode = { wanted ->
-                    mode = wanted
-                    socket.keepInputMode(wanted.stored)
-                },
-                onCodec = { wanted ->
-                    preferredCodec = wanted
-                    socket.settings(codec = wanted)
-                    socket.keepCodec(wanted)
-                },
-                onQuality = { value ->
-                    quality = value
-                    socket.settings(quality = value)
-                },
-                onQualitySettled = { socket.keepQuality(quality) },
-                onFps = { value ->
-                    fps = value
-                    socket.settings(fps = value)
-                    socket.keepFps(value)
-                },
-                onFit = {
-                    if (view?.isActualSize() == true) view?.fitScreen() else view?.actualSize()
-                },
-                onHold = { button -> view?.holdButton(button) },
-                onRelease = { view?.releaseButton() },
-            )
         }
-        if (keyboardShown) {
-            KeyboardBar(socket, ask = keyboardAsk)
-        }
+        ScreenBottomControls(
+            onLeftDown = { view?.holdButton("left") },
+            onLeftUp = { view?.releaseButton() },
+            onRightDown = { view?.holdButton("right") },
+            onRightUp = { view?.releaseButton() },
+            onScroll = { notches -> view?.scroll(notches) },
+            onSendText = { text -> socket.text(text) },
+        )
     }
 }
 
@@ -460,3 +488,180 @@ private const val KEYBOARD_SETTLE_MS = 250L
  * a raise as a hide and takes the typing bar away while it is arriving.
  */
 private const val IME_SETTLE_MS = 240L
+
+@Composable
+private fun ScreenTopBar(
+    mode: InputMode,
+    actualSize: Boolean,
+    settingsOpen: Boolean,
+    onLeave: () -> Unit,
+    onToggleMode: () -> Unit,
+    onToggleFit: () -> Unit,
+    onToggleSettings: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Row(
+            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            BarActionChip(onClick = onLeave, active = false, contentDescription = "Back") {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurface)
+            }
+            Spacer(Modifier.weight(1f))
+            BarActionChip(onClick = onToggleMode, active = mode == InputMode.DIRECT, contentDescription = if (mode == InputMode.TRACKPAD) "Trackpad mode" else "Touch mode") {
+                Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(15.dp), tint = if (mode == InputMode.DIRECT) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+                Text(if (mode == InputMode.TRACKPAD) "Trackpad" else "Touch", style = MaterialTheme.typography.labelMedium, color = if (mode == InputMode.DIRECT) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            BarActionChip(onClick = onToggleFit, active = actualSize, contentDescription = if (actualSize) "Actual size" else "Fit screen") {
+                Icon(Icons.Default.FitScreen, contentDescription = null, modifier = Modifier.size(15.dp), tint = if (actualSize) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(4.dp))
+                Text(if (actualSize) "1:1" else "Fit", style = MaterialTheme.typography.labelMedium, color = if (actualSize) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            BarActionChip(onClick = onToggleSettings, active = settingsOpen, contentDescription = "Settings") {
+                Icon(Icons.Default.Tune, contentDescription = "Settings", modifier = Modifier.size(17.dp), tint = if (settingsOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+@Composable
+private fun BarActionChip(onClick: () -> Unit, active: Boolean, contentDescription: String, content: @Composable () -> Unit) {
+    val bg = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent
+    val borderColor = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else Color.Transparent
+    Row(
+        Modifier.height(34.dp).clip(MaterialTheme.shapes.small).background(bg).border(0.5.dp, borderColor, MaterialTheme.shapes.small).clickable(onClickLabel = contentDescription, onClick = onClick).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) { content() }
+}
+
+@Composable
+private fun ScreenSettingsBar(preferredCodec: String, fps: Int, quality: Int, onCodec: (String) -> Unit, onFps: (Int) -> Unit, onQuality: (Int) -> Unit, onQualitySettled: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Codec", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(52.dp))
+                listOf("h264", "jpeg").forEach { option -> SettingChoice(label = option, selected = preferredCodec == option, onClick = { onCodec(option) }) }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("FPS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(52.dp))
+                listOf(8, 15, 24, 30).forEach { value -> SettingChoice(label = value.toString(), selected = fps == value, onClick = { onFps(value) }) }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Quality", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(52.dp))
+                Slider(value = quality.toFloat().coerceIn(10f, 95f), onValueChange = { onQuality(it.roundToInt()) }, onValueChangeFinished = onQualitySettled, valueRange = 10f..95f, modifier = Modifier.weight(1f), colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary, activeTrackColor = MaterialTheme.colorScheme.primary, inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant))
+                Text(quality.toString(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.width(26.dp))
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+@Composable
+private fun SettingChoice(label: String, selected: Boolean, onClick: () -> Unit) {
+    val bg = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerLow
+    val border = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    val fg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+    Box(Modifier.height(30.dp).clip(MaterialTheme.shapes.small).background(bg).border(0.5.dp, border, MaterialTheme.shapes.small).clickable(onClick = onClick).padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = fg)
+    }
+}
+
+@Composable
+private fun ScreenBottomControls(
+    onLeftDown: () -> Unit,
+    onLeftUp: () -> Unit,
+    onRightDown: () -> Unit,
+    onRightUp: () -> Unit,
+    onScroll: (Int) -> Unit,
+    onSendText: (String) -> Unit,
+) {
+    var draft by rememberSaveable { mutableStateOf("") }
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+        Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+            MouseClickCell(label = "Left click", modifier = Modifier.weight(1f), onDown = onLeftDown, onUp = onLeftUp)
+            VerticalDivider(thickness = 0.5.dp, color = dividerColor)
+            ScrollStripCell(modifier = Modifier.weight(1f), onScroll = onScroll)
+            VerticalDivider(thickness = 0.5.dp, color = dividerColor)
+            MouseClickCell(label = "Right click", modifier = Modifier.weight(1f), onDown = onRightDown, onUp = onRightUp)
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier.weight(1f).height(40.dp).clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainer).border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small).padding(horizontal = 10.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (draft.isEmpty()) {
+                    Text("Type text to send...", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                BasicTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, capitalization = KeyboardCapitalization.None, imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { if (draft.isNotEmpty()) { onSendText(draft); draft = "" } }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Box(
+                Modifier.size(40.dp).clip(MaterialTheme.shapes.small).background(if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainer).border(0.5.dp, if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small).clickable(enabled = draft.isNotEmpty()) { onSendText(draft); draft = "" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp), tint = if (draft.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MouseClickCell(label: String, modifier: Modifier = Modifier, onDown: () -> Unit, onUp: () -> Unit) {
+    var pressed by remember { mutableStateOf(false) }
+    Box(
+        modifier.fillMaxHeight().background(if (pressed) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
+            detectTapGestures(onPress = { pressed = true; onDown(); try { tryAwaitRelease() } finally { pressed = false; onUp() } })
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = if (pressed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Unit) {
+    var dragging by remember { mutableStateOf(false) }
+    Row(
+        modifier.fillMaxHeight().background(if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
+            var acc = 0f
+            detectVerticalDragGestures(
+                onDragStart = { dragging = true; acc = 0f },
+                onDragEnd = { dragging = false; acc = 0f },
+                onDragCancel = { dragging = false; acc = 0f },
+            ) { _, dragAmount ->
+                acc += dragAmount
+                val step = 42f
+                val notches = (acc / step).toInt()
+                if (notches != 0) {
+                    acc -= notches * step
+                    onScroll(-notches)
+                }
+            }
+        },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp), tint = if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Text("Scroll", style = MaterialTheme.typography.labelMedium, color = if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}

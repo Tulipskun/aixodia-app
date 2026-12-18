@@ -266,6 +266,14 @@ class ScreenView(context: Context) : View(context) {
         }
     }
 
+    /** Sends vertical wheel notches at the current pointer position. */
+    fun scroll(notches: Int) {
+        val socket = socket ?: return
+        if (notches == 0) return
+        val (px, py) = arrow() ?: return
+        socket.wheel(px, py, notches, axis = ScrollAxis.VERTICAL)
+    }
+
     /** Whether the panel is holding a button down right now. */
     fun isHoldingButton(): Boolean = heldButton != null
 
