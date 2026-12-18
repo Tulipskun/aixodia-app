@@ -573,8 +573,10 @@ fun TerminalWindow(
             (!selecting.value && !verticalDrag.value),
         drawerContent = {
             ModalDrawerSheet(
-                drawerContainerColor = Ink,
-                drawerContentColor = InkText,
+                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                drawerContentColor = MaterialTheme.colorScheme.onSurface,
+                drawerTonalElevation = 0.dp,
+                modifier = Modifier.width(300.dp),
             ) {
                 TerminalSidebar(
                     sessions = sessions.value,
@@ -1022,9 +1024,8 @@ internal fun TerminalSidebar(
         // modal drawer must be dismissable without knowing the swipe.
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
-                color = InkRaised,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.size(44.dp),
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1041,7 +1042,8 @@ internal fun TerminalSidebar(
                 Text(
                     stringResource(R.string.terminal),
                     style = MaterialTheme.typography.titleLarge,
-                    color = InkText,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
                 Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1055,7 +1057,7 @@ internal fun TerminalSidebar(
                     Text(
                         statusLabel(state),
                         style = MaterialTheme.typography.labelMedium,
-                        color = InkDim,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -1066,7 +1068,7 @@ internal fun TerminalSidebar(
                 Icon(
                     Icons.Default.Close,
                     contentDescription = stringResource(R.string.terminal_dismiss),
-                    tint = InkDim,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -1074,7 +1076,7 @@ internal fun TerminalSidebar(
         Spacer(Modifier.height(10.dp))
         // The sheet is the page here too: one hairline under the header, the
         // same line the console draws between two darks.
-        HorizontalDivider(color = InkLine)
+        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Spacer(Modifier.height(10.dp))
 
         // What the running program calls itself (OSC 0/2). tmux answers the
@@ -1082,22 +1084,21 @@ internal fun TerminalSidebar(
         // rather than on a bar of its own over the grid.
         if (title.isNotBlank()) {
             Surface(
-                color = InkRaised,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                     Text(
                         stringResource(R.string.terminal_window),
                         style = MaterialTheme.typography.labelSmall,
-                        color = InkDim,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         title,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = InkText,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1131,15 +1132,14 @@ internal fun TerminalSidebar(
             SectionLabel(label = stringResource(R.string.terminal_connection))
             Spacer(Modifier.height(8.dp))
             Surface(
-                color = InkRaised,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, InkLine),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
                     status.ifBlank { "—" },
                     style = MaterialTheme.typography.bodySmall,
-                    color = InkText,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -1148,7 +1148,7 @@ internal fun TerminalSidebar(
         }
 
         Spacer(Modifier.height(8.dp))
-        HorizontalDivider(color = InkLine)
+        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         if (debugMode) {
             SidebarAction(
                 label = "Terminal state",
@@ -1164,7 +1164,7 @@ internal fun TerminalSidebar(
         Text(
             stringResource(R.string.terminal_leave_hint),
             style = MaterialTheme.typography.labelSmall,
-            color = InkDim,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
@@ -1173,13 +1173,13 @@ internal fun TerminalSidebar(
     if (held != null) {
         AlertDialog(
             onDismissRequest = { pendingClose = null },
-            containerColor = InkRaised,
-            titleContentColor = InkText,
-            textContentColor = InkDim,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             title = { Text(stringResource(R.string.terminal_close_session_title)) },
             text = {
                 Column {
-                    Text(held.second, style = MaterialTheme.typography.bodyMedium, color = InkText)
+                    Text(held.second, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
                     Spacer(Modifier.height(6.dp))
                     Text(stringResource(R.string.terminal_close_session_body))
                 }
@@ -1196,7 +1196,7 @@ internal fun TerminalSidebar(
             },
             dismissButton = {
                 TextButton(onClick = { pendingClose = null }) {
-                    Text(stringResource(R.string.terminal_cancel), color = InkDim)
+                    Text(stringResource(R.string.terminal_cancel), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
         )
@@ -1207,9 +1207,9 @@ internal fun TerminalSidebar(
         val clipboard = LocalClipboardManager.current
         AlertDialog(
             onDismissRequest = { showState = false },
-            containerColor = InkRaised,
-            titleContentColor = InkText,
-            textContentColor = InkDim,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             title = { Text("Terminal state") },
             text = {
                 SelectionContainer {
@@ -1217,7 +1217,7 @@ internal fun TerminalSidebar(
                         text,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
-                        color = InkText,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
             },
@@ -1243,14 +1243,14 @@ private fun SectionLabel(label: String, count: Int? = null) {
         Text(
             label.uppercase(),
             style = MaterialTheme.typography.labelMedium,
-            color = InkDim,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             letterSpacing = 0.9.sp,
         )
         if (count != null && count > 0) {
             Text(
                 "$count",
                 style = MaterialTheme.typography.labelMedium,
-                color = InkDim,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -1263,9 +1263,8 @@ private fun NewSessionButton(
 ) {
     val shape = MaterialTheme.shapes.medium
     Surface(
-        color = InkActive,
+        color = MaterialTheme.colorScheme.secondaryContainer,
         shape = shape,
-        border = BorderStroke(1.dp, InkLine),
         modifier = modifier
             .clip(shape)
             .clickable(onClick = onClick),
@@ -1287,7 +1286,7 @@ private fun NewSessionButton(
             Text(
                 stringResource(R.string.terminal_new),
                 style = MaterialTheme.typography.bodyMedium,
-                color = InkText,
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
     }
@@ -1312,14 +1311,14 @@ private fun SidebarAction(
         Icon(
             icon,
             contentDescription = null,
-            tint = InkDim,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(20.dp),
         )
         Spacer(Modifier.width(12.dp))
         Text(
             label,
             style = MaterialTheme.typography.bodyMedium,
-            color = InkText,
+            color = MaterialTheme.colorScheme.onSurface,
         )
     }
 }
@@ -1359,43 +1358,94 @@ internal fun TerminalKeys(
     onKey: (ByteArray) -> Unit,
     onCursor: (final: Char) -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(InkRaised)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 6.dp, vertical = 4.dp)
-            .height(40.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        KeyChip("Esc") { onKey(byteArrayOf(0x1b)) }
-        KeyChip("Tab") { onKey(byteArrayOf(0x09)) }
-        KeyChip("Ctrl", active = ctrlOn, onClick = onCtrl)
-        KeyChip("Alt", active = altOn, onClick = onAlt)
-        KeyChip("Shift", active = shiftOn, onClick = onShift)
-        KeyChip("^C") { onKey(byteArrayOf(3)) }
-        KeyChip("^D") { onKey(byteArrayOf(4)) }
-        KeyChip("^Z") { onKey(byteArrayOf(26)) }
-        HoldableKeyChip("←") { onCursor('D') }
-        HoldableKeyChip("↓") { onCursor('B') }
-        HoldableKeyChip("↑") { onCursor('A') }
-        HoldableKeyChip("→") { onCursor('C') }
-        KeyChip("Home") { onKey(byteArrayOf(0x1b, 0x5b, 0x48)) }
-        KeyChip("End") { onKey(byteArrayOf(0x1b, 0x5b, 0x46)) }
-        KeyChip("PgUp") { onKey(byteArrayOf(0x1b, 0x5b, 0x35, 0x7e)) }
-        KeyChip("PgDn") { onKey(byteArrayOf(0x1b, 0x5b, 0x36, 0x7e)) }
-        KeyChip("^P") { onKey(byteArrayOf(16)) }
-        KeyChip("|") { onKey("|".toByteArray(Charsets.UTF_8)) }
-        KeyChip("/") { onKey("/".toByteArray(Charsets.UTF_8)) }
-        KeyChip("~") { onKey("~".toByteArray(Charsets.UTF_8)) }
-        KeyChip("-") { onKey("-".toByteArray(Charsets.UTF_8)) }
-        KeyChip("⌫") { onKey(byteArrayOf(0x7f)) }
-        KeyChip("Del") { onKey(byteArrayOf(21)) }
-        KeyChip("⏎") { onKey(byteArrayOf(0x0d)) }
+    // Exactly two rows, seven keys each. The navigation cluster owns the
+    // middle: page-up, up and page-down sit above left, down and right, so the
+    // up arrow stays directly above the down arrow and the thumb finds all six
+    // without reaching for an edge. The modifiers hold the left of the lower
+    // row in the order Ctrl, Shift, Alt. The two job keys share the right edge:
+    // the whole-line erase (Ctrl-U then Ctrl-K, so it works from the middle
+    // too) sits above Enter, the byte a shell needs to accept a line and the
+    // one key a phone keyboard puts elsewhere on its own. Every arrow and page
+    // key holds and repeats: nobody walks a file one tap at a time. The chips
+    // latch for one key, so every key on the bar is built with them: Ctrl then
+    // Esc is Ctrl+Esc's bytes, Shift then Tab is the backtab, and a latched
+    // modifier plus an arrow becomes the xterm modified cursor key.
+    val mods = KeyMods(ctrlOn, altOn, shiftOn)
+    Column(Modifier.fillMaxWidth()) {
+        // The bar keeps the terminal's own background, so only this line
+        // separates the keys from the grid; at a pixel it read as one surface.
+        Box(Modifier.fillMaxWidth().height(1.dp).background(InkSeam))
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Box(Modifier.weight(1f)) {
+                KeyChip("Esc", onClick = { onKey(TerminalKeys.escape(mods).toByteArray(Charsets.US_ASCII)) })
+            }
+            Box(Modifier.weight(1f)) {
+                KeyChip("Tab", onClick = { onKey(TerminalKeys.tab(mods).toByteArray(Charsets.US_ASCII)) })
+            }
+            Box(Modifier.weight(1f)) {
+                KeyChip("CMD", onClick = { onKey(byteArrayOf(16)) })
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("PgUp", onClick = { onKey(TerminalKeys.tilde(5, mods).toByteArray(Charsets.US_ASCII)) })
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("\u2191", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('A') })
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("PgDn", onClick = { onKey(TerminalKeys.tilde(6, mods).toByteArray(Charsets.US_ASCII)) })
+            }
+            Box(Modifier.weight(1f)) {
+                IconKey(
+                    icon = Icons.Default.DeleteSweep,
+                    contentDescription = "Delete line",
+                    onClick = { onKey(byteArrayOf(21, 11)) },
+                )
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Box(Modifier.weight(1f)) {
+                KeyChip("Ctrl", active = ctrlOn, onClick = onCtrl)
+            }
+            Box(Modifier.weight(1f)) {
+                KeyChip("Shift", active = shiftOn, onClick = onShift)
+            }
+            Box(Modifier.weight(1f)) {
+                KeyChip("Alt", active = altOn, onClick = onAlt)
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("\u2190", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('D') })
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("\u2193", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('B') })
+            }
+            Box(Modifier.weight(1f)) {
+                HoldableKeyChip("\u2192", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('C') })
+            }
+            Box(Modifier.weight(1f)) {
+                KeyChip("\u23CE", onClick = { onKey(TerminalKeys.enter(mods).toByteArray(Charsets.US_ASCII)) })
+            }
+        }
+        Spacer(Modifier.height(6.dp))
     }
 }
 
+/**
+ * One key's container, shared by every chip on the bar. A key at rest is only
+ * its label: the bar keeps the terminal's own background, the way Termux's
+ * extra-keys row does, so sixteen filled boxes do not sit on top of the grid
+ * the thumb is reading. A press fills the cell and dips it a few percent, both
+ * settling on a no-bounce spring (m3.material.io/components/buttons/specs — a
+ * pressed state layer is 10% of the foreground, which is [KeyPressedFill]). A
+ * latched modifier keeps its fill and brightens its label instead, so a thumb
+ * resting on Ctrl sees the latch without the key moving under it.
+ */
 @Composable
 private fun KeySurface(
     pressed: Boolean,
@@ -1433,7 +1483,6 @@ private fun KeySurface(
         Surface(
             color = fill,
             shape = shape,
-            border = if (active) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
             // The fill dips under the thumb; the touch target does not, so a
             // press never walks the key out from under the tap that started it.
             modifier = Modifier
@@ -1792,15 +1841,15 @@ internal fun TerminalSessionList(
 ) {
     if (sessions.isEmpty()) {
         Surface(
-            color = InkRaised,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = MaterialTheme.shapes.medium,
-            border = BorderStroke(1.dp, InkLine),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
                 stringResource(R.string.terminal_no_sessions),
                 style = MaterialTheme.typography.bodySmall,
-                color = InkDim,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(14.dp),
             )
         }
@@ -1827,11 +1876,11 @@ internal fun TerminalSessionList(
             val selected = active.isNotBlank() && id == active
             val shape = MaterialTheme.shapes.medium
             Surface(
-                color = if (selected) InkActive else InkRaised,
+                color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = shape,
                 border = BorderStroke(
                     1.dp,
-                    if (selected) InkSeam else InkLine,
+                    if (selected) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1851,20 +1900,20 @@ internal fun TerminalSessionList(
                         Modifier
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(if (selected) Signal else InkDim.copy(alpha = 0.35f)),
+                            .background(if (selected) Signal else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
                     )
                     Spacer(Modifier.width(11.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             "Shell ${i + 1}",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = InkText,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
                             subtitle,
                             style = MaterialTheme.typography.labelSmall,
-                            color = InkDim,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (selected) {
@@ -1882,7 +1931,7 @@ internal fun TerminalSessionList(
                 Icon(
                     Icons.Default.Close,
                     contentDescription = "Close session",
-                    tint = InkDim,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -1892,7 +1941,7 @@ internal fun TerminalSessionList(
         Text(
             stringResource(R.string.terminal_sessions_hold),
             style = MaterialTheme.typography.labelSmall,
-            color = InkDim,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
