@@ -1,8 +1,10 @@
 package com.tulipskun.aixodia.update
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.FileProvider
+import android.content.pm.PackageInstaller
+import android.os.Build
 import com.tulipskun.aixodia.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -172,13 +174,34 @@ object UpdateManager {
 
     /** Fires the package installer for [apk]. Update installs over existing data. */
     fun install(ctx: Context, apk: File) {
-        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".provider", apk)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(ctx.packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
         }
-        ctx.startActivity(intent)
+        val sessionId = installer.createSession(params)
+        try {
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0, apk.length()).use { out ->
+                    apk.inputStream().use { input -> input.copyTo(out) }
+                    session.fsync(out)
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val pending = PendingIntent.getBroadcast(
+                    ctx,
+                    sessionId,
+                    Intent(ctx, UpdateInstallReceiver::class.java),
+                    flags,
+                )
+                session.commit(pending.intentSender)
+            }
+        } catch (e: Exception) {
+            installer.abandonSession(sessionId)
+            throw e
+        }
     }
 
     /** A rolling release is newer only when its metadata versionCode is higher. */
