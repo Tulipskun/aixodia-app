@@ -28,6 +28,7 @@ import com.tulipskun.aixodia.ui.theme.Space
 @Composable
 internal fun ConsoleBar(
     onMenu: () -> Unit,
+    menuLabel: String,
     actionIcon: ImageVector,
     actionLabel: String,
     onAction: () -> Unit,
@@ -52,7 +53,7 @@ internal fun ConsoleBar(
             ) {
                 BarButton(
                     icon = Icons.Default.Menu,
-                    contentDescription = "Open menu",
+                    contentDescription = menuLabel,
                     onClick = onMenu,
                 )
                 Text(
