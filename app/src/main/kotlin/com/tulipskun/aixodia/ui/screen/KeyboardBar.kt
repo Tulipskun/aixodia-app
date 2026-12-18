@@ -54,7 +54,7 @@ import com.tulipskun.aixodia.data.remote.ScreenSocket
  * to bring the keyboard back.
  */
 @Composable
-fun KeyboardBar(socket: ScreenSocket, ask: Int = 0) {
+fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true) {
     var compose by remember { mutableStateOf("") }
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
@@ -64,6 +64,7 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0) {
     val field = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(ask) {
+        if (!autoFocus && ask == 0) return@LaunchedEffect
         field.requestFocus()
         // Focus alone is a suggestion: the keyboard belongs to the window, and
         // asking for it directly is what makes it come back after Back.
