@@ -171,7 +171,6 @@ private val KeyActiveFill = Palette.surface3
 private val KeyActiveText = Palette.ink
 
 /** The arrow glyphs draw smaller than the same size of word, so they carry a size up. */
-private val Arrows = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Medium)
 
 /** A pressed state layer is a step above the bar it sits on. */
 private val KeyPressedFill = Palette.surface3
@@ -695,7 +694,7 @@ fun TerminalWindow(
                                     Box(Modifier.padding(end = 12.dp, bottom = 12.dp)) {
                                         Surface(
                                             color = InkRaised,
-                                            shape = RoundedCornerShape(50),
+                                            shape = CircleShape,
                                             modifier = Modifier.clickable {
                                                 view.scrollToBottom()
                                                 view.keepSoftKeyboardIfShown()
@@ -1216,7 +1215,7 @@ private fun NewSessionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = MaterialTheme.shapes.medium
     Surface(
         color = InkActive,
         shape = shape,
@@ -1349,7 +1348,7 @@ internal fun TerminalKeys(
                 HoldableKeyChip("PgUp", onClick = { onKey(TerminalKeys.tilde(5, mods).toByteArray(Charsets.US_ASCII)) })
             }
             Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2191", labelStyle = Arrows, onClick = { onCursor('A') })
+                HoldableKeyChip("\u2191", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('A') })
             }
             Box(Modifier.weight(1f)) {
                 HoldableKeyChip("PgDn", onClick = { onKey(TerminalKeys.tilde(6, mods).toByteArray(Charsets.US_ASCII)) })
@@ -1376,13 +1375,13 @@ internal fun TerminalKeys(
                 KeyChip("Alt", active = altOn, onClick = onAlt)
             }
             Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2190", labelStyle = Arrows, onClick = { onCursor('D') })
+                HoldableKeyChip("\u2190", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('D') })
             }
             Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2193", labelStyle = Arrows, onClick = { onCursor('B') })
+                HoldableKeyChip("\u2193", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('B') })
             }
             Box(Modifier.weight(1f)) {
-                HoldableKeyChip("\u2192", labelStyle = Arrows, onClick = { onCursor('C') })
+                HoldableKeyChip("\u2192", labelStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium), onClick = { onCursor('C') })
             }
             Box(Modifier.weight(1f)) {
                 KeyChip("\u23CE", onClick = { onKey(TerminalKeys.enter(mods).toByteArray(Charsets.US_ASCII)) })

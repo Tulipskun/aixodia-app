@@ -54,7 +54,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.tulipskun.aixodia.ui.theme.Palette
+import com.tulipskun.aixodia.ui.theme.aixodia
 import kotlin.math.roundToInt
 
 /** The pictures the rail offers, drawn rather than borrowed from a font. */
@@ -223,12 +223,12 @@ private fun Rail(
         Box(
             modifier = modifier
                 .size(SessionLayout.RAIL_DP.dp)
-                .background(Color(SessionLayout.PILL_COLOUR), CircleShape)
-                .border(SessionLayout.STROKE_DP.dp, Color(SessionLayout.EDGE_COLOUR), CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f), CircleShape)
+                .border(SessionLayout.STROKE_DP.dp, MaterialTheme.aixodia.lineStrong, CircleShape)
                 .tapped("Show controls") { onOpen(true) },
             contentAlignment = Alignment.Center,
         ) {
-            Drawn(Glyph.MENU, Palette.ink)
+            Drawn(Glyph.MENU, MaterialTheme.colorScheme.onSurface)
         }
         return
     }
@@ -237,11 +237,11 @@ private fun Rail(
         modifier = modifier
             .width(SessionLayout.PILL_DP.dp)
             .height(SessionLayout.RAIL_DP.dp)
-            .background(Color(SessionLayout.PILL_COLOUR), RoundedCornerShape(percent = 50))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f), CircleShape)
             .border(
                 SessionLayout.STROKE_DP.dp,
-                Color(SessionLayout.EDGE_COLOUR),
-                RoundedCornerShape(percent = 50),
+                MaterialTheme.aixodia.lineStrong,
+                CircleShape,
             )
             .padding(horizontal = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -250,7 +250,7 @@ private fun Rail(
         Item(Glyph.KEYBOARD, "Keyboard", active = keyboard, onTap = onKeyboard)
         Item(Glyph.MOUSE, "Mouse buttons", active = mouse) { onMouse(!mouse) }
         Item(Glyph.TUNE, "Settings", active = settings) { onSettings(!settings) }
-        Item(Glyph.CLOSE, "Close", tint = Color(SessionLayout.LEAVE_COLOUR)) { onLeave() }
+        Item(Glyph.CLOSE, "Close", tint = MaterialTheme.colorScheme.error) { onLeave() }
     }
 }
 
@@ -260,7 +260,7 @@ private fun Item(
     glyph: Glyph,
     label: String,
     active: Boolean = false,
-    tint: Color = Palette.ink,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
     onTap: () -> Unit,
 ) {
     Box(
@@ -268,7 +268,7 @@ private fun Item(
             .minimumInteractiveComponentSize()
             .size(SessionLayout.ITEM_DP.dp)
             .background(
-                if (active) Color(SessionLayout.ACTIVE_COLOUR) else Color.Transparent,
+                if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
                 MaterialTheme.shapes.small,
             )
             .tapped(label, onTap),
@@ -297,8 +297,8 @@ private fun MousePane(
     val pane = MaterialTheme.shapes.large
     Column(
         modifier = modifier
-            .background(Palette.scrim, pane)
-            .border(1.dp, Color(SessionLayout.EDGE_COLOUR), pane)
+            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.9f), pane)
+            .border(1.dp, MaterialTheme.aixodia.lineStrong, pane)
             .padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -311,8 +311,8 @@ private fun MousePane(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .size(SessionLayout.ITEM_DP.dp)
-                        .background(Palette.surface3, MaterialTheme.shapes.small)
-                        .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
+                        .border(1.dp, MaterialTheme.aixodia.lineStrong, MaterialTheme.shapes.small)
                         .held(
                             label = label,
                             onHold = { onHold(button) },
@@ -322,7 +322,7 @@ private fun MousePane(
                 ) {
                     Text(
                         label,
-                        color = Palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
@@ -333,12 +333,12 @@ private fun MousePane(
             modifier = Modifier
                 .width(SessionLayout.ITEM_DP.dp * 3 + 12.dp)
                 .heightIn(min = 32.dp)
-                .background(Palette.surface3, MaterialTheme.shapes.small)
-                .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
+                .border(1.dp, MaterialTheme.aixodia.lineStrong, MaterialTheme.shapes.small)
                 .tapped("Hide mouse buttons", onDismiss),
             contentAlignment = Alignment.Center,
         ) {
-            Drawn(Glyph.CLOSE, Color(SessionLayout.EDGE_COLOUR), size = 14.dp)
+            Drawn(Glyph.CLOSE, MaterialTheme.aixodia.lineStrong, size = 14.dp)
         }
     }
 }
@@ -352,8 +352,8 @@ private fun Wheel(onScroll: (Int) -> Unit) {
         modifier = Modifier
             .width(SessionLayout.ITEM_DP.dp * 3 + 12.dp)
             .height(40.dp)
-            .background(Palette.surface3, MaterialTheme.shapes.small)
-            .border(1.dp, Palette.lineStrong, MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
+            .border(1.dp, MaterialTheme.aixodia.lineStrong, MaterialTheme.shapes.small)
             .pointerInput(step) {
                 detectDragGestures { change, drag ->
                     change.consume()
@@ -370,7 +370,7 @@ private fun Wheel(onScroll: (Int) -> Unit) {
             },
         contentAlignment = Alignment.Center,
     ) {
-        val arrow = Color(SessionLayout.EDGE_COLOUR)
+        val arrow = MaterialTheme.aixodia.lineStrong
         Canvas(Modifier.size(16.dp)) {
             val w = size.width
             val h = size.height
@@ -410,8 +410,8 @@ private fun SettingsPane(
     Column(
         modifier = modifier
             .width(SessionLayout.PILL_DP.dp)
-            .background(Palette.scrim, pane)
-            .border(1.dp, Color(SessionLayout.EDGE_COLOUR), pane)
+            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.9f), pane)
+            .border(1.dp, MaterialTheme.aixodia.lineStrong, pane)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         // Rows rather than one scrolled row: the choices together are wider than
@@ -437,7 +437,7 @@ private fun SettingsPane(
         ) {
             Text(
                 "fps",
-                color = Color(SessionLayout.EDGE_COLOUR),
+                color = MaterialTheme.aixodia.lineStrong,
                 style = MaterialTheme.typography.labelMedium,
             )
             for (rate in intArrayOf(8, 15, 24, 30)) {
@@ -448,7 +448,7 @@ private fun SettingsPane(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "$quality%",
-                color = Palette.ink,
+                color = MaterialTheme.colorScheme.onSurface,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.width(40.dp),
             )
@@ -460,9 +460,9 @@ private fun SettingsPane(
                 // The viewer's own blue, not the theme's violet: the rail is one
                 // object and its parts must agree.
                 colors = SliderDefaults.colors(
-                    thumbColor = Color(SessionLayout.ACTIVE_COLOUR),
-                    activeTrackColor = Color(SessionLayout.ACTIVE_COLOUR),
-                    inactiveTrackColor = Palette.surface3,
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -475,11 +475,11 @@ private fun Choice(selected: Boolean, label: String, onTap: () -> Unit) {
     Text(
         label,
         style = MaterialTheme.typography.labelMedium,
-        color = if (selected) Palette.ink else Color(SessionLayout.EDGE_COLOUR),
+        color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.aixodia.lineStrong,
         modifier = Modifier
             .heightIn(min = 32.dp)
             .background(
-                if (selected) Color(SessionLayout.ACTIVE_COLOUR) else Palette.surface3,
+                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
                 MaterialTheme.shapes.small,
             )
             .wrapContentHeight(Alignment.CenterVertically)

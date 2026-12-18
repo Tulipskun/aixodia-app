@@ -313,7 +313,7 @@ fun ScreenPanel(
     // laid out inside them: without this the rail sits under the navigation bar
     // and cannot be reached.
     Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(Color.Black)) {
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(MaterialTheme.colorScheme.background)) {
             // The decoded video sits under the touch view, which is transparent
             // and owns the gestures: one view reads the fingers whether the
             // picture beneath it is a bitmap or a video surface.
@@ -363,7 +363,7 @@ fun ScreenPanel(
             when {
                 problem != null -> Centered(problem)
                 !hasPicture -> Box(
-                    Modifier.fillMaxSize().background(Color.Black),
+                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
                     contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator() }
             }

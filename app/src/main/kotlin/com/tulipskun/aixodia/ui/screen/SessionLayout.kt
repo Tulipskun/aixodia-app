@@ -27,16 +27,12 @@ object SessionLayout {
     const val MARGIN_DP = 12f
 
     /** `color/fullscreen_toolbar_bg`. */
-    const val PILL_COLOUR = 0xFF000000L
 
     /** `color/branded_grey`, the pill's outline. */
-    const val EDGE_COLOUR = 0xFF93A0B5L
 
     /** `color/fullscreen_toolbar_blue`, the item currently open. */
-    const val ACTIVE_COLOUR = 0xFF0036D8L
 
     /** `color/vnc_red`, the item that ends the session. */
-    const val LEAVE_COLOUR = 0xFFFF3333L
 
     /**
      * Where the floating button may sit, given the screen and where a finger

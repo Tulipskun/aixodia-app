@@ -58,7 +58,6 @@ internal const val DIRECT = "direct"
  * White over a near-black page is a different colour; grey is the same page one
  * step lighter, which is what a blur needs to be seen against.
  */
-private val Veil = Color(0xFFC6CBD4)
 private const val VEIL_ALPHA = 0.13f
 
 /** How long the tiles take to arrive, and to leave. */
@@ -129,7 +128,7 @@ internal fun EngineActions(
                 // no text becomes readable again — and it is grey, not white, so
                 // the page stays the same colour it was, one step lighter.
                 .background(
-                    if (open.targetState) Veil.copy(alpha = VEIL_ALPHA)
+                    if (open.targetState) MaterialTheme.colorScheme.onSurface.copy(alpha = VEIL_ALPHA)
                     else Color.Transparent,
                 )
                 .clickable(
