@@ -117,6 +117,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -658,7 +659,7 @@ fun TerminalWindow(
                                         }
                                         Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor(state)))
                                         Spacer(Modifier.width(8.dp))
-                                        val idx = sessions.indexOfFirst { it.id == activeSessionId }
+                                        val idx = sessions.value.indexOf(activeSessionId)
                                         val title = if (idx >= 0) "Shell ${idx + 1}" else "Terminal"
                                         Text(title, color = InkText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                         IconButton(onClick = { socket.newSession() }) {
