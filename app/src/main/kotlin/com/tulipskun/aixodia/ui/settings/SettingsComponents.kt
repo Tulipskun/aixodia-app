@@ -1,66 +1,60 @@
 package com.tulipskun.aixodia.ui.settings
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.tulipskun.aixodia.ui.theme.Space
+import com.tulipskun.aixodia.ui.theme.aixodia
 
-/**
- * Shared building blocks for the settings screen — keeps connection /
- * provider / agent sections visually consistent like a typical app settings page.
- */
-/**
- * A one-line outcome above the settings list.
- *
- * [error] is passed in, not guessed: this used to scan the message for Thai
- * negation words and "HTTP", so an English failure without those tokens was
- * painted as a success — a green banner over a failed save. Only the code that
- * knows the outcome can classify it.
- */
 @Composable
 fun StatusBanner(text: String, error: Boolean = false) {
-    val scheme = MaterialTheme.colorScheme
+    val fg = if (error) MaterialTheme.colorScheme.error else MaterialTheme.aixodia.online
+    val bg = fg.copy(alpha = 0.12f)
     Surface(
-        color = if (error) scheme.errorContainer else scheme.secondaryContainer,
-        contentColor = if (error) scheme.onErrorContainer else scheme.onSecondaryContainer,
+        color = bg,
+        contentColor = fg,
         shape = MaterialTheme.shapes.medium,
+        border = BorderStroke(0.5.dp, fg.copy(alpha = 0.25f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            Modifier.padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                if (error) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            // Without the weight the text block was measured at the row's full
-            // width while starting after the icon, so its second line ran under it.
-            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        }
+        Text(
+            text = text,
+            color = fg,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = Space.s3, vertical = Space.s2),
+        )
     }
 }
 
@@ -70,67 +64,162 @@ fun SectionCard(
     subtitle: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        shape = MaterialTheme.shapes.large,
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Space.s1),
     ) {
         Column(
-            // 14/8 rather than 16/10: a page of cards is read as one column, and
-            // the extra four pixels a card used to spend on its own edges bought
-            // nothing but a longer scroll.
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = Space.s1, vertical = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (subtitle.isNotBlank()) {
+            Text(
+                text = title.uppercase(),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (subtitle.isNotEmpty()) {
                 Text(
-                    subtitle,
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            content()
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = MaterialTheme.shapes.large,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(Space.s3),
+                verticalArrangement = Arrangement.spacedBy(Space.s2),
+                content = content,
+            )
+        }
+    }
+}
+
+@Composable
+fun SettingsDivider() {
+    HorizontalDivider(
+        thickness = 0.5.dp,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+        modifier = Modifier.padding(vertical = 2.dp),
+    )
+}
+
+@Composable
+fun SettingsListRow(
+    title: String,
+    subtitle: String = "",
+    leadingIcon: ImageVector? = null,
+    trailing: @Composable (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
+) {
+    val rowMod = Modifier
+        .fillMaxWidth()
+        .clip(MaterialTheme.shapes.medium)
+        .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+        .padding(horizontal = Space.s1, vertical = Space.s2)
+    Row(
+        modifier = rowMod,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Space.s3),
+    ) {
+        if (leadingIcon != null) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (trailing != null) {
+            trailing()
+        } else if (onClick != null) {
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
 
 @Composable
 fun PickerRow(label: String, value: String, hint: String = "", onPick: () -> Unit) {
-    Surface(
-        onClick = onPick,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onPick)
+            .padding(horizontal = Space.s1, vertical = Space.s2),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(value, style = MaterialTheme.typography.bodyLarge, maxLines = 1)
-                if (hint.isNotBlank()) {
-                    Text(hint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = value.ifBlank { "Choose" },
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (value.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (hint.isNotEmpty()) {
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Icon(Icons.Default.ExpandMore, contentDescription = null)
         }
+        Spacer(Modifier.width(Space.s2))
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 
-/**
- * One text field, one anatomy: short label, the box, then the explanation.
- *
- * The screen used to write `OutlinedTextField` nine times with the label, the
- * placeholder and the explanation arranged differently in each place. One of them
- * put a whole sentence in the label — "ที่อยู่ daemon (tunnel) — แชทสด และ
- * provider/model" — which wrapped to two lines and drew the second line across
- * the field's own outline.
- *
- * A Material label floats above the box, so it has to stay a label. Anything that
- * needs explaining belongs in [hint], which sits under the box where there is
- * room for it, and is omitted when there is nothing to say.
- */
 @Composable
 fun LabelledField(
     label: String,
@@ -146,29 +235,45 @@ fun LabelledField(
     trailing: @Composable (RowScope.() -> Unit)? = null,
     leading: @Composable (RowScope.() -> Unit)? = null,
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        label = { Text(label) },
-        placeholder = placeholder?.let { { Text(it) } },
-        supportingText = hint?.let { { Text(it) } },
-        singleLine = singleLine,
-        minLines = minLines,
-        visualTransformation = visualTransformation,
-        keyboardOptions = keyboardOptions,
-        trailingIcon = trailing?.let(::iconRowSlot),
-        leadingIcon = leading?.let(::iconRowSlot),
-        modifier = modifier.fillMaxWidth(),
-    )
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.s1)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = singleLine,
+            minLines = minLines,
+            placeholder = placeholder?.let { { Text(it, style = MaterialTheme.typography.bodySmall) } },
+            visualTransformation = visualTransformation,
+            keyboardOptions = keyboardOptions,
+            shape = MaterialTheme.shapes.medium,
+            leadingIcon = leading?.let { iconRowSlot(it) },
+            trailingIcon = trailing?.let { iconRowSlot(it) },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+            ),
+        )
+        if (!hint.isNullOrBlank()) {
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
-/**
- * Material hands the trailing and leading slots a single centred box, so two
- * icons emitted into it land on top of each other instead of beside each
- * other — which is exactly how the token field came to have its paste and
- * visibility buttons stacked. The slots are typed as [RowScope] and wrapped
- * here, so a caller cannot produce an overlap by listing two icons.
- */
 private fun iconRowSlot(content: @Composable RowScope.() -> Unit): @Composable () -> Unit = {
-    Row(verticalAlignment = Alignment.CenterVertically, content = content)
+    Row(
+        modifier = Modifier.padding(end = Space.s1),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
 }

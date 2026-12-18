@@ -54,6 +54,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
@@ -427,10 +428,12 @@ fun EnginesScreen(
                 ),
             ) {
                 item(key = "screen-head") {
-                    ScreenHeader(
-                        title = "Engines",
-                         meta = "${snapshot.engines.size} engines",
-                    )
+                    val onlineCount = snapshot.engines.count { engine -> cardOnline(live = live[engine.id], everProbedOk = everProbedOk(probedOkAt.containsKey(engine.id), windows[engine.id]), misses = misses[engine.id] ?: 0, leaseOnline = engine.online) }
+                ScreenHeader(
+                    title = "Engines",
+                    meta = if (onlineCount > 0) "$onlineCount online" else "${snapshot.engines.size} engines",
+                    highlightMeta = onlineCount > 0,
+                )
                 }
                  if (loading.value && snapshot.engines.isEmpty()) {
                     item(key = "loading") {
@@ -724,7 +727,7 @@ internal fun DrawerNavRow(
             .then(
                 if (current) Modifier
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .border(1.dp, MaterialTheme.aixodia.line, MaterialTheme.shapes.small)
+                    
                 else Modifier,
             )
             .padding(horizontal = Space.s3),
@@ -783,7 +786,7 @@ internal fun EngineCard(
                 else MaterialTheme.colorScheme.surfaceContainerHigh,
                 MaterialTheme.shapes.medium,
             )
-            .border(1.dp, MaterialTheme.aixodia.line, MaterialTheme.shapes.medium)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.large)
             .padding(Space.s3),
     ) {
         // Band one — who it is, and whether it is up. State is a light and a
@@ -1042,7 +1045,7 @@ internal fun RowScope.EngineAction(
                 MaterialTheme.colorScheme.surfaceContainerHigh,
                 MaterialTheme.shapes.medium,
             )
-            .border(1.dp, MaterialTheme.aixodia.line, MaterialTheme.shapes.medium)
+            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f), MaterialTheme.shapes.large)
             .padding(vertical = Space.s1),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,

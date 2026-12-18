@@ -179,7 +179,7 @@ fun SettingsScreen(
                     .widthIn(max = 760.dp)
                     .padding(pad)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = Space.s3, vertical = Space.s4),
+                    .padding(horizontal = Space.s4, vertical = Space.s4),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
 
@@ -635,12 +635,17 @@ private fun UpdateRow(settings: SettingsStore) {
 
 @Composable
 private fun SettingsNavRow(title: String, subtitle: String, onClick: () -> Unit) {
+    SettingsListRow(title = title, subtitle = subtitle, onClick = onClick)
+}
+
+@Composable
+private fun LegacySettingsNavRow(title: String, subtitle: String, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick)
-            .padding(horizontal = Space.s4, vertical = Space.s3),
+            .padding(horizontal = Space.s4, vertical = Space.s4),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
