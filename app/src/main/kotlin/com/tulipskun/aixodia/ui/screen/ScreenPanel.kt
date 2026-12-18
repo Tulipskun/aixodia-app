@@ -372,7 +372,7 @@ fun ScreenPanel(
         )
         if (settingsOpen) {
             ScreenSettingsBar(
-                preferredCodec = preferredCodec,
+                preferredCodec = preferredCodec ?: "h264",
                 fps = fps,
                 quality = quality,
                 onCodec = { wanted ->
