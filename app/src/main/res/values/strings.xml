@@ -68,8 +68,6 @@
 
     <!-- Chat screen. -->
 
-    <!-- Backup: the engine's own tree, onto a Hugging Face bucket. The phone
-         only asks for it; the token it stores never comes back whole. -->
     <!-- The updater is gated behind the GitHub sign-in: a signed-out install
          cannot check for, download or replace itself. -->
     <string name="update_needs_sign_in">Sign in with GitHub to update the app</string>

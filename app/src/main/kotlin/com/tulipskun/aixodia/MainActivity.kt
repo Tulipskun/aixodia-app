@@ -30,7 +30,6 @@ import com.tulipskun.aixodia.ui.files.FilesScreen
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.screen.ScreenHost
-import com.tulipskun.aixodia.ui.settings.BackupScreen
 import com.tulipskun.aixodia.ui.settings.SettingsScreen
 import com.tulipskun.aixodia.ui.terminal.TerminalHost
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
@@ -106,19 +105,8 @@ class MainActivity : ComponentActivity() {
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenBackup = { nav.open(Place.Backup) },
                             onRefresh = c.discovery::refreshNow,
                             directChannels = c.room.directChannels,
-                        )
-                        // The machine's own controls are places at this level: the
-                        // list a reader lands on first had no way to the keys at all.
-                        // A backup is a control over the machine, not a corner of
-                        // one engine's settings: it was the only screen reachable
-                        // from Settings alone, one level deeper than the drawers
-                        // that reach everything else.
-                        Place.Backup -> BackupScreen(
-                            history = c.historyApi,
-                            onBack = { nav.back() },
                         )
                         // Every other place is a pane of one engine, and each now
                         // owns the resources it draws from: the terminal holds its

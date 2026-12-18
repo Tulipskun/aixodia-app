@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.SystemUpdateAlt
@@ -47,7 +46,6 @@ import com.tulipskun.aixodia.ui.theme.aixodia
 
 /** The names this overlay uses for "which one is working". */
 internal const val UPDATE = "update"
-internal const val BACKUP = "backup"
 internal const val RENAME = "rename"
 internal const val DELETE = "delete"
 internal const val DIRECT = "direct"
@@ -100,7 +98,6 @@ internal fun EngineActions(
      * when it is not, so the menu answers "direct or not" without being opened. */
     direct: Boolean,
     onUpdate: () -> Unit,
-    onBackup: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onDirect: () -> Unit,
@@ -161,7 +158,7 @@ internal fun EngineActions(
                             enabled = idle,
                             destructive = tile.destructive,
                             muted = tile.verb == DIRECT && !direct,
-                            onClick = tile.act(onUpdate, onBackup, onRename, onDelete, onDirect),
+                            onClick = tile.act(onUpdate, onRename, onDelete, onDirect),
                         )
                     }
                 }
@@ -198,7 +195,6 @@ private class Tile(
 
 private val TILES = listOf(
     Tile(Icons.Default.SystemUpdateAlt, "Update", working = UPDATE, verb = UPDATE),
-    Tile(Icons.Default.CloudUpload, "Back up", working = BACKUP, verb = BACKUP),
     Tile(Icons.Default.DriveFileRenameOutline, "Rename", working = RENAME, verb = RENAME),
     // The transport this one engine may use. It is a choice, not a verb, and it
     // asks its question in a dialog: three answers (on, off, follow the app)
@@ -211,13 +207,11 @@ private val TILES = listOf(
 /** The press one tile makes, chosen by the verb written on it. */
 private fun Tile.act(
     onUpdate: () -> Unit,
-    onBackup: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onDirect: () -> Unit,
 ): () -> Unit = when (verb) {
     UPDATE -> onUpdate
-    BACKUP -> onBackup
     RENAME -> onRename
     DELETE -> onDelete
     DIRECT -> onDirect

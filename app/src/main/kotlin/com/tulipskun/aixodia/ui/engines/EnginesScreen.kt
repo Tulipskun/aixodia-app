@@ -33,7 +33,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
@@ -56,6 +55,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import com.tulipskun.aixodia.BuildConfig
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -169,7 +171,6 @@ fun EnginesScreen(
     history: HistoryApi,
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenBackup: () -> Unit,
     onRefresh: () -> Unit,
     directChannels: StateFlow<Set<String>>,
 ) {
@@ -347,20 +348,30 @@ fun EnginesScreen(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet(
-                drawerContainerColor = MaterialTheme.colorScheme.background,
+                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                drawerTonalElevation = 0.dp,
                 modifier = Modifier.width(300.dp),
             ) {
-                Column(Modifier.fillMaxSize().padding(Space.s3)) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(Space.s3),
+                    verticalArrangement = Arrangement.spacedBy(Space.s1),
+                ) {
                     Row(
-                        Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(start = Space.s2, top = Space.s1, bottom = Space.s1),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            "AIxodia",
-                            modifier = Modifier.weight(1f).padding(start = Space.s1),
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "AIxodia",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                "Console · v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         IconButton(onClick = { scope.launch { drawer.close() } }) {
                             Icon(
                                 Icons.Default.Close,
@@ -369,7 +380,11 @@ fun EnginesScreen(
                             )
                         }
                     }
-                    HorizontalDivider(Modifier.padding(bottom = Space.s1))
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = Space.s2),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    )
                     DrawerSectionLabel("Navigate")
                     DrawerNavRow(
                         icon = Icons.Default.Devices,
@@ -377,18 +392,11 @@ fun EnginesScreen(
                         current = true,
                         onClick = { scope.launch { drawer.close() } },
                     )
-                    Spacer(Modifier.height(Space.s2))
-                    DrawerSectionLabel("Machine")
-                    DrawerNavRow(
-                        icon = Icons.Default.CloudUpload,
-                        label = "Backup & restore",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenBackup() },
-                    )
                     Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier.fillMaxWidth().height(1.dp)
-                            .background(MaterialTheme.aixodia.line),
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = Space.s2),
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                     )
                     DrawerNavRow(
                         icon = Icons.Default.Settings,
@@ -540,15 +548,6 @@ fun EnginesScreen(
                 scope.launch {
                     engines.select(engine.id)
                     menuNote.value = history.requestUpdate().headline()
-                    menuWorking.value = ""
-                }
-            },
-            onBackup = {
-                menuWorking.value = BACKUP
-                menuNote.value = ""
-                scope.launch {
-                    engines.select(engine.id)
-                    menuNote.value = history.backupStart()
                     menuWorking.value = ""
                 }
             },
@@ -715,38 +714,22 @@ internal fun DrawerNavRow(
     current: Boolean,
     onClick: () -> Unit,
 ) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 48.dp)
-            .clip(MaterialTheme.shapes.small)
-            .clickable(role = Role.Button, onClick = onClick)
-            // The current destination is drawn with a surface and an outline,
-            // but a screen reader must hear it too: colour alone is not state.
-            .semantics { selected = current }
-            .then(
-                if (current) Modifier
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    
-                else Modifier,
-            )
-            .padding(horizontal = Space.s3),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            icon, contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = if (current) MaterialTheme.colorScheme.primary
-                   else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.size(Space.s2))
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (current) MaterialTheme.colorScheme.onSurface
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    NavigationDrawerItem(
+        icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
+        label = { Text(label, style = MaterialTheme.typography.titleSmall) },
+        selected = current,
+        onClick = onClick,
+        shape = CircleShape,
+        colors = NavigationDrawerItemDefaults.colors(
+            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            unselectedContainerColor = Color.Transparent,
+            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            unselectedTextColor = MaterialTheme.colorScheme.onSurface,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 /** A drawer's section heading: the same label the chat list uses over its groups. */

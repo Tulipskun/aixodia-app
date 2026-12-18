@@ -31,7 +31,6 @@ enum class Place {
     Screen,
 
     Settings,
-    Backup,
     Files,
     ;
 

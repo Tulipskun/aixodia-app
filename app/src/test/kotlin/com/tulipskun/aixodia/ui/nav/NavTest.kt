@@ -86,7 +86,6 @@ class NavTest {
         // dumped somewhere the reader has never been.
         val nav = Nav()
         nav.open(Place.Terminal)
-        assertFalse(nav.backTo(Place.Backup))
         assertEquals(Place.Terminal, nav.current)
     }
 
