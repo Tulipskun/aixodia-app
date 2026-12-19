@@ -461,6 +461,7 @@ fun ScreenPanel(
             onRightDown = { view?.holdButton("right") },
             onRightUp = { view?.releaseButton() },
             onScroll = { notches -> view?.scroll(notches) },
+                onMiddleClick = { view?.holdButton("middle"); view?.releaseButton() },
             socket = socket,
         )
     }
@@ -660,6 +661,7 @@ private fun ScreenBottomControls(
     onRightDown: () -> Unit,
     onRightUp: () -> Unit,
     onScroll: (Int) -> Unit,
+    onMiddleClick: () -> Unit = {},
     socket: ScreenSocket,
 ) {
     val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
@@ -668,7 +670,7 @@ private fun ScreenBottomControls(
         Row(Modifier.fillMaxWidth().height(96.dp), verticalAlignment = Alignment.CenterVertically) {
             MouseClickCell(label = "Left click", modifier = Modifier.weight(1.6f), onDown = onLeftDown, onUp = onLeftUp)
             VerticalDivider(thickness = 0.5.dp, color = dividerColor)
-            ScrollStripCell(modifier = Modifier.weight(0.55f), onScroll = onScroll)
+            ScrollStripCell(modifier = Modifier.weight(0.55f), onScroll = onScroll, onMiddleClick = onMiddleClick)
             VerticalDivider(thickness = 0.5.dp, color = dividerColor)
             MouseClickCell(label = "Right click", modifier = Modifier.weight(1.6f), onDown = onRightDown, onUp = onRightUp)
         }
@@ -690,7 +692,7 @@ private fun MouseClickCell(label: String, modifier: Modifier = Modifier, onDown:
 }
 
 @Composable
-private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Unit) {
+private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Unit, onMiddleClick: () -> Unit = {}) {
     var dragging by remember { mutableStateOf(false) }
     var wheelOffsetPx by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
@@ -715,6 +717,8 @@ private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Un
                     onScroll(notches)
                 }
             }
+        }.pointerInput(Unit) {
+            detectTapGestures(onTap = { onMiddleClick() })
         },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
