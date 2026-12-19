@@ -23,6 +23,7 @@ fun ScreenHost(
     settings: SettingsStore,
     room: RoomClient,
     clientToken: ClientToken,
+    history: HistoryApi? = null,
     onLeave: () -> Unit,
 ) {
     val daemonUrl by settings.daemonUrlFlow.collectAsStateWithLifecycle(initialValue = "")

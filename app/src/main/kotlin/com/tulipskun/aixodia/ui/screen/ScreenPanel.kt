@@ -460,6 +460,16 @@ fun ScreenPanel(
             socket = socket,
         )
     }
+    var missingDeps by remember { mutableStateOf<ScreenDeps?>(null) }
+    var depsInstalling by remember { mutableStateOf(false) }
+    var depsError by remember { mutableStateOf<String?>(null) }
+    val depsScope = rememberCoroutineScope()
+    LaunchedEffect(history, socket, baseUrl) {
+        val deps = history?.screenDeps(baseUrl)
+        if (deps != null && deps.missing.isNotEmpty()) {
+            missingDeps = deps
+        }
+    }
     missingDeps?.let { deps ->
         AlertDialog(
             onDismissRequest = { if (!depsInstalling) { missingDeps = null; depsError = null } },
