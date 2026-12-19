@@ -56,33 +56,28 @@ sealed interface EngineUpdateAnswer {
 /** Live progress stages shown on an engine card while an update is running. */
 sealed interface EngineUpdateProgress {
     val label: String
-    val progress: Float
+    val progress: Float?
     val isTerminal: Boolean get() = false
 
     data object Checking : EngineUpdateProgress {
         override val label: String = "Checking..."
-        override val progress: Float = 0.15f
-    }
-
-    data object Downloading : EngineUpdateProgress {
-        override val label: String = "Downloading..."
-        override val progress: Float = 0.55f
+        override val progress: Float? = null
     }
 
     data object Restarting : EngineUpdateProgress {
-        override val label: String = "Restarting..."
-        override val progress: Float = 0.85f
+        override val label: String = "Updating & restarting..."
+        override val progress: Float? = null
     }
 
     data object Updated : EngineUpdateProgress {
         override val label: String = "Updated"
-        override val progress: Float = 1f
+        override val progress: Float? = 1f
         override val isTerminal: Boolean = true
     }
 
     data class Failed(val reason: String) : EngineUpdateProgress {
         override val label: String = "Failed: ${reason.ifBlank { "unknown error" }}"
-        override val progress: Float = 1f
+        override val progress: Float? = 1f
         override val isTerminal: Boolean = true
     }
 }

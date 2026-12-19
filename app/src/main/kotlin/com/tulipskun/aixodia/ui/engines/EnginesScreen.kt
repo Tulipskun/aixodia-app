@@ -559,24 +559,66 @@ fun EnginesScreen(
             working = menuWorking.value,
             note = menuNote.value,
             onUpdate = {
-                menuWorking.value = UPDATE
-                menuNote.value = ""
+                closeMenu()
+                updateProgress[engine.id] = EngineUpdateProgress.Checking
                 scope.launch {
                     engines.select(engine.id)
-                    updateProgress[engine.id] = EngineUpdateProgress.Checking
-                                    val answer = history.requestUpdate()
-                                    updateProgress[engine.id] = when (answer) {
-                                        is EngineUpdateAnswer.Current -> EngineUpdateProgress.Updated
-                                        is EngineUpdateAnswer.Queued -> EngineUpdateProgress.Restarting
-                                        is EngineUpdateAnswer.Failed -> EngineUpdateProgress.Failed(answer.reason)
-                                    }
-                                    menuNote.value = answer.headline()
-                    menuWorking.value = ""
+                    val previousUrl = engine.url
+                    val answer = history.requestUpdate()
+                    when (answer) {
+                        is EngineUpdateAnswer.Current -> {
+                            updateProgress[engine.id] = EngineUpdateProgress.Updated
+                            delay(4_000L)
+                            if (updateProgress[engine.id] == EngineUpdateProgress.Updated) {
+                                updateProgress.remove(engine.id)
+                            }
+                        }
+                        is EngineUpdateAnswer.Failed -> {
+                            updateProgress[engine.id] = EngineUpdateProgress.Failed(answer.reason)
+                        }
+                        is EngineUpdateAnswer.Queued -> {
+                            updateProgress[engine.id] = EngineUpdateProgress.Restarting
+                            val startedAt = System.currentTimeMillis()
+                            val deadline = startedAt + 90_000L
+                            var sawOffline = false
+                            var backOnline = false
+                            while (System.currentTimeMillis() < deadline) {
+                                delay(3_000L)
+                                runCatching { onRefresh() }
+                                val refreshed = runCatching { engines.refresh() }.getOrNull()
+                                val currentUrl = refreshed?.engines?.firstOrNull { it.id == engine.id }?.url ?: previousUrl
+                                val health = runCatching { engines.health(currentUrl) }.getOrNull()
+                                if (health == null) {
+                                    sawOffline = true
+                                    live[engine.id] = false
+                                    continue
+                                }
+                                val elapsed = System.currentTimeMillis() - startedAt
+                                val urlChanged = currentUrl != previousUrl
+                                if (urlChanged || sawOffline || elapsed >= 10_000L) {
+                                    live[engine.id] = true
+                                    savedStatuses[engine.id] = true
+                                    settings.saveEngineStatus(engine.id, true)
+                                    readings.record(engine.id, health)
+                                    probedOkAt[engine.id] = System.currentTimeMillis()
+                                    misses.remove(engine.id)
+                                    backOnline = true
+                                    break
+                                }
+                            }
+                            if (backOnline) {
+                                updateProgress[engine.id] = EngineUpdateProgress.Updated
+                                delay(4_000L)
+                                if (updateProgress[engine.id] == EngineUpdateProgress.Updated) {
+                                    updateProgress.remove(engine.id)
+                                }
+                            } else {
+                                updateProgress[engine.id] = EngineUpdateProgress.Failed("engine did not come back online")
+                            }
+                        }
+                    }
                 }
             },
-            // A name and a deletion are the gateway's two writes, and both are
-            // asked in a dialog rather than done on the tile: one replaces what
-            // the reader typed, the other cannot be undone.
             onRename = { renameEngine.value = engine; renameText.value = engine.alias },
             onDelete = { deleteEngine.value = engine },
             direct = directOf(engine),
@@ -860,12 +902,20 @@ internal fun EngineCard(
                 modifier = Modifier.fillMaxWidth().padding(bottom = Space.s2),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                LinearProgressIndicator(
-                    progress = { (updateProgress ?: 0f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
-                    color = if (updateStatus.startsWith("Failed")) MaterialTheme.aixodia.offline else MaterialTheme.aixodia.online,
-                    trackColor = MaterialTheme.aixodia.line,
-                )
+                if (updateProgress == null) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = if (updateStatus.startsWith("Failed")) MaterialTheme.aixodia.offline else MaterialTheme.aixodia.online,
+                        trackColor = MaterialTheme.aixodia.line,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { updateProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = if (updateStatus.startsWith("Failed")) MaterialTheme.aixodia.offline else MaterialTheme.aixodia.online,
+                        trackColor = MaterialTheme.aixodia.line,
+                    )
+                }
                 Text(
                     text = updateStatus,
                     style = MaterialTheme.typography.labelSmall,
