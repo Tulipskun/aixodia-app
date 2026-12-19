@@ -107,6 +107,8 @@ import com.tulipskun.aixodia.EngineEntry
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.remote.EngineDeleteAnswer
 import com.tulipskun.aixodia.data.remote.EngineDirectory
+import com.tulipskun.aixodia.data.remote.EngineUpdateAnswer
+import com.tulipskun.aixodia.data.remote.EngineUpdateProgress
 import com.tulipskun.aixodia.data.remote.Health
 import com.tulipskun.aixodia.data.remote.HistoryApi
 import com.tulipskun.aixodia.readings.EngineReadings
