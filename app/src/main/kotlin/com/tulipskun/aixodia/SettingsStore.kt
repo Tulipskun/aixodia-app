@@ -139,7 +139,6 @@ class SettingsStore(private val ctx: Context) {
     // the process: reopening the app must not start the strip over.
     private val engineReadingsJson = stringPreferencesKey("engine_readings_json")
     private val ENGINE_STATUSES = stringPreferencesKey("engine_statuses_json")
-    private val SCREEN_DEPS_CHECKED = stringPreferencesKey("screen_deps_checked_json")
     // How sharp the reader wants the machine's screen. The engine reports its own
     // quality on connect, so this only records what this phone chose; without it
     // every revisit opened at whatever the engine's last default was.
@@ -303,36 +302,7 @@ class SettingsStore(private val ctx: Context) {
         }
     }
 
-    suspend fun screenDepsChecked(): Set<String> {
-        val raw = ctx.ds.data.first()[SCREEN_DEPS_CHECKED] ?: "[]"
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildSet {
-                for (i in 0 until arr.length()) {
-                    val value = arr.optString(i)
-                    if (value.isNotBlank()) add(value)
-                }
-            }
-        }.getOrDefault(emptySet())
-    }
 
-    suspend fun markScreenDepsChecked(key: String) {
-        if (key.isBlank()) return
-        ctx.ds.edit { prefs ->
-            val raw = prefs[SCREEN_DEPS_CHECKED] ?: "[]"
-            val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
-            val existing = mutableSetOf<String>()
-            for (i in 0 until arr.length()) {
-                val value = arr.optString(i)
-                if (value.isNotBlank()) existing.add(value)
-            }
-            if (existing.add(key)) {
-                val out = JSONArray()
-                existing.forEach { out.put(it) }
-                prefs[SCREEN_DEPS_CHECKED] = out.toString()
-            }
-        }
-    }
 
     suspend fun engineReadings(): String = ctx.ds.data.first()[engineReadingsJson].orEmpty()
 

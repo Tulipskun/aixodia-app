@@ -1003,79 +1003,58 @@ class HistoryApi internal constructor(
 
 
 
-    private val screenDepsInstallClient: OkHttpClient by lazy {
-        healthClient.newBuilder()
-            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
-            .callTimeout(130, java.util.concurrent.TimeUnit.SECONDS)
+    suspend fun screenApps(baseUrl: String? = null): List<ScreenApp> = withContext(Dispatchers.IO) {
+        val c = engineConfig()
+        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl)) ?: return@withContext emptyList()
+        val req = Request.Builder()
+            .url("$base/api/screen/apps")
+            .header("Accept", "application/json")
+            .apply { if (c.token.isNotBlank()) header("Authorization", "Bearer " + c.token) }
+            .get()
             .build()
+        runCatchingCancellable {
+            requests.execute(base, req).use { response ->
+                if (!response.isSuccessful) return@use emptyList()
+                val raw = response.body?.string().orEmpty().trim()
+                if (raw.isEmpty()) return@use emptyList()
+                val arr = if (raw.startsWith("[")) JSONArray(raw) else JSONObject(raw).optJSONArray("apps") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        val name = o.optString("name").trim()
+                        val category = o.optString("category").trim()
+                        if (id.isNotEmpty() && name.isNotEmpty()) add(ScreenApp(id = id, name = name, category = category))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
-    private fun parseScreenDeps(o: JSONObject): ScreenDeps {
-        val arr = o.optJSONArray("missing")
-        val missing = buildList {
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i).trim()
-                    if (item.isNotEmpty()) add(item)
+    suspend fun launchScreenApp(id: String, baseUrl: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
+        val c = engineConfig()
+        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl))
+            ?: return@withContext Result.failure(IllegalStateException("Engine URL is not configured"))
+        val body = JSONObject().put("id", id).toString().toRequestBody(mediaType)
+        val req = Request.Builder()
+            .url("$base/api/screen/apps/launch")
+            .header("Accept", "application/json")
+            .apply { if (c.token.isNotBlank()) header("Authorization", "Bearer " + c.token) }
+            .post(body)
+            .build()
+        runCatchingCancellable {
+            requests.execute(base, req).use { response ->
+                if (!response.isSuccessful) {
+                    val detail = response.body?.string().orEmpty().trim().take(200)
+                    error(if (detail.isNotEmpty()) detail else "HTTP ${response.code}")
                 }
             }
         }
-        return ScreenDeps(
-            backend = o.optString("backend", ""),
-            hasXvnc = o.optBoolean("hasXvnc", false),
-            hasOpenbox = o.optBoolean("hasOpenbox", false),
-            missing = missing,
-        )
-    }
-
-    suspend fun screenDeps(baseUrl: String? = null): ScreenDeps? = withContext(Dispatchers.IO) {
-        val c = engineConfig()
-        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl)) ?: return@withContext null
-        runCatchingCancellable {
-            val req = Request.Builder().url("$base/api/screen/deps")
-                .header("Authorization", "Bearer " + c.token)
-                .get().build()
-            requests.execute(base, req).use { response ->
-                if (!response.isSuccessful) return@use null
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) return@use null
-                parseScreenDeps(JSONObject(body))
-            }
-        }.getOrNull()
-    }
-
-    suspend fun installScreenDeps(baseUrl: String? = null): Result<ScreenDeps> = withContext(Dispatchers.IO) {
-        val c = engineConfig()
-        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl))
-            ?: return@withContext Result.failure(Exception("Engine URL not configured"))
-        runCatchingCancellable {
-            val mediaType = "application/json".toMediaType()
-            val req = Request.Builder().url("$base/api/screen/deps/install")
-                .header("Authorization", "Bearer " + c.token)
-                .post("{}".toRequestBody(mediaType))
-                .build()
-            screenDepsInstallClient.newCall(req).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val msg = runCatching { JSONObject(body).optString("error").ifBlank { body } }.getOrDefault(body).ifBlank { "HTTP ${response.code}" }
-                    throw Exception(msg)
-                }
-                val json = if (body.isBlank()) JSONObject() else JSONObject(body)
-                if (json.has("ok") && !json.optBoolean("ok", true)) {
-                    throw Exception(json.optString("error", "Install failed"))
-                }
-                parseScreenDeps(json)
-            }
-        }.fold(
-            onSuccess = { Result.success(it) },
-            onFailure = { Result.failure(if (it is Exception) it else Exception(it.message ?: "Install failed")) },
-        )
     }
 }
 
-data class ScreenDeps(
-    val backend: String,
-    val hasXvnc: Boolean,
-    val hasOpenbox: Boolean,
-    val missing: List<String>,
+data class ScreenApp(
+    val id: String,
+    val name: String,
+    val category: String,
 )

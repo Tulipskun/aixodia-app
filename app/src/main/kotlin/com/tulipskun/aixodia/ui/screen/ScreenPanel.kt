@@ -1,5 +1,4 @@
 package com.tulipskun.aixodia.ui.screen
-import com.tulipskun.aixodia.SettingsStore
 
 import android.util.Size
 import android.view.TextureView
@@ -17,6 +16,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.TouchApp
@@ -74,7 +77,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.TextButton
 import com.tulipskun.aixodia.data.remote.HistoryApi
-import com.tulipskun.aixodia.data.remote.ScreenDeps
+import com.tulipskun.aixodia.data.remote.ScreenApp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,14 +94,12 @@ import kotlinx.coroutines.launch
  * spend more time in the framework than in drawing. Compose is only told about
  * the things a person reads — the connection state and the error.
  */
-private val checkedScreenDeps = mutableSetOf<String>()
 
 @Composable
 fun ScreenPanel(
     socket: ScreenSocket,
     history: HistoryApi? = null,
     baseUrl: String,
-    settings: SettingsStore? = null,
     onLeave: () -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticStrength = HapticStrength.LIGHT,
@@ -376,7 +377,8 @@ fun ScreenPanel(
                     actualSize = true
                 }
             },
-            onToggleSettings = { settingsOpen = !settingsOpen },
+            onOpenApps = { openAppsMenu() },
+        onToggleSettings = { settingsOpen = !settingsOpen },
         )
         if (settingsOpen) {
             ScreenSettingsBar(
@@ -465,90 +467,92 @@ fun ScreenPanel(
             socket = socket,
         )
     }
-    var missingDeps by remember { mutableStateOf<ScreenDeps?>(null) }
-    var depsInstalling by remember { mutableStateOf(false) }
-    var depsError by remember { mutableStateOf<String?>(null) }
-    val depsScope = rememberCoroutineScope()
-    LaunchedEffect(history, socket, baseUrl) {
-        if (baseUrl.isBlank() || settings == null) return@LaunchedEffect
-        if (baseUrl in checkedScreenDeps || baseUrl in settings.screenDepsChecked()) {
-            checkedScreenDeps.add(baseUrl)
-            return@LaunchedEffect
-        }
-        val deps = history?.screenDeps(baseUrl) ?: return@LaunchedEffect
-        if (deps.missing.isNotEmpty()) {
-            missingDeps = deps
-        } else {
-            checkedScreenDeps.add(baseUrl)
-            settings.markScreenDepsChecked(baseUrl)
+    var showAppsMenu by remember { mutableStateOf(false) }
+    var appsLoading by remember { mutableStateOf(false) }
+    var appsList by remember { mutableStateOf<List<ScreenApp>>(emptyList()) }
+    var appsError by remember { mutableStateOf<String?>(null) }
+    var launchingAppId by remember { mutableStateOf<String?>(null) }
+    val appsScope = rememberCoroutineScope()
+    val openAppsMenu: () -> Unit = {
+        showAppsMenu = true
+        appsError = null
+        appsLoading = true
+        appsScope.launch {
+            runCatching { history?.screenApps(baseUrl).orEmpty() }
+                .onSuccess { appsList = it }
+                .onFailure { appsError = it.message ?: "Failed to load apps" }
+            appsLoading = false
         }
     }
-    missingDeps?.let { deps ->
+
+    if (showAppsMenu) {
         AlertDialog(
-            onDismissRequest = { if (!depsInstalling) { missingDeps = null; depsError = null } },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            titleContentColor = MaterialTheme.colorScheme.onSurface,
-            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            title = { Text("Screen components missing") },
+            onDismissRequest = { if (launchingAppId == null) showAppsMenu = false },
+            title = { Text("Apps") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Missing: ${deps.missing.joinToString(", ")}. Install them to enable the desktop window manager?")
-                    if (depsInstalling) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                when {
+                    appsLoading -> {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Loading apps...")
+                        }
                     }
-                    if (!depsError.isNullOrBlank()) {
-                        Text(
-                            text = depsError.orEmpty(),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                    appsList.isEmpty() && appsError == null -> {
+                        Text("No apps available")
+                    }
+                    else -> {
+                        Column(modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                            if (appsError != null) {
+                                Text(
+                                    text = appsError!!,
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(bottom = 8.dp),
+                                )
+                            }
+                            appsList.forEachIndexed { index, app ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = launchingAppId == null) {
+                                            launchingAppId = app.id
+                                            appsError = null
+                                            appsScope.launch {
+                                                val res = history?.launchScreenApp(app.id, baseUrl)
+                                                    ?: Result.failure(IllegalStateException("History API unavailable"))
+                                                launchingAppId = null
+                                                res.onSuccess { showAppsMenu = false }
+                                                    .onFailure { appsError = it.message ?: "Failed to launch ${app.name}" }
+                                            }
+                                        }
+                                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(app.name, style = MaterialTheme.typography.bodyMedium)
+                                        if (app.category.isNotBlank()) {
+                                            Text(
+                                                text = app.category,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    if (launchingAppId == app.id) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    }
+                                }
+                                if (index < appsList.lastIndex) HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            }
+                        }
                     }
                 }
             },
-            dismissButton = {
-                TextButton(
-                    enabled = !depsInstalling,
-                    onClick = {
-                        checkedScreenDeps.add(baseUrl)
-                        depsScope.launch { settings?.markScreenDepsChecked(baseUrl) }
-                        missingDeps = null
-                        depsError = null
-                    },
-                ) { Text("Not now") }
-            },
             confirmButton = {
-                Button(
-                    enabled = !depsInstalling,
-                    onClick = {
-                        depsInstalling = true
-                        depsError = null
-                        depsScope.launch {
-                            val res = history?.installScreenDeps(baseUrl)
-                                ?: Result.failure(Exception("API unavailable"))
-                            depsInstalling = false
-                            res.onSuccess {
-                                checkedScreenDeps.add(baseUrl)
-                                settings?.markScreenDepsChecked(baseUrl)
-                                missingDeps = null
-                                depsError = null
-                            }.onFailure { err ->
-                                depsError = err.message?.ifBlank { null } ?: "Install failed"
-                            }
-                        }
-                    },
-                ) { Text("Install") }
+                TextButton(onClick = { showAppsMenu = false }, enabled = launchingAppId == null) {
+                    Text("Close")
+                }
             },
-        )
-    }
-}
-
-@Composable
-private fun Centered(text: String) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(
-            text,
-            color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.padding(24.dp),
         )
     }
 }
@@ -581,6 +585,7 @@ private fun ScreenTopBar(
     onLeave: () -> Unit,
     onToggleMode: () -> Unit,
     onToggleFit: () -> Unit,
+    onOpenApps: () -> Unit,
     onToggleSettings: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
@@ -602,6 +607,9 @@ private fun ScreenTopBar(
                 Icon(Icons.Default.FitScreen, contentDescription = null, modifier = Modifier.size(15.dp), tint = if (actualSize) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(4.dp))
                 Text(if (actualSize) "1:1" else "Fit", style = MaterialTheme.typography.labelMedium, color = if (actualSize) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            BarActionChip(onClick = onOpenApps, active = false, contentDescription = "Apps") {
+                Icon(Icons.Default.Apps, contentDescription = "Apps", modifier = Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurface)
             }
             BarActionChip(onClick = onToggleSettings, active = settingsOpen, contentDescription = "Settings") {
                 Icon(Icons.Default.Tune, contentDescription = "Settings", modifier = Modifier.size(17.dp), tint = if (settingsOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
