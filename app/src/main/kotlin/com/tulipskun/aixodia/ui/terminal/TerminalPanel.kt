@@ -1775,7 +1775,7 @@ private fun TerminalComposer(
                     }
                     socket.send(bytes.toByteArray())
                     onModsConsumed()
-                    field = old
+                    onFieldChange(old)
                     return@OutlinedTextField
                 }
                 val enterAtEnd = old.selection.collapsed &&
