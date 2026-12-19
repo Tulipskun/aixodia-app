@@ -37,6 +37,7 @@ fun ScreenHost(
         socket = socket,
             history = history,
         baseUrl = daemonUrl,
+        settings = settings,
         onLeave = onLeave,
         haptics = haptics,
         modifier = Modifier.fillMaxSize(),

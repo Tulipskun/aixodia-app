@@ -90,11 +90,14 @@ import kotlinx.coroutines.launch
  * spend more time in the framework than in drawing. Compose is only told about
  * the things a person reads — the connection state and the error.
  */
+private val checkedScreenDeps = mutableSetOf<String>()
+
 @Composable
 fun ScreenPanel(
     socket: ScreenSocket,
     history: HistoryApi? = null,
     baseUrl: String,
+    settings: SettingsStore? = null,
     onLeave: () -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticStrength = HapticStrength.LIGHT,
@@ -465,9 +468,17 @@ fun ScreenPanel(
     var depsError by remember { mutableStateOf<String?>(null) }
     val depsScope = rememberCoroutineScope()
     LaunchedEffect(history, socket, baseUrl) {
-        val deps = history?.screenDeps(baseUrl)
-        if (deps != null && deps.missing.isNotEmpty()) {
+        if (baseUrl.isBlank() || settings == null) return@LaunchedEffect
+        if (baseUrl in checkedScreenDeps || baseUrl in settings.screenDepsChecked()) {
+            checkedScreenDeps.add(baseUrl)
+            return@LaunchedEffect
+        }
+        val deps = history?.screenDeps(baseUrl) ?: return@LaunchedEffect
+        if (deps.missing.isNotEmpty()) {
             missingDeps = deps
+        } else {
+            checkedScreenDeps.add(baseUrl)
+            settings.markScreenDepsChecked(baseUrl)
         }
     }
     missingDeps?.let { deps ->
@@ -495,7 +506,12 @@ fun ScreenPanel(
             dismissButton = {
                 TextButton(
                     enabled = !depsInstalling,
-                    onClick = { missingDeps = null; depsError = null },
+                    onClick = {
+                        checkedScreenDeps.add(baseUrl)
+                        depsScope.launch { settings?.markScreenDepsChecked(baseUrl) }
+                        missingDeps = null
+                        depsError = null
+                    },
                 ) { Text("Not now") }
             },
             confirmButton = {
@@ -509,6 +525,8 @@ fun ScreenPanel(
                                 ?: Result.failure(Exception("API unavailable"))
                             depsInstalling = false
                             res.onSuccess {
+                                checkedScreenDeps.add(baseUrl)
+                                settings?.markScreenDepsChecked(baseUrl)
                                 missingDeps = null
                                 depsError = null
                             }.onFailure { err ->
