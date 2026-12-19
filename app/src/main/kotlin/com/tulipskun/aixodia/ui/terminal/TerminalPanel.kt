@@ -111,6 +111,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -785,6 +786,7 @@ fun TerminalWindow(
                     val footer = ComposeView(ctx).apply {
                         setContent {
                             AIxodiaTheme {
+                                val composerField = remember { mutableStateOf(TextFieldValue("")) }
                                 Column {
                                     CompositionLocalProvider(LocalHapticStrength provides hapticsNow) {
                                     TerminalKeys(
@@ -810,9 +812,19 @@ fun TerminalWindow(
                                             view.keepSoftKeyboardIfShown()
                                         },
                                         onKey = { bytes ->
-                                            // Through the view, so the latch is spent and
-                                            // the chips un-light with it.
-                                            view.sendChord(bytes)
+                                            val pending = composerField.value.text
+                                            if (pending.isNotEmpty() && bytes.size == 1 && bytes[0] == '\r'.code.toByte()) {
+                                                socket.send((pending.replace('\n', '\r') + "\r").toByteArray())
+                                                composerField.value = TextFieldValue("")
+                                                ctrlOn.value = false
+                                                altOn.value = false
+                                                shiftOn.value = false
+                                                view.setLatchedMods(false, false, false)
+                                            } else {
+                                                // Through the view, so the latch is spent and
+                                                // the chips un-light with it.
+                                                view.sendChord(bytes)
+                                            }
                                             // Tapping a key must not take the keyboard with it.
                                             view.keepSoftKeyboardIfShown()
                                         },
@@ -824,6 +836,8 @@ fun TerminalWindow(
                                     }
                                     TerminalComposer(
                                         socket = socket,
+                                        field = composerField.value,
+                                        onFieldChange = { composerField.value = it },
                                         directInput = directInput.value,
                                         onToggleDirect = {
                                             // The switch changes which surface owns
@@ -1664,13 +1678,14 @@ internal fun HoldableKeyChip(
 @Composable
 private fun TerminalComposer(
     socket: TerminalSocket,
+    field: TextFieldValue,
+    onFieldChange: (TextFieldValue) -> Unit,
     directInput: Boolean = false,
     onToggleDirect: () -> Unit = {},
     mods: KeyMods = KeyMods.NONE,
     onModsConsumed: () -> Unit = {},
     onSend: () -> Unit = {},
 ) {
-    var field by remember { mutableStateOf(TextFieldValue("")) }
     val currentMods by rememberUpdatedState(mods)
     // The field's own IME target. The switch back from the grid asks for this
     // focus, which is what raises the keyboard: the surface is the one that owns
@@ -1773,9 +1788,9 @@ private fun TerminalComposer(
                     // sends, so an empty line submits exactly like a real one.
                     socket.send((old.text.replace('\n', '\r') + "\r").toByteArray())
                     onSend()
-                    field = TextFieldValue("")
+                    onFieldChange(TextFieldValue(""))
                 } else {
-                    field = next
+                    onFieldChange(next)
                 }
             },
             modifier = Modifier
@@ -1819,11 +1834,18 @@ private fun TerminalComposer(
             placeholder = { Text("Type a command…", color = InkDim) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = InkText),
             maxLines = 3,
-            keyboardOptions = KeyboardOptions(
-                autoCorrectEnabled = false,
-                capitalization = KeyboardCapitalization.None,
-                keyboardType = KeyboardType.Ascii,
-                imeAction = ImeAction.Send,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
+            keyboardActions = KeyboardActions(
+                onSend = {
+                    socket.send((field.text.replace('\n', '\r') + "\r").toByteArray())
+                    onSend()
+                    onFieldChange(TextFieldValue(""))
+                },
+                onDone = {
+                    socket.send((field.text.replace('\n', '\r') + "\r").toByteArray())
+                    onSend()
+                    onFieldChange(TextFieldValue(""))
+                },
             ),
         )
         }
