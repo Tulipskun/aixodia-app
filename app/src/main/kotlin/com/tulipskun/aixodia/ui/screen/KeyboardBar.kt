@@ -133,7 +133,7 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true, s
                     .weight(1f)
                     .focusRequester(field)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .padding(horizontal = 8.dp, vertical = 12.dp)
                     .onPreviewKeyEvent { event ->
                         // An empty field has nothing of its own to edit, so an
                         // edit key belongs to the machine: a backspace that
@@ -150,7 +150,7 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true, s
                 decorationBox = { field ->
                     if (compose.isEmpty()) {
                         Text(
-                            if (ctrl || alt) "key for the chord…" else "type, any language…",
+                            if (ctrl || alt) "key for the chord…" else "Type text...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -162,7 +162,7 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true, s
             // that sends the wrong action, or none, leaves typed text in the
             // box with no way out, and with nothing typed an Enter still has a
             // job on the machine. This key is always there.
-            Key("↵", on = false) { enter() }
+            Key("↵", on = false, tall = true) { enter() }
         }
 
         if (showShortcutRow) {
@@ -196,7 +196,7 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true, s
 }
 
 @Composable
-private fun Key(label: String, on: Boolean, onPress: () -> Unit) {
+private fun Key(label: String, on: Boolean, tall: Boolean = false, onPress: () -> Unit) {
     Text(
         label,
         style = MaterialTheme.typography.labelLarge,
@@ -210,7 +210,7 @@ private fun Key(label: String, on: Boolean, onPress: () -> Unit) {
                 if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
             )
             .pointerTapPress(onPress)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = if (tall) 12.dp else 10.dp, vertical = if (tall) 12.dp else 8.dp),
     )
 }
 
