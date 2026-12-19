@@ -1,4 +1,5 @@
 package com.tulipskun.aixodia.ui.screen
+import com.tulipskun.aixodia.SettingsStore
 
 import android.util.Size
 import android.view.TextureView

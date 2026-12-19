@@ -304,7 +304,7 @@ class SettingsStore(private val ctx: Context) {
     }
 
     suspend fun screenDepsChecked(): Set<String> {
-        val raw = dataStore.data.map { it[SCREEN_DEPS_CHECKED] ?: "[]" }.first()
+        val raw = ctx.ds.data.first()[SCREEN_DEPS_CHECKED] ?: "[]"
         return runCatching {
             val arr = JSONArray(raw)
             buildSet {
@@ -318,7 +318,7 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun markScreenDepsChecked(key: String) {
         if (key.isBlank()) return
-        dataStore.edit { prefs ->
+        ctx.ds.edit { prefs ->
             val raw = prefs[SCREEN_DEPS_CHECKED] ?: "[]"
             val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
             val existing = mutableSetOf<String>()
