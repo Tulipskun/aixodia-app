@@ -19,6 +19,7 @@ import com.tulipskun.aixodia.data.model.StoredTotals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -347,14 +348,16 @@ class HistoryApi internal constructor(
                 .header("Content-Type", "application/json")
                 .post("{}".toRequestBody("application/json".toMediaType()))
                 .build()
-            requests.execute(base, req).use { r ->
-                val body = r.body?.string().orEmpty()
-                if (r.code == 401) {
-                    EngineUpdateAnswer.Failed("sign in to AIxodia first")
-                } else {
-                    EngineUpdateAnswer.parse(body, r.code)
+            withTimeoutOrNull(15_000L) {
+                requests.execute(base, req).use { r ->
+                    val body = r.body?.string().orEmpty()
+                    if (r.code == 401) {
+                        EngineUpdateAnswer.Failed("sign in to AIxodia first")
+                    } else {
+                        EngineUpdateAnswer.parse(body, r.code)
+                    }
                 }
-            }
+            } ?: return@withContext EngineUpdateAnswer.Failed("update check timed out")
         }.getOrElse {
             if (it is RoomUpgradeException && isAuthFailure(it.status)) {
                 return@withContext EngineUpdateAnswer.Failed("sign in to AIxodia first")
