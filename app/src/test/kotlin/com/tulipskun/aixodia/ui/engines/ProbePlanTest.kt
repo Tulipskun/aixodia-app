@@ -65,8 +65,7 @@ class ProbePlanTest {
         // Answered before, one slow sample: still up — the blink this exists
         // to hide.
         assertTrue(cardOnline(live = false, everProbedOk = true, misses = 1, leaseOnline = true))
-        assertTrue(cardOnline(live = false, everProbedOk = true, misses = 2, leaseOnline = true))
-        // Three in a row is a death, not a hiccup.
+        // Two in a row is a death, not a hiccup.
         assertFalse(cardOnline(live = false, everProbedOk = true, misses = OFFLINE_MISSES, leaseOnline = true))
         // A fresh answer resets the count wherever it lands.
         assertTrue(cardOnline(live = true, everProbedOk = true, misses = 0, leaseOnline = false))
@@ -78,7 +77,7 @@ class ProbePlanTest {
         // (it was not the active engine at the last catalog write), but
         // readings persisted from earlier sessions say it answered before.
         val persisted = EngineReadings(cpu = listOf(12.0))
-        assertTrue(
+        assertFalse(
             cardOnline(
                 live = null,
                 everProbedOk = everProbedOk(probedThisSession = false, persisted = persisted),
