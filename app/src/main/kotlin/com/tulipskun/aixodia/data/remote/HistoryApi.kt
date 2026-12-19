@@ -1035,7 +1035,7 @@ class HistoryApi internal constructor(
         val c = engineConfig()
         val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl))
             ?: return@withContext Result.failure(IllegalStateException("Engine URL is not configured"))
-        val body = JSONObject().put("id", id).toString().toRequestBody(mediaType)
+        val body = JSONObject().put("id", id).toString().toRequestBody("application/json".toMediaType())
         val req = Request.Builder()
             .url("$base/api/screen/apps/launch")
             .header("Accept", "application/json")

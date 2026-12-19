@@ -349,6 +349,24 @@ fun ScreenPanel(
         }
     }
 
+    var showAppsMenu by remember { mutableStateOf(false) }
+    var appsLoading by remember { mutableStateOf(false) }
+    var appsList by remember { mutableStateOf<List<ScreenApp>>(emptyList()) }
+    var appsError by remember { mutableStateOf<String?>(null) }
+    var launchingAppId by remember { mutableStateOf<String?>(null) }
+    val appsScope = rememberCoroutineScope()
+    val openAppsMenu: () -> Unit = {
+        showAppsMenu = true
+        appsError = null
+        appsLoading = true
+        appsScope.launch {
+            runCatching { history?.screenApps(baseUrl).orEmpty() }
+                .onSuccess { appsList = it }
+                .onFailure { appsError = it.message ?: "Failed to load apps" }
+            appsLoading = false
+        }
+    }
+
     // The system bars are drawn over the app (edge-to-edge), so the picture is
     // laid out inside them: without this the rail sits under the navigation bar
     // and cannot be reached.
@@ -450,7 +468,7 @@ fun ScreenPanel(
             )
             val problem = failure
             when {
-                problem != null -> Centered(problem)
+                problem != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(problem, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
                 !hasPicture -> Box(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
                     contentAlignment = Alignment.Center,
@@ -467,24 +485,6 @@ fun ScreenPanel(
             socket = socket,
         )
     }
-    var showAppsMenu by remember { mutableStateOf(false) }
-    var appsLoading by remember { mutableStateOf(false) }
-    var appsList by remember { mutableStateOf<List<ScreenApp>>(emptyList()) }
-    var appsError by remember { mutableStateOf<String?>(null) }
-    var launchingAppId by remember { mutableStateOf<String?>(null) }
-    val appsScope = rememberCoroutineScope()
-    val openAppsMenu: () -> Unit = {
-        showAppsMenu = true
-        appsError = null
-        appsLoading = true
-        appsScope.launch {
-            runCatching { history?.screenApps(baseUrl).orEmpty() }
-                .onSuccess { appsList = it }
-                .onFailure { appsError = it.message ?: "Failed to load apps" }
-            appsLoading = false
-        }
-    }
-
     if (showAppsMenu) {
         AlertDialog(
             onDismissRequest = { if (launchingAppId == null) showAppsMenu = false },
