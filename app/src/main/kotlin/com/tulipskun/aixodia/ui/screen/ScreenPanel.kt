@@ -712,7 +712,7 @@ private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Un
                 val notches = (acc / step).toInt()
                 if (notches != 0) {
                     acc -= notches * step
-                    onScroll(-notches)
+                    onScroll(notches)
                 }
             }
         },
