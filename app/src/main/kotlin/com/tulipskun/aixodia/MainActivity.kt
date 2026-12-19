@@ -123,6 +123,7 @@ class MainActivity : ComponentActivity() {
                             settings = c.settings,
                             room = c.room,
                             clientToken = c.clientToken,
+                    history = c.historyApi,
                             onLeave = { nav.back() },
                         )
                         Place.Files -> FilesScreen(

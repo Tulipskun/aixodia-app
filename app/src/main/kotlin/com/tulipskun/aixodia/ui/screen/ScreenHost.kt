@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.RoomClient
+import com.tulipskun.aixodia.data.remote.HistoryApi
 import com.tulipskun.aixodia.data.remote.ScreenSocket
 import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
@@ -33,6 +34,7 @@ fun ScreenHost(
     }
     ScreenPanel(
         socket = socket,
+            history = history,
         baseUrl = daemonUrl,
         onLeave = onLeave,
         haptics = haptics,

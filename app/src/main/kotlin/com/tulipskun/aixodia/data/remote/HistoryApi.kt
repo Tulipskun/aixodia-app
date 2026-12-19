@@ -1002,4 +1002,80 @@ class HistoryApi internal constructor(
     }
 
 
+
+    private val screenDepsInstallClient: OkHttpClient by lazy {
+        healthClient.newBuilder()
+            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(130, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun parseScreenDeps(o: JSONObject): ScreenDeps {
+        val arr = o.optJSONArray("missing")
+        val missing = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotEmpty()) add(item)
+                }
+            }
+        }
+        return ScreenDeps(
+            backend = o.optString("backend", ""),
+            hasXvnc = o.optBoolean("hasXvnc", false),
+            hasOpenbox = o.optBoolean("hasOpenbox", false),
+            missing = missing,
+        )
+    }
+
+    suspend fun screenDeps(baseUrl: String? = null): ScreenDeps? = withContext(Dispatchers.IO) {
+        val c = engineConfig()
+        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl)) ?: return@withContext null
+        runCatchingCancellable {
+            val req = Request.Builder().url("$base/api/screen/deps")
+                .header("Authorization", "Bearer " + c.token)
+                .get().build()
+            requests.execute(base, req).use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.body?.string().orEmpty()
+                if (body.isBlank()) return@use null
+                parseScreenDeps(JSONObject(body))
+            }
+        }.getOrNull()
+    }
+
+    suspend fun installScreenDeps(baseUrl: String? = null): Result<ScreenDeps> = withContext(Dispatchers.IO) {
+        val c = engineConfig()
+        val base = (baseUrl?.let(::absoluteUrl) ?: absoluteUrl(c.daemonUrl))
+            ?: return@withContext Result.failure(Exception("Engine URL not configured"))
+        runCatchingCancellable {
+            val mediaType = "application/json".toMediaType()
+            val req = Request.Builder().url("$base/api/screen/deps/install")
+                .header("Authorization", "Bearer " + c.token)
+                .post("{}".toRequestBody(mediaType))
+                .build()
+            screenDepsInstallClient.newCall(req).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val msg = runCatching { JSONObject(body).optString("error").ifBlank { body } }.getOrDefault(body).ifBlank { "HTTP ${response.code}" }
+                    throw Exception(msg)
+                }
+                val json = if (body.isBlank()) JSONObject() else JSONObject(body)
+                if (json.has("ok") && !json.optBoolean("ok", true)) {
+                    throw Exception(json.optString("error", "Install failed"))
+                }
+                parseScreenDeps(json)
+            }
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { Result.failure(if (it is Exception) it else Exception(it.message ?: "Install failed")) },
+        )
+    }
 }
+
+data class ScreenDeps(
+    val backend: String,
+    val hasXvnc: Boolean,
+    val hasOpenbox: Boolean,
+    val missing: List<String>,
+)

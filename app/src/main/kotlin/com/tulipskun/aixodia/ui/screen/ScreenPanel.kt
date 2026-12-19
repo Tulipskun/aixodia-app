@@ -68,6 +68,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.data.remote.ScreenSocket
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
+import com.tulipskun.aixodia.data.remote.HistoryApi
+import com.tulipskun.aixodia.data.remote.ScreenDeps
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -87,6 +93,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ScreenPanel(
     socket: ScreenSocket,
+    history: HistoryApi? = null,
     baseUrl: String,
     onLeave: () -> Unit,
     modifier: Modifier = Modifier,
@@ -451,6 +458,56 @@ fun ScreenPanel(
             onRightUp = { view?.releaseButton() },
             onScroll = { notches -> view?.scroll(notches) },
             socket = socket,
+        )
+    }
+    missingDeps?.let { deps ->
+        AlertDialog(
+            onDismissRequest = { if (!depsInstalling) { missingDeps = null; depsError = null } },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("Screen components missing") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Missing: ${deps.missing.joinToString(", ")}. Install them to enable the desktop window manager?")
+                    if (depsInstalling) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (!depsError.isNullOrBlank()) {
+                        Text(
+                            text = depsError.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !depsInstalling,
+                    onClick = { missingDeps = null; depsError = null },
+                ) { Text("Not now") }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !depsInstalling,
+                    onClick = {
+                        depsInstalling = true
+                        depsError = null
+                        depsScope.launch {
+                            val res = history?.installScreenDeps(baseUrl)
+                                ?: Result.failure(Exception("API unavailable"))
+                            depsInstalling = false
+                            res.onSuccess {
+                                missingDeps = null
+                                depsError = null
+                            }.onFailure { err ->
+                                depsError = err.message?.ifBlank { null } ?: "Install failed"
+                            }
+                        }
+                    },
+                ) { Text("Install") }
+            },
         )
     }
 }
