@@ -21,7 +21,7 @@ import com.tulipskun.aixodia.readings.EngineReadings
  */
 internal class ProbePlan(
     /** Ticks to wait before asking an engine that did not answer again. */
-    private val retryTicks: Int = 5,
+    private val retryTicks: Int = 2,
 ) {
     private val askedAt = mutableMapOf<String, Int>()
 
@@ -48,7 +48,7 @@ internal class ProbePlan(
 }
 
 /** Consecutive missed samples after which a card is drawn offline. */
-internal const val OFFLINE_MISSES = 3
+internal const val OFFLINE_MISSES = 2
 
 /**
  * The word a card draws, damped against a single missed sample.
@@ -85,6 +85,7 @@ internal fun cardOnline(
     leaseOnline: Boolean,
 ): Boolean = when {
     misses >= OFFLINE_MISSES -> false
-    live == true || everProbedOk -> true
+    live == true -> true
+    live == false -> everProbedOk
     else -> leaseOnline
 }

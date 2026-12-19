@@ -447,7 +447,7 @@ fun EnginesScreen(
                 ),
             ) {
                 item(key = "screen-head") {
-                    val onlineCount = snapshot.engines.count { engine -> cardOnline(live = live[engine.id], everProbedOk = everProbedOk(probedOkAt.containsKey(engine.id), windows[engine.id]), misses = misses[engine.id] ?: 0, leaseOnline = savedStatuses[engine.id] ?: false) }
+                    val onlineCount = snapshot.engines.count { engine -> cardOnline(live = live[engine.id], everProbedOk = probedOkAt.containsKey(engine.id), misses = misses[engine.id] ?: 0, leaseOnline = savedStatuses[engine.id] ?: false) }
                 ScreenHeader(
                     title = "Engines",
                     meta = if (onlineCount > 0) "$onlineCount online" else "${snapshot.engines.size} engines",
@@ -484,10 +484,7 @@ fun EnginesScreen(
                         engine = engine,
                         online = cardOnline(
                             live = live[engine.id],
-                            everProbedOk = everProbedOk(
-                                probedOkAt.containsKey(engine.id),
-                                windows[engine.id],
-                            ),
+                            everProbedOk = probedOkAt.containsKey(engine.id),
                             misses = misses[engine.id] ?: 0,
                             leaseOnline = savedStatuses[engine.id] ?: false,
                         ),
