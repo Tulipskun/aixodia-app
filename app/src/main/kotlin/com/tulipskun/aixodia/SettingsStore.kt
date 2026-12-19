@@ -138,6 +138,7 @@ class SettingsStore(private val ctx: Context) {
     // graph is a history this phone collected, so it outlives both the screen and
     // the process: reopening the app must not start the strip over.
     private val engineReadingsJson = stringPreferencesKey("engine_readings_json")
+    private val ENGINE_STATUSES = stringPreferencesKey("engine_statuses_json")
     // How sharp the reader wants the machine's screen. The engine reports its own
     // quality on connect, so this only records what this phone chose; without it
     // every revisit opened at whatever the engine's last default was.
@@ -272,6 +273,35 @@ class SettingsStore(private val ctx: Context) {
     /**
      * Reads the window [saveEngineReadings] wrote, or the empty string.
      */
+    /** Last known online/offline state per engine.id persisted as JSON. */
+    suspend fun engineStatuses(): Map<String, Boolean> {
+        val raw = ctx.ds.data.first()[ENGINE_STATUSES].orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, obj.optBoolean(k, false))
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    /** Persist the latest probed online/offline state for a single engine. */
+    suspend fun saveEngineStatus(engineId: String, online: Boolean) {
+        if (engineId.isBlank()) return
+        ctx.ds.edit { prefs ->
+            val current = prefs[ENGINE_STATUSES].orEmpty()
+            val obj = runCatching {
+                if (current.isBlank()) JSONObject() else JSONObject(current)
+            }.getOrDefault(JSONObject())
+            obj.put(engineId, online)
+            prefs[ENGINE_STATUSES] = obj.toString()
+        }
+    }
+
     suspend fun engineReadings(): String = ctx.ds.data.first()[engineReadingsJson].orEmpty()
 
     /** Replaces the stored windows. Throttled by its caller, not here. */

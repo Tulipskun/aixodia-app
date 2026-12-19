@@ -62,6 +62,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
@@ -236,6 +237,11 @@ fun EnginesScreen(
     // first answer arrives, which is when the registry's lease stops being the
     // word.
     val live = remember { mutableStateMapOf<String, Boolean>() }
+    val savedStatuses = remember { mutableStateMapOf<String, Boolean>() }
+    val updateProgress = remember { mutableStateMapOf<String, EngineUpdateProgress>() }
+    LaunchedEffect(Unit) {
+        savedStatuses.putAll(settings.engineStatuses())
+    }
     // When each engine last answered a health read, tap or sample alike. A
     // tap inside this window opens without re-probing: the sample that just
     // lit the card green is the proof, and asking again only makes the card
@@ -307,7 +313,10 @@ fun EnginesScreen(
                     due.map { engine ->
                         async {
                             val health = engines.health(engine.url)
-                            live[engine.id] = health != null
+                            val isOnline = health != null
+                            live[engine.id] = isOnline
+                            savedStatuses[engine.id] = isOnline
+                            settings.saveEngineStatus(engine.id, isOnline)
                             if (health != null) {
                                 readings.record(engine.id, health)
                                 probedOkAt[engine.id] = System.currentTimeMillis()
@@ -436,7 +445,7 @@ fun EnginesScreen(
                 ),
             ) {
                 item(key = "screen-head") {
-                    val onlineCount = snapshot.engines.count { engine -> cardOnline(live = live[engine.id], everProbedOk = everProbedOk(probedOkAt.containsKey(engine.id), windows[engine.id]), misses = misses[engine.id] ?: 0, leaseOnline = engine.online) }
+                    val onlineCount = snapshot.engines.count { engine -> cardOnline(live = live[engine.id], everProbedOk = everProbedOk(probedOkAt.containsKey(engine.id), windows[engine.id]), misses = misses[engine.id] ?: 0, leaseOnline = savedStatuses[engine.id] ?: false) }
                 ScreenHeader(
                     title = "Engines",
                     meta = if (onlineCount > 0) "$onlineCount online" else "${snapshot.engines.size} engines",
@@ -478,11 +487,14 @@ fun EnginesScreen(
                                 windows[engine.id],
                             ),
                             misses = misses[engine.id] ?: 0,
-                            leaseOnline = engine.online,
+                            leaseOnline = savedStatuses[engine.id] ?: false,
                         ),
                         busy = message.value == engine.id,
                         readings = windows[engine.id],
                         direct = engine.id == snapshot.activeId && directNow.isNotEmpty(),
+                        updateStatus = updateProgress[engine.id]?.label,
+                        updateProgress = updateProgress[engine.id]?.progress,
+                        statusLabel = if (live[engine.id] == null && engine.id !in savedStatuses) "checking" else null,
                         onOpen = { pane ->
                             // A health answer from the last few seconds already
                             // proved this engine answers, so the tap can open
@@ -503,6 +515,8 @@ fun EnginesScreen(
                                     val probe = engines.probe(engine.url)
                                     message.value = ""
                                     if (probe.ok) {
+                            savedStatuses[engine.id] = true
+                            settings.saveEngineStatus(engine.id, true)
                                         probedOkAt[engine.id] = System.currentTimeMillis()
                                         misses.remove(engine.id)
                                         engines.select(engine.id)
@@ -547,7 +561,14 @@ fun EnginesScreen(
                 menuNote.value = ""
                 scope.launch {
                     engines.select(engine.id)
-                    menuNote.value = history.requestUpdate().headline()
+                    updateProgress[engine.id] = EngineUpdateProgress.Checking
+                                    val answer = history.requestUpdate()
+                                    updateProgress[engine.id] = when (answer) {
+                                        is EngineUpdateAnswer.Current -> EngineUpdateProgress.Updated
+                                        is EngineUpdateAnswer.Queued -> EngineUpdateProgress.Restarting
+                                        is EngineUpdateAnswer.Failed -> EngineUpdateProgress.Failed(answer.reason)
+                                    }
+                                    menuNote.value = answer.headline()
                     menuWorking.value = ""
                 }
             },
@@ -758,6 +779,9 @@ internal fun EngineCard(
     onMore: () -> Unit,
     readings: EngineReadings? = null,
     direct: Boolean = false,
+    updateStatus: String? = null,
+    updateProgress: Float? = null,
+    statusLabel: String? = null,
 ) {
     val offline = !online
     Column(
@@ -812,6 +836,7 @@ internal fun EngineCard(
                     // beside a red dot is two answers in one row, and the one a
                     // reader believes is the words.
                     if (busy) "checking…"
+                    else if (statusLabel != null) statusLabel
                     else if (offline) "offline"
                     else if (engine.subtitle.isNotBlank()) "online · ${engine.subtitle}"
                     else "online",
@@ -827,6 +852,28 @@ internal fun EngineCard(
             Modifier.fillMaxWidth().padding(top = Space.s2, bottom = Space.s2)
                 .height(1.dp).background(MaterialTheme.aixodia.line),
         )
+
+        if (updateStatus != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(bottom = Space.s2),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                LinearProgressIndicator(
+                    progress = { (updateProgress ?: 0f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = if (updateStatus.startsWith("Failed")) MaterialTheme.aixodia.offline else MaterialTheme.aixodia.online,
+                    trackColor = MaterialTheme.aixodia.line,
+                )
+                Text(
+                    text = updateStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (updateStatus.startsWith("Failed")) MaterialTheme.aixodia.offline else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
 
         // Band two — three readings, held apart by hairlines the way the
         // console separates its columns. Each one is the value the engine last
@@ -979,10 +1026,25 @@ internal fun RowScope.MetricCell(
  * line and not a cliff. A single sample is a level line, and nothing sampled is no
  * line at all.
  */
+private fun smoothSparklineSeries(series: List<Double>, maxPoints: Int = 24, alpha: Float = 0.35f): List<Double> {
+    if (series.size <= 2) return series
+    val smoothed = ArrayList<Double>(series.size)
+    var ema = series.first()
+    smoothed.add(ema)
+    for (i in 1 until series.size) {
+        ema = alpha * series[i] + (1f - alpha) * ema
+        smoothed.add(ema)
+    }
+    if (smoothed.size <= maxPoints) return smoothed
+    val step = (smoothed.size - 1).toDouble() / (maxPoints - 1).toDouble()
+    return List(maxPoints) { idx -> smoothed[(idx * step).toInt().coerceIn(0, smoothed.lastIndex)] }
+}
+
 @Composable
 private fun Sparkline(series: List<Double>, ceiling: Double, modifier: Modifier) {
     val ink = MaterialTheme.colorScheme.primary
-    val geometry = MetricShape.points(series, ceiling)
+    val smoothedSeries = smoothSparklineSeries(series)
+    val geometry = MetricShape.points(smoothedSeries, ceiling)
     Canvas(modifier) {
         if (geometry.size < 2) return@Canvas
         fun x(point: Pair<Double, Double>): Float = (point.first / 100.0 * size.width).toFloat()
@@ -990,7 +1052,17 @@ private fun Sparkline(series: List<Double>, ceiling: Double, modifier: Modifier)
 
         val line = Path()
         geometry.forEachIndexed { index, point ->
-            if (index == 0) line.moveTo(x(point), y(point)) else line.lineTo(x(point), y(point))
+            val px = x(point)
+            val py = y(point)
+            if (index == 0) {
+                line.moveTo(px, py)
+            } else {
+                val prev = geometry[index - 1]
+                val prevX = x(prev)
+                val prevY = y(prev)
+                val midX = (prevX + px) / 2f
+                line.cubicTo(midX, prevY, midX, py, px, py)
+            }
         }
         // The area stops at the chart's own floor, not at the cell's edge, so the
         // line keeps the margins the geometry gave it.
