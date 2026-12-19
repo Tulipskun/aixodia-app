@@ -54,7 +54,7 @@ import com.tulipskun.aixodia.data.remote.ScreenSocket
  * to bring the keyboard back.
  */
 @Composable
-fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true) {
+fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true, showShortcutRow: Boolean = true) {
     var compose by remember { mutableStateOf("") }
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
@@ -165,30 +165,32 @@ fun KeyboardBar(socket: ScreenSocket, ask: Int = 0, autoFocus: Boolean = true) {
             Key("↵", on = false) { enter() }
         }
 
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Modifier.width(1.dp)
-            Key("⌫", on = false) { send(ScreenKeys.BackSpace) }
-            Key("Del", on = false) { send(ScreenKeys.Delete) }
-            Key("Esc", on = false) { send("Escape") }
-            Key("Tab", on = false) { send("Tab") }
-            Key("Ctrl", on = ctrl) { ctrl = !ctrl }
-            Key("Alt", on = alt) { alt = !alt }
-            Key("←", on = false) { send(ScreenKeys.Left) }
-            Key("↑", on = false) { send(ScreenKeys.Up) }
-            Key("↓", on = false) { send(ScreenKeys.Down) }
-            Key("→", on = false) { send(ScreenKeys.Right) }
-            Key("Home", on = false) { send(ScreenKeys.Home) }
-            Key("End", on = false) { send(ScreenKeys.End) }
-            Key("PgUp", on = false) { send("Prior") }
-            Key("PgDn", on = false) { send("Next") }
-            listOf("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12")
-                .forEach { name -> Key(name, on = false) { send(name) } }
+        if (showShortcutRow) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Modifier.width(1.dp)
+                Key("⌫", on = false) { send(ScreenKeys.BackSpace) }
+                Key("Del", on = false) { send(ScreenKeys.Delete) }
+                Key("Esc", on = false) { send("Escape") }
+                Key("Tab", on = false) { send("Tab") }
+                Key("Ctrl", on = ctrl) { ctrl = !ctrl }
+                Key("Alt", on = alt) { alt = !alt }
+                Key("←", on = false) { send(ScreenKeys.Left) }
+                Key("↑", on = false) { send(ScreenKeys.Up) }
+                Key("↓", on = false) { send(ScreenKeys.Down) }
+                Key("→", on = false) { send(ScreenKeys.Right) }
+                Key("Home", on = false) { send(ScreenKeys.Home) }
+                Key("End", on = false) { send(ScreenKeys.End) }
+                Key("PgUp", on = false) { send("Prior") }
+                Key("PgDn", on = false) { send("Next") }
+                listOf("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12")
+                    .forEach { name -> Key(name, on = false) { send(name) } }
+            }
         }
     }
 }

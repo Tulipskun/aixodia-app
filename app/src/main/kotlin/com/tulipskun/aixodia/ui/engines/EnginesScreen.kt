@@ -884,8 +884,8 @@ internal fun EngineCard(
             horizontalArrangement = Arrangement.spacedBy(Space.s2),
         ) {
             EngineAction(Icons.Default.Terminal, "Terminal", offline || busy) { onOpen(Place.Terminal) }
-            EngineAction(Icons.Default.Monitor, "Screen", offline || busy) { onOpen(Place.Screen) }
             EngineAction(Icons.Default.Folder, "Files", offline || busy) { onOpen(Place.Files) }
+            EngineAction(Icons.Default.Monitor, "Screen", offline || busy) { onOpen(Place.Screen) }
             // More stays reachable when the machine is not: a dead engine is the
             // one a person most needs to rename or to delete, and both of those
             // are the gateway's writes, not the machine's. The three panes above

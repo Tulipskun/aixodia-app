@@ -45,6 +45,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -576,7 +579,7 @@ private fun ScreenBottomControls(
     val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-        Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(96.dp), verticalAlignment = Alignment.CenterVertically) {
             MouseClickCell(label = "Left click", modifier = Modifier.weight(1.6f), onDown = onLeftDown, onUp = onLeftUp)
             VerticalDivider(thickness = 0.5.dp, color = dividerColor)
             ScrollStripCell(modifier = Modifier.weight(0.55f), onScroll = onScroll)
@@ -584,7 +587,7 @@ private fun ScreenBottomControls(
             MouseClickCell(label = "Right click", modifier = Modifier.weight(1.6f), onDown = onRightDown, onUp = onRightUp)
         }
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
-        KeyboardBar(socket = socket, autoFocus = false)
+        KeyboardBar(socket = socket, autoFocus = false, showShortcutRow = false)
     }
 }
 
@@ -603,6 +606,12 @@ private fun MouseClickCell(label: String, modifier: Modifier = Modifier, onDown:
 @Composable
 private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Unit) {
     var dragging by remember { mutableStateOf(false) }
+    var wheelOffsetPx by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val stepPx = with(density) { 10.dp.toPx() }
+    val ribWidthPx = with(density) { 16.dp.toPx() }
+    val ribStrokePx = with(density) { 1.5.dp.toPx() }
+    val ribColor = if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
     Row(
         modifier.semantics { contentDescription = "Scroll" }.fillMaxHeight().background(if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent).pointerInput(Unit) {
             var acc = 0f
@@ -611,6 +620,7 @@ private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Un
                 onDragEnd = { dragging = false; acc = 0f },
                 onDragCancel = { dragging = false; acc = 0f },
             ) { _, dragAmount ->
+                wheelOffsetPx = ((wheelOffsetPx + dragAmount) % stepPx + stepPx) % stepPx
                 acc += dragAmount
                 val step = 42f
                 val notches = (acc / step).toInt()
@@ -623,13 +633,24 @@ private fun ScrollStripCell(modifier: Modifier = Modifier, onScroll: (Int) -> Un
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Column(
-            modifier = Modifier.width(12.dp).height(26.dp).clip(MaterialTheme.shapes.small).border(1.dp, if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small),
-            verticalArrangement = Arrangement.SpaceEvenly,
-            horizontalAlignment = Alignment.CenterHorizontally,
+        Canvas(
+            modifier = Modifier
+                .width(24.dp)
+                .fillMaxHeight()
+                .padding(vertical = 8.dp)
+                .clipToBounds(),
         ) {
-            repeat(3) {
-                Box(Modifier.width(6.dp).height(1.dp).background(if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)))
+            val cx = size.width / 2f
+            val hw = ribWidthPx / 2f
+            var y = wheelOffsetPx - stepPx
+            while (y <= size.height + stepPx) {
+                drawLine(
+                    color = ribColor,
+                    start = Offset(cx - hw, y),
+                    end = Offset(cx + hw, y),
+                    strokeWidth = ribStrokePx,
+                )
+                y += stepPx
             }
         }
     }
