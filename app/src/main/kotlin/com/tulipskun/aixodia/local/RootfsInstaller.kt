@@ -1,24 +1,22 @@
 package com.tulipskun.aixodia.local
 
 import android.content.Context
-import android.net.Uri
+import android.system.Os
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
 import java.util.zip.GZIPInputStream
 
 object RootfsInstaller {
-    fun importFromUri(context: Context, uri: Uri, onProgress: (String) -> Unit): Result<Int> = runCatching {
+    const val ASSET_NAME = "debian13-arm64.tar.gz"
+
+    fun hasBundledAsset(context: Context): Boolean =
+        runCatching { context.assets.open(ASSET_NAME).close(); true }.getOrDefault(false)
+
+    fun extractFromAssets(context: Context, onProgress: (String) -> Unit): Result<Int> = runCatching {
         val dest = LocalRuntime.rootfsDir(context)
-        val input = context.contentResolver.openInputStream(uri)
-            ?: error("Could not open selected archive")
-        input.use { raw ->
-            val buf = BufferedInputStream(raw, 64 * 1024)
-            buf.mark(4)
-            val b0 = buf.read(); val b1 = buf.read()
-            buf.reset()
-            val stream: InputStream = if (b0 == 0x1F && b1 == 0x8B) GZIPInputStream(buf) else buf
-            extractTar(stream, dest, onProgress)
+        context.assets.open(ASSET_NAME).use { raw ->
+            extractTar(GZIPInputStream(BufferedInputStream(raw, 64 * 1024)), dest, onProgress)
         }
     }
 
@@ -34,10 +32,17 @@ object RootfsInstaller {
             val clean = (if (prefix.isNotEmpty()) "$prefix/$name" else name).removePrefix("./").trimStart('/')
             val size = cstr(header, 124, 12).trim().toLongOrNull(8) ?: 0L
             val type = header[156].toInt().toChar()
+            val linkTarget = cstr(header, 157, 100)
             if (clean.isNotEmpty() && !clean.split('/').contains("..")) {
                 val outFile = File(dest, clean)
                 when (type) {
                     '5' -> outFile.mkdirs()
+                    '2' -> {
+                        outFile.parentFile?.mkdirs()
+                        if (outFile.exists()) outFile.delete()
+                        runCatching { Os.symlink(linkTarget, outFile.absolutePath) }
+                        count++
+                    }
                     '0', '\u0000' -> {
                         outFile.parentFile?.mkdirs()
                         outFile.outputStream().use { out ->
@@ -50,7 +55,7 @@ object RootfsInstaller {
                         }
                         val mode = cstr(header, 100, 8).trim().toLongOrNull(8) ?: 0L
                         outFile.setExecutable((mode and 0b001_001_001L) != 0L, false)
-                        if (++count % 250 == 0) onProgress("Extracted $count files...")
+                        if (++count % 400 == 0) onProgress("Extracted $count entries...")
                     }
                     else -> skipBytes(input, size)
                 }

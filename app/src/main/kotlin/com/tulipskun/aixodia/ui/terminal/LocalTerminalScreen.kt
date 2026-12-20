@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +62,23 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     }
 
 
+
+    LaunchedEffect(Unit) {
+        if (!installed && RootfsInstaller.hasBundledAsset(context)) {
+            running = true
+            output = "Setting up Debian 13 arm64...\n"
+            val res = withContext(Dispatchers.IO) {
+                RootfsInstaller.extractFromAssets(context) { msg -> output += "$msg\n" }
+            }
+            res.onSuccess { n ->
+                installed = LocalRuntime.isInstalled(context)
+                output += "Ready ($n entries).\n"
+            }.onFailure { err ->
+                output += "[setup error] ${err.message}\n"
+            }
+            running = false
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
