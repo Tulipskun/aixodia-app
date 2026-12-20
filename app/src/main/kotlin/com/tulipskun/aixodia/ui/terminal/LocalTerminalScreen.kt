@@ -66,6 +66,32 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
 
 
 
+    suspend fun runShell() {
+        if (running || !installed) return
+        running = true
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    LocalRuntime.ensureLoaded().getOrThrow()
+                    val handle = LocalRuntime.nativeCreate(rootfs.absolutePath)
+                    try {
+                        val code = LocalRuntime.nativeRunElf(handle, "/bin/sh", 200_000)
+                        val bytes = LocalRuntime.nativeDrainStdout(handle)
+                        val body = bytes.toString(Charsets.UTF_8)
+                        buildString {
+                            if (body.isNotEmpty()) append(body)
+                            append("\n[exit $code]\n")
+                        }
+                    } finally {
+                        LocalRuntime.nativeDestroy(handle)
+                    }
+                }.getOrElse { err ->
+                    "[error] ${err::class.simpleName}: ${err.message}\n"
+                }
+            }
+            output += text
+            running = false
+        }
+
     LaunchedEffect(Unit) {
         if (!installed && RootfsInstaller.hasBundledAsset(context)) {
             running = true
@@ -82,6 +108,9 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             running = false
         } else if (!installed) {
             output += "Bundled asset not found in APK: ${RootfsInstaller.ASSET_NAME}\n"
+        }
+        if (installed) {
+            runShell()
         }
     }
 
@@ -128,33 +157,8 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                     Button(
                         enabled = !running && installed,
                         shape = MaterialTheme.shapes.small,
-                        onClick = {
-                            running = true
-                            scope.launch {
-                                val text = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        LocalRuntime.ensureLoaded().getOrThrow()
-                                        val handle = LocalRuntime.nativeCreate(rootfs.absolutePath)
-                                        try {
-                                            val code = LocalRuntime.nativeRunElf(handle, "/bin/sh", 200_000)
-                                            val bytes = LocalRuntime.nativeDrainStdout(handle)
-                                            val body = bytes.toString(Charsets.UTF_8)
-                                            buildString {
-                                                if (body.isNotEmpty()) append(body)
-                                                append("\n[exit $code]\n")
-                                            }
-                                        } finally {
-                                            LocalRuntime.nativeDestroy(handle)
-                                        }
-                                    }.getOrElse { err ->
-                                        "[error] ${err::class.simpleName}: ${err.message}\n"
-                                    }
-                                }
-                                output += text
-                                running = false
-                            }
-                        },
-                    ) {
+                        onClick = { scope.launch { runShell() } },
+                ) {
                         Text(if (running) "Running..." else "Run /bin/sh")
                     }
                     OutlinedButton(
