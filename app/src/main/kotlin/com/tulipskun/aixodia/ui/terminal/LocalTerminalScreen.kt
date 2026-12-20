@@ -34,7 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import com.tulipskun.aixodia.local.LocalRuntime
+import com.tulipskun.aixodia.local.RootfsInstaller
 import com.tulipskun.aixodia.ui.theme.Space
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -46,9 +49,24 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val rootfs = remember(context) { LocalRuntime.rootfsDir(context) }
-    val installed = remember(context) { LocalRuntime.isInstalled(context) }
+    var installed by remember(context) { mutableStateOf(LocalRuntime.isInstalled(context)) }
     val libStatus = remember { LocalRuntime.ensureLoaded() }
     var running by remember { mutableStateOf(false) }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        running = true
+        output += "Importing archive...\n"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                RootfsInstaller.importFromUri(context, uri) { msg -> output += "$msg\n" }
+            }
+            res.onSuccess { n ->
+                installed = LocalRuntime.isInstalled(context)
+                output += "Imported $n files.\n"
+            }.onFailure { err -> output += "[import error] ${err.message}\n" }
+            running = false
+        }
+    }
     var output by remember {
         mutableStateOf(
             if (installed) {
@@ -99,7 +117,13 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                     fontFamily = FontFamily.Monospace,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s2)) {
-                    Button(
+                    if (!installed) {
+                        Button(
+                            enabled = !running,
+                            shape = MaterialTheme.shapes.small,
+                            onClick = { importLauncher.launch(arrayOf("*/*")) },
+                        ) { Text(if (running) "Installing..." else "Install (.tar.gz)") }
+                    } else Button(
                         enabled = !running,
                         shape = MaterialTheme.shapes.small,
                         onClick = {
