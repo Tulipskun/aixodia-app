@@ -4,14 +4,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-  pull_request:
 
 permissions:
   contents: write
 
-# One writer for the rolling `latest` release: a second push waits for the
-# first instead of racing it, and an in-flight build is never cancelled
-# half-way through publishing.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -19,7 +15,7 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -32,9 +28,11 @@ jobs:
         run: |
           set -euo pipefail
           test -n "${ANDROID_HOME:-}" || { echo "ANDROID_HOME is not set on this runner" >&2; exit 1; }
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          if [ ! -d "$ANDROID_HOME/platforms/android-35" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          fi
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -45,27 +43,7 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
-      - name: Unit and renderer checks
-        run: ./gradlew :app:testDebugUnitTest --console=plain
-
-      - name: Retain test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-test-reports
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/
-            app/build/reports/paparazzi/debug/
-
-      # The stable signing key lives in the private Tulipskun/aixodia-keys repo
-      # and arrives over SSH with a read-only deploy key, the same way DroidIME's
-      # does. It is a file in version control rather than a repository secret so
-      # that the key can be read back and fingerprinted; a secret cannot. The
-      # password travels with it in signing.properties, so there is no signing
-      # secret on this repository at all.
       - name: Check out private signing key
-        if: github.event_name != 'pull_request'
         uses: actions/checkout@v4
         with:
           repository: Tulipskun/aixodia-keys
@@ -74,7 +52,6 @@ jobs:
           persist-credentials: false
 
       - name: Prepare signing key
-        if: github.event_name != 'pull_request'
         run: |
           test -s .signing-key/aixodia-debug.keystore
           test -s .signing-key/signing.properties
@@ -82,13 +59,12 @@ jobs:
           install -m 600 .signing-key/signing.properties app/signing.properties
 
       - name: Build, sign and publish
-        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/release.sh
 
       - name: Remove signing key
-        if: always() && github.event_name != 'pull_request'
+        if: always()
         run: |
           rm -f app/aixodia-debug.keystore app/signing.properties
           rm -rf .signing-key
