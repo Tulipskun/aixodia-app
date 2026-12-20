@@ -3,13 +3,23 @@ package com.tulipskun.aixodia.local
 import android.content.Context
 import java.io.File
 
-/**
- * Clean-room in-process ARM64 Linux runtime backed by libaixodia_runtime.so.
- * Targets Debian 13 (trixie) arm64 rootfs inside the app's private storage.
- */
 object LocalRuntime {
-    init {
-        System.loadLibrary("aixodia_runtime")
+    @Volatile
+    private var loadError: Throwable? = null
+    @Volatile
+    private var loaded: Boolean = false
+
+    fun ensureLoaded(): Result<Unit> {
+        if (loaded) return Result.success(Unit)
+        loadError?.let { return Result.failure(it) }
+        return synchronized(this) {
+            if (loaded) return@synchronized Result.success(Unit)
+            loadError?.let { return@synchronized Result.failure(it) }
+            runCatching {
+                System.loadLibrary("aixodia_runtime")
+                loaded = true
+            }.onFailure { loadError = it }
+        }
     }
 
     external fun nativeCreate(rootfsPath: String): Long

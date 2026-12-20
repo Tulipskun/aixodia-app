@@ -47,13 +47,14 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val rootfs = remember(context) { LocalRuntime.rootfsDir(context) }
     val installed = remember(context) { LocalRuntime.isInstalled(context) }
+    val libStatus = remember { LocalRuntime.ensureLoaded() }
     var running by remember { mutableStateOf(false) }
     var output by remember {
         mutableStateOf(
             if (installed) {
                 "Debian 13 (trixie) arm64 rootfs detected.\nPath: ${rootfs.absolutePath}\n"
             } else {
-                "Debian 13 (trixie) arm64 rootfs not installed yet.\nExpected path: ${rootfs.absolutePath}\n"
+                "Rootfs not installed.\nPath: ${rootfs.absolutePath}\n" + (libStatus.exceptionOrNull()?.let { "Runtime error: ${it::class.simpleName}: ${it.message}\n" } ?: "")
             },
         )
     }
@@ -65,7 +66,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                title = { Text("Local terminal", style = MaterialTheme.typography.titleMedium) },
+                title = { Text("Debian 13", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -106,6 +107,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                             scope.launch {
                                 val text = withContext(Dispatchers.IO) {
                                     runCatching {
+                                        LocalRuntime.ensureLoaded().getOrThrow()
                                         val handle = LocalRuntime.nativeCreate(rootfs.absolutePath)
                                         try {
                                             val code = LocalRuntime.nativeRunElf(handle, "/bin/sh", 200_000)

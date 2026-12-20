@@ -406,7 +406,7 @@ fun EnginesScreen(
                     )
                     DrawerNavRow(
                         icon = Icons.Default.Terminal,
-                        label = "Local terminal",
+                        label = "Debian 13",
                         current = false,
                         onClick = { scope.launch { drawer.close() }; onOpenLocal() },
                     )
