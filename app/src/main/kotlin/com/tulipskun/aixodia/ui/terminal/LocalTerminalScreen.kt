@@ -52,6 +52,17 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     var installed by remember(context) { mutableStateOf(LocalRuntime.isInstalled(context)) }
     val libStatus = remember { LocalRuntime.ensureLoaded() }
     var running by remember { mutableStateOf(false) }
+    var output by remember {
+        mutableStateOf(
+            if (installed) {
+                "Debian 13 (trixie) arm64 rootfs detected.\nPath: ${rootfs.absolutePath}\n"
+            } else {
+                "Rootfs not installed.\nPath: ${rootfs.absolutePath}\n" + (libStatus.exceptionOrNull()?.let { "Runtime error: ${it::class.simpleName}: ${it.message}\n" } ?: "")
+            },
+        )
+    }
+
+
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         running = true
@@ -66,15 +77,6 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             }.onFailure { err -> output += "[import error] ${err.message}\n" }
             running = false
         }
-    }
-    var output by remember {
-        mutableStateOf(
-            if (installed) {
-                "Debian 13 (trixie) arm64 rootfs detected.\nPath: ${rootfs.absolutePath}\n"
-            } else {
-                "Rootfs not installed.\nPath: ${rootfs.absolutePath}\n" + (libStatus.exceptionOrNull()?.let { "Runtime error: ${it::class.simpleName}: ${it.message}\n" } ?: "")
-            },
-        )
     }
 
     Scaffold(
