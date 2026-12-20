@@ -31,6 +31,7 @@ import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.screen.ScreenHost
 import com.tulipskun.aixodia.ui.settings.SettingsScreen
+import com.tulipskun.aixodia.ui.terminal.LocalTerminalScreen
 import com.tulipskun.aixodia.ui.terminal.TerminalHost
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import kotlinx.coroutines.flow.first
@@ -92,7 +93,7 @@ class MainActivity : ComponentActivity() {
                     // a session, because they all dial the engine.
                     if (!resolved) {
                         Box(Modifier.fillMaxSize()) {}
-                    } else if (!signedIn && nav.current != Place.Settings) {
+                    } else if (!signedIn && nav.current != Place.Settings && nav.current != Place.LocalTerminal) {
                         LoginScreen(
                             onSignedIn = { c.chat.reconnect() },
                             onOpenSettings = { nav.open(Place.Settings) },
@@ -132,7 +133,10 @@ class MainActivity : ComponentActivity() {
                             clientToken = c.clientToken,
                             onBack = { nav.back() },
                         )
-                        Place.Settings -> SettingsScreen(
+                        Place.LocalTerminal -> LocalTerminalScreen(
+                        onBack = { nav.back() },
+                    )
+                    Place.Settings -> SettingsScreen(
                             settings = c.settings,
                             history = c.historyApi,
                             socket = c.chat,

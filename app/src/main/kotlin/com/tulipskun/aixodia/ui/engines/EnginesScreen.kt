@@ -174,6 +174,7 @@ fun EnginesScreen(
     history: HistoryApi,
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenLocal: () -> Unit = {},
     onRefresh: () -> Unit,
     directChannels: StateFlow<Set<String>>,
 ) {
@@ -402,6 +403,12 @@ fun EnginesScreen(
                         label = "Engines",
                         current = true,
                         onClick = { scope.launch { drawer.close() } },
+                    )
+                    DrawerNavRow(
+                        icon = Icons.Default.Terminal,
+                        label = "Local terminal",
+                        current = false,
+                        onClick = { scope.launch { drawer.close() }; onOpenLocal() },
                     )
                     Spacer(Modifier.weight(1f))
                     HorizontalDivider(
