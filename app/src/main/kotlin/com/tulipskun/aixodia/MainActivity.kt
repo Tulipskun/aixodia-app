@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
+                            onOpenLocal = { nav.open(Place.LocalTerminal) },
                             onRefresh = c.discovery::refreshNow,
                             directChannels = c.room.directChannels,
                         )

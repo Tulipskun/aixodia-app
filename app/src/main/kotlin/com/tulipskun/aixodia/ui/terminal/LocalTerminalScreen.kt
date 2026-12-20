@@ -66,7 +66,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                title = { Text("Debian 13", style = MaterialTheme.typography.titleMedium) },
+                title = { Text("Terminal", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
