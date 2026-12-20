@@ -9,14 +9,32 @@ import java.util.zip.GZIPInputStream
 
 object RootfsInstaller {
     const val ASSET_NAME = "debian13-arm64.tar.gz"
+    const val ASSET_NAME_TAR = "debian13-arm64.tar"
+
+    private fun openBundledAsset(context: Context): Pair<String, InputStream>? {
+        for (name in listOf(ASSET_NAME, ASSET_NAME_TAR)) {
+            val stream = runCatching { context.assets.open(name) }.getOrNull()
+            if (stream != null) return name to stream
+        }
+        return null
+    }
 
     fun hasBundledAsset(context: Context): Boolean =
-        runCatching { context.assets.open(ASSET_NAME).close(); true }.getOrDefault(false)
+        openBundledAsset(context)?.let { (_, stream) ->
+            runCatching { stream.close() }
+            true
+        } ?: false
 
     fun extractFromAssets(context: Context, onProgress: (String) -> Unit): Result<Int> = runCatching {
         val dest = LocalRuntime.rootfsDir(context)
-        context.assets.open(ASSET_NAME).use { raw ->
-            extractTar(GZIPInputStream(BufferedInputStream(raw, 64 * 1024)), dest, onProgress)
+        val (name, raw) = openBundledAsset(context)
+            ?: error("Bundled rootfs asset not found ($ASSET_NAME or $ASSET_NAME_TAR)")
+        raw.use {
+            val buffered = BufferedInputStream(it, 64 * 1024)
+            val input = if (name.endsWith(".gz")) GZIPInputStream(buffered) else buffered
+            input.use { stream ->
+                extractTar(stream, dest, onProgress)
+            }
         }
     }
 
@@ -37,14 +55,27 @@ object RootfsInstaller {
                 val outFile = File(dest, clean)
                 when (type) {
                     '5' -> outFile.mkdirs()
+                    '1' -> {
+                        val linkClean = linkTarget.removePrefix("./").trimStart('/')
+                        if (linkClean.isNotEmpty() && !linkClean.split('/').contains("..")) {
+                            val srcFile = File(dest, linkClean)
+                            outFile.parentFile?.mkdirs()
+                            outFile.delete()
+                            if (srcFile.exists()) {
+                                runCatching { Os.link(srcFile.absolutePath, outFile.absolutePath) }.onFailure { srcFile.copyTo(outFile, overwrite = true) }
+                                count++
+                            }
+                        }
+                    }
                     '2' -> {
                         outFile.parentFile?.mkdirs()
-                        if (outFile.exists()) outFile.delete()
+                        outFile.delete()
                         runCatching { Os.symlink(linkTarget, outFile.absolutePath) }
                         count++
                     }
                     '0', '\u0000' -> {
                         outFile.parentFile?.mkdirs()
+                outFile.delete()
                         outFile.outputStream().use { out ->
                             var rem = size
                             while (rem > 0) {

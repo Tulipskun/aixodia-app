@@ -1,5 +1,8 @@
 package com.tulipskun.aixodia.ui.terminal
 
+import android.os.Handler
+import android.os.Looper
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -68,7 +71,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             running = true
             output = "Setting up Debian 13 arm64...\n"
             val res = withContext(Dispatchers.IO) {
-                RootfsInstaller.extractFromAssets(context) { msg -> output += "$msg\n" }
+                RootfsInstaller.extractFromAssets(context) { msg -> Handler(Looper.getMainLooper()).post { output += "$msg\n" } }
             }
             res.onSuccess { n ->
                 installed = LocalRuntime.isInstalled(context)
@@ -77,6 +80,8 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 output += "[setup error] ${err.message}\n"
             }
             running = false
+        } else if (!installed) {
+            output += "Bundled asset not found in APK: ${RootfsInstaller.ASSET_NAME}\n"
         }
     }
 
@@ -121,7 +126,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s2)) {
                     Button(
-                        enabled = !running,
+                        enabled = !running && installed,
                         shape = MaterialTheme.shapes.small,
                         onClick = {
                             running = true
