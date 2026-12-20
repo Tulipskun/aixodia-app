@@ -91,7 +91,7 @@ object WcWidth {
         0x20000..0x2FFFD, 0x30000..0x3FFFD,
     )
 
-    private inline fun inRanges(cp: Int, vararg ranges: IntRange): Boolean {
+    private fun inRanges(cp: Int, vararg ranges: IntRange): Boolean {
         for (r in ranges) {
             if (cp < r.first) return false
             if (cp <= r.last) return true
