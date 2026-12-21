@@ -42,7 +42,9 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                     scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
                 }
             }
-            override fun onScreenChanged() { terminalView?.postInvalidate() }
+            override fun onScreenChanged() {
+                terminalView?.post { terminalView?.onContentChanged() }
+            }
             override fun onTitleChanged(title: String) {}
             override fun onClipboard(text: String) {}
         }
@@ -52,7 +54,10 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
 
     suspend fun writeLine(text: String) {
         val formatted = text.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
-        withContext(Dispatchers.Main) { emulator.write(formatted.toByteArray(Charsets.UTF_8)) }
+        withContext(Dispatchers.Main) {
+            emulator.write(formatted.toByteArray(Charsets.UTF_8))
+            terminalView?.onContentChanged()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -84,7 +89,10 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             LocalRuntime.nativeRunElf(h, "/bin/sh", 200_000)
             val stdout = LocalRuntime.nativeDrainStdout(h)
             if (stdout.isNotEmpty()) {
-                withContext(Dispatchers.Main) { emulator.write(stdout) }
+                withContext(Dispatchers.Main) {
+                    emulator.write(stdout)
+                    terminalView?.onContentChanged()
+                }
             }
         }
     }
@@ -106,20 +114,33 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 TerminalView(ctx).apply {
                     setBackgroundColor(Palette.ink.toArgb())
                     setEmulator(emulator)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
                     inputSink = { bytes ->
                         val h = handle
                         if (h != 0L) {
                             scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
                         }
-                        scope.launch(Dispatchers.Main) { emulator.write(bytes) }
+                        scope.launch(Dispatchers.Main) {
+                            emulator.write(bytes)
+                            terminalView?.onContentChanged()
+                        }
                     }
                     onResize = { cols, rows ->
                         if (emulator.columns != cols || emulator.rows != rows) emulator.resize(cols, rows)
                     }
                     terminalView = this
+                    post {
+                        requestFocus()
+                        redrawAll()
+                        showSoftKeyboard()
+                    }
                 }
             },
-            update = { view -> terminalView = view },
+            update = { view ->
+                terminalView = view
+                if (view.width > 0) view.onContentChanged()
+            },
         )
     }
 }
