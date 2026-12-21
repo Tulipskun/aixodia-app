@@ -1,16 +1,8 @@
 package com.tulipskun.aixodia.ui.terminal
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -43,7 +35,9 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var handle by remember { mutableLongStateOf(0L) }
     var terminalView by remember { mutableStateOf<TerminalView?>(null) }
-    var commandInput by remember { mutableStateOf("") }
+    var ctrlOn by remember { mutableStateOf(false) }
+    var altOn by remember { mutableStateOf(false) }
+    var shiftOn by remember { mutableStateOf(false) }
 
     val output = remember {
         object : TerminalOutput {
@@ -141,7 +135,12 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                     onResize = { cols, rows ->
                         if (emulator.columns != cols || emulator.rows != rows) emulator.resize(cols, rows)
                     }
-                    terminalView = this
+                    onModsConsumed = {
+                            ctrlOn = false
+                            altOn = false
+                            shiftOn = false
+                        }
+                        terminalView = this
                     post {
                         requestFocus()
                         redrawAll()
@@ -154,36 +153,42 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 if (view.width > 0) view.onContentChanged()
             },
         )
-        TextField(
-            value = commandInput,
-            onValueChange = { commandInput = it },
-            modifier = Modifier.fillMaxWidth().background(Color(0xFF161920)),
-            placeholder = { Text("Type command...", color = Color(0xFF8B949E)) },
-            singleLine = true,
-            colors = TextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedContainerColor = Color(0xFF161920),
-                unfocusedContainerColor = Color(0xFF161920),
-                cursorColor = Color.White,
-                focusedIndicatorColor = Color(0xFF30363D),
-                unfocusedIndicatorColor = Color(0xFF30363D)
-            ),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(
-                onSend = {
-                    val cmd = commandInput
-                    val bytes = (cmd + "\n").toByteArray(Charsets.UTF_8)
-                    val echoBytes = (cmd + "\r\n").toByteArray(Charsets.UTF_8)
-                    val h = handle
-                    if (h != 0L) {
-                        scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
-                    }
-                    emulator.write(echoBytes)
-                    terminalView?.onContentChanged()
-                    commandInput = ""
+        TerminalKeys(
+            ctrlOn = ctrlOn,
+            altOn = altOn,
+            shiftOn = shiftOn,
+            onCtrl = {
+                val v = !ctrlOn
+                ctrlOn = v
+                terminalView?.setLatchedMods(v, altOn, shiftOn)
+                terminalView?.showSoftKeyboard()
+            },
+            onAlt = {
+                val v = !altOn
+                altOn = v
+                terminalView?.setLatchedMods(ctrlOn, v, shiftOn)
+                terminalView?.showSoftKeyboard()
+            },
+            onShift = {
+                val v = !shiftOn
+                shiftOn = v
+                terminalView?.setLatchedMods(ctrlOn, altOn, v)
+                terminalView?.showSoftKeyboard()
+            },
+            onKey = { bytes ->
+                val view = terminalView
+                if (view != null) {
+                    view.sendChord(bytes)
+                    view.showSoftKeyboard()
                 }
-            )
+            },
+            onCursor = { final ->
+                val view = terminalView
+                if (view != null) {
+                    view.sendBarCursor(final)
+                    view.showSoftKeyboard()
+                }
+            },
         )
         }
     }
