@@ -11,7 +11,7 @@ fn main() {
     let guest_elf = &args[2];
     let argv: Vec<&str> = args[2..].iter().map(|s| s.as_str()).collect();
     let mut rt = Runtime::new(rootfs);
-    let host_elf = rt.vfs.resolve(guest_elf);
+    let host_elf = rt.proc.vfs.resolve(guest_elf);
     let data = std::fs::read(&host_elf).unwrap_or_else(|e| panic!("read {host_elf:?}: {e}"));
     rt.load_elf(
         &data,
@@ -20,16 +20,16 @@ fn main() {
     )
     .expect("load_elf");
     let res = rt.run(2_000_000);
-    if !rt.vfs.stdout_buf.is_empty() {
-        print!("{}", String::from_utf8_lossy(&rt.vfs.stdout_buf));
+    if !rt.proc.vfs.stdout_buf.is_empty() {
+        print!("{}", String::from_utf8_lossy(&rt.proc.vfs.stdout_buf));
     }
-    if !rt.vfs.stderr_buf.is_empty() {
-        eprint!("{}", String::from_utf8_lossy(&rt.vfs.stderr_buf));
+    if !rt.proc.vfs.stderr_buf.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&rt.proc.vfs.stderr_buf));
     }
     eprintln!(
         "[aixodia-run] result={res:?} pc={:#x} x8(sys)={}",
-        rt.cpu.pc,
-        rt.cpu.rx(8)
+        rt.proc.cpu.pc,
+        rt.proc.cpu.rx(8)
     );
     if let RunResult::Exited(code) = res {
         std::process::exit(code);

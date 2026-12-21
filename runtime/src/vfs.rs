@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::tty::TtyState;
 
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
@@ -18,8 +20,8 @@ pub struct Vfs {
     root: PathBuf,
     fds: BTreeMap<i32, Fd>,
     next_fd: i32,
-    pub stdin_buf: Vec<u8>,
-    pub stdin_pos: usize,
+    pub tty: TtyState,
+    pub pending_signals: VecDeque<i32>,
     pub stdout_buf: Vec<u8>,
     pub stderr_buf: Vec<u8>,
 }
@@ -34,20 +36,55 @@ impl Vfs {
             root,
             fds,
             next_fd: 3,
-            stdin_buf: Vec::new(),
-            stdin_pos: 0,
+            tty: TtyState::new(),
+            pending_signals: VecDeque::new(),
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
         }
     }
 
-    /// Maps a guest absolute path into the host rootfs without allowing `..` escape.
-    pub fn write_stdin(&mut self, data: &[u8]) {
-        if self.stdin_pos > 0 && self.stdin_pos >= self.stdin_buf.len() {
-            self.stdin_buf.clear();
-            self.stdin_pos = 0;
+    /// Feed host input through the tty line discipline; echo lands in
+    /// `stdout_buf` and generated signals queue in `pending_signals`.
+    /// Returns the first generated signal, if any.
+    pub fn write_stdin(&mut self, data: &[u8]) -> Option<i32> {
+        let mut echo = Vec::new();
+        let mut signals = VecDeque::new();
+        self.tty.feed_input(data, &mut echo, &mut signals);
+        self.stdout_buf.extend_from_slice(&echo);
+        let first = signals.front().copied();
+        self.pending_signals.extend(signals);
+        first
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Snapshot for clone/fork: duplicated fd table, independent tty input
+    /// queues (both sides then diverge, as after a real fork).
+    pub fn fork_child(&self) -> Vfs {
+        let mut fds = BTreeMap::new();
+        for (&fd, entry) in &self.fds {
+            let cloned = match entry {
+                Fd::File(f) => match f.try_clone() {
+                    Ok(f2) => Fd::File(f2),
+                    Err(_) => continue,
+                },
+                Fd::Stdin => Fd::Stdin,
+                Fd::Stdout => Fd::Stdout,
+                Fd::Stderr => Fd::Stderr,
+            };
+            fds.insert(fd, cloned);
         }
-        self.stdin_buf.extend_from_slice(data);
+        Vfs {
+            root: self.root.clone(),
+            fds,
+            next_fd: self.next_fd,
+            tty: self.tty.clone(),
+            pending_signals: VecDeque::new(),
+            stdout_buf: Vec::new(),
+            stderr_buf: Vec::new(),
+        }
     }
 
     pub fn resolve(&self, guest_path: &str) -> PathBuf {
@@ -99,13 +136,7 @@ impl Vfs {
 
     pub fn read(&mut self, fd: i32, len: usize) -> Result<Vec<u8>, i64> {
         match self.fds.get_mut(&fd).ok_or(EBADF)? {
-            Fd::Stdin => {
-                let rem = &self.stdin_buf[self.stdin_pos..];
-                let n = rem.len().min(len);
-                let out = rem[..n].to_vec();
-                self.stdin_pos += n;
-                Ok(out)
-            }
+            Fd::Stdin => Ok(self.tty.read(len)),
             Fd::File(f) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|_| EINVAL)?;

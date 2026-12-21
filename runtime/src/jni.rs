@@ -65,8 +65,8 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeDrainStdou
     if h != 0 {
         let rt = unsafe { &*(h as *const Arc<Mutex<Runtime>>) };
         if let Ok(mut g) = rt.lock() {
-            out.append(&mut g.vfs.stdout_buf);
-            out.append(&mut g.vfs.stderr_buf);
+            out.append(&mut g.proc.vfs.stdout_buf);
+            out.append(&mut g.proc.vfs.stderr_buf);
         }
     }
     unsafe { to_jbytes(env, &out) }
@@ -100,7 +100,8 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeRunElf(
             "PATH=/usr/local/bin:/usr/bin:/bin",
         ],
     ) {
-        g.vfs
+        g.proc
+            .vfs
             .stderr_buf
             .extend_from_slice(format!("[aixodia load_elf error] {e:?}\n").as_bytes());
         return -4;
@@ -109,7 +110,8 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeRunElf(
         RunResult::Exited(c) => c,
         RunResult::StepLimit => -5,
         RunResult::Fault(msg) => {
-            g.vfs
+            g.proc
+                .vfs
                 .stderr_buf
                 .extend_from_slice(format!("[aixodia fault] {msg}\n").as_bytes());
             -6
@@ -132,22 +134,74 @@ unsafe fn from_jbytes(env: JEnv, arr: JBytes) -> Vec<u8> {
     get_fn(env, arr, 0, len, out.as_mut_ptr() as *mut i8);
     out
 }
+/// Feed input through the tty line discipline and resume the guest for
+/// `max_steps`. Returns the guest exit code, -5 on step limit, -6 on fault,
+/// mirroring nativeRunElf but without reloading the ELF.
+#[no_mangle]
+pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeRun(
+    _env: JEnv,
+    _: JObj,
+    h: i64,
+    max_steps: i32,
+) -> i32 {
+    if h == 0 {
+        return -1;
+    }
+    let rt = unsafe { &*(h as *const Arc<Mutex<Runtime>>) };
+    let Ok(mut g) = rt.lock() else {
+        return -2;
+    };
+    match g.run(max_steps.max(1) as usize) {
+        RunResult::Exited(c) => c,
+        RunResult::StepLimit => -5,
+        RunResult::Fault(msg) => {
+            g.proc
+                .vfs
+                .stderr_buf
+                .extend_from_slice(format!("[aixodia fault] {msg}\n").as_bytes());
+            -6
+        }
+    }
+}
+
+/// Updates the guest winsize; a change queues SIGWINCH for delivery on the
+/// next nativeRun slice.
+#[no_mangle]
+pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeSetWinsize(
+    _env: JEnv,
+    _: JObj,
+    h: i64,
+    cols: i32,
+    rows: i32,
+) {
+    if h == 0 {
+        return;
+    }
+    let rt = unsafe { &*(h as *const Arc<Mutex<Runtime>>) };
+    if let Ok(mut g) = rt.lock() {
+        g.proc.set_winsize(cols.max(0) as u16, rows.max(0) as u16);
+    }
+}
+
+/// Returns the first signal the line discipline generated (0 = none);
+/// signals stay queued in the runtime and are delivered by nativeRun.
 #[no_mangle]
 pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeWriteStdin(
     env: JEnv,
     _: JObj,
     h: i64,
     data: JBytes,
-) {
+) -> i32 {
     if h == 0 || data.is_null() {
-        return;
+        return 0;
     }
     let bytes = unsafe { from_jbytes(env, data) };
     if bytes.is_empty() {
-        return;
+        return 0;
     }
     let rt = unsafe { &*(h as *const Arc<Mutex<Runtime>>) };
     if let Ok(mut g) = rt.lock() {
-        g.vfs.write_stdin(&bytes);
+        return g.proc.vfs.write_stdin(&bytes).unwrap_or(0) as i32;
     }
+    0
 }

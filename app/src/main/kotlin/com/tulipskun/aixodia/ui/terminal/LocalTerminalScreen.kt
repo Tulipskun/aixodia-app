@@ -58,12 +58,37 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     var shiftOn by remember { mutableStateOf(false) }
     var cmdText by remember { mutableStateOf("") }
 
+    // `pump` needs the emulator and the emulator's output needs `pump`;
+    // the holder breaks the cycle.
+    val emulatorRef = remember { mutableStateOf<TerminalEmulator?>(null) }
+
+    /** Runs the resident guest in slices until it blocks for input or exits, draining output (including tty echo) to the screen. */
+    suspend fun pump(h: Long) {
+        withContext(Dispatchers.IO) {
+            var guard = 0
+            while (guard++ < 200) {
+                val r = LocalRuntime.nativeRun(h, 200_000)
+                val stdout = LocalRuntime.nativeDrainStdout(h)
+                if (stdout.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        emulatorRef.value?.write(normalizeCrlf(stdout))
+                        terminalView?.onContentChanged()
+                    }
+                }
+                if (r != -5) break
+            }
+        }
+    }
+
     val output = remember {
         object : TerminalOutput {
             override fun write(bytes: ByteArray) {
                 val h = handle
                 if (h != 0L) {
-                    scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
+                    scope.launch(Dispatchers.IO) {
+                        LocalRuntime.nativeWriteStdin(h, bytes)
+                        pump(h)
+                    }
                 }
             }
             override fun onScreenChanged() {
@@ -73,8 +98,9 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             override fun onClipboard(text: String) {}
         }
     }
-
-    val emulator = remember { TerminalEmulator(cols = 80, rows = 24, output = output) }
+    val emulator = remember {
+        TerminalEmulator(cols = 80, rows = 24, output = output).also { emulatorRef.value = it }
+    }
 
     suspend fun writeLine(text: String) {
         val formatted = text.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
@@ -110,15 +136,10 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
         }
         handle = h
         withContext(Dispatchers.IO) {
+            LocalRuntime.nativeSetWinsize(h, emulator.columns, emulator.rows)
             LocalRuntime.nativeRunElf(h, "/bin/sh", 200_000)
-            val stdout = LocalRuntime.nativeDrainStdout(h)
-            if (stdout.isNotEmpty()) {
-                withContext(Dispatchers.Main) {
-                    emulator.write(normalizeCrlf(stdout))
-                    terminalView?.onContentChanged()
-                }
-            }
         }
+        pump(h)
     }
 
     DisposableEffect(Unit) {
@@ -144,15 +165,22 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                     inputSink = { bytes ->
                         val h = handle
                         if (h != 0L) {
-                            scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
-                        }
-                        scope.launch(Dispatchers.Main) {
-                            emulator.write(bytes)
-                            terminalView?.onContentChanged()
+                            // No local echo: the guest tty echoes via the
+                            // drained stdout, including in cooked mode.
+                            scope.launch(Dispatchers.IO) {
+                                LocalRuntime.nativeWriteStdin(h, bytes)
+                                pump(h)
+                            }
                         }
                     }
                     onResize = { cols, rows ->
-                        if (emulator.columns != cols || emulator.rows != rows) emulator.resize(cols, rows)
+                        if (emulator.columns != cols || emulator.rows != rows) {
+                            emulator.resize(cols, rows)
+                            val h = handle
+                            if (h != 0L) {
+                                scope.launch(Dispatchers.IO) { LocalRuntime.nativeSetWinsize(h, cols, rows) }
+                            }
+                        }
                     }
                     onModsConsumed = {
                             ctrlOn = false
@@ -213,7 +241,10 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             val h = handle
             if (h != 0L) {
                 val bytes = (cmdText.replace('\n', '\r') + "\n").toByteArray(Charsets.UTF_8)
-                scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
+                scope.launch(Dispatchers.IO) {
+                    LocalRuntime.nativeWriteStdin(h, bytes)
+                    pump(h)
+                }
             }
             cmdText = ""
         }

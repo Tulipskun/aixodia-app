@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+
 use crate::cpu::Cpu;
 use crate::memory::{GuestMemory, Prot};
+use crate::tty::SIGWINCH;
 use crate::vfs::{Vfs, EBADF, EINVAL};
 
 // Linux aarch64 syscall numbers
@@ -48,6 +51,42 @@ pub enum SysOutcome {
     Exit(i32),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SigAction {
+    pub handler: u64, // 0 = SIG_DFL, 1 = SIG_IGN, else guest address
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct SigState {
+    pub handlers: BTreeMap<i32, SigAction>,
+    pub blocked: u64,
+}
+
+impl SigState {
+    pub fn handler_of(&self, sig: i32) -> u64 {
+        self.handlers.get(&sig).map(|a| a.handler).unwrap_or(0)
+    }
+    pub fn is_blocked(&self, sig: i32) -> bool {
+        sig >= 1 && sig <= 64 && (self.blocked >> (sig - 1)) & 1 == 1
+    }
+    /// Kernel sigaction is preserved across exec only for SIG_IGN.
+    pub fn on_exec(&mut self) {
+        self.handlers.retain(|_, a| a.handler == 1);
+    }
+}
+
+// aarch64 asm-generic ioctl requests
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const FIONREAD: u64 = 0x541B;
+
 fn write_uts_field(mem: &mut GuestMemory, base: u64, off: u64, s: &str) {
     let mut field = [0u8; 65];
     let b = s.as_bytes();
@@ -56,7 +95,12 @@ fn write_uts_field(mem: &mut GuestMemory, base: u64, off: u64, s: &str) {
     let _ = mem.write_bytes(base + off, &field);
 }
 
-pub fn dispatch(cpu: &Cpu, mem: &mut GuestMemory, vfs: &mut Vfs) -> SysOutcome {
+pub fn dispatch(
+    cpu: &Cpu,
+    mem: &mut GuestMemory,
+    vfs: &mut Vfs,
+    sigs: &mut SigState,
+) -> SysOutcome {
     let nr = cpu.rx(8);
     let a0 = cpu.rx(0);
     let a1 = cpu.rx(1);
@@ -184,13 +228,110 @@ pub fn dispatch(cpu: &Cpu, mem: &mut GuestMemory, vfs: &mut Vfs) -> SysOutcome {
             let _ = mem.write_u64(a1 + 8, d.subsec_nanos() as u64);
             0
         }
-        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_PRLIMIT64 | SYS_FUTEX => 0,
+        SYS_RT_SIGACTION => {
+            let sig = a0 as i32;
+            if !(1..=64).contains(&sig) {
+                EINVAL
+            } else {
+                let old = sigs.handlers.get(&sig).copied().unwrap_or_default();
+                if a2 != 0 {
+                    let mut buf = [0u8; 40];
+                    buf[0..8].copy_from_slice(&old.handler.to_le_bytes());
+                    buf[8..16].copy_from_slice(&old.flags.to_le_bytes());
+                    buf[16..24].copy_from_slice(&old.restorer.to_le_bytes());
+                    buf[24..32].copy_from_slice(&old.mask.to_le_bytes());
+                    if mem.write_bytes(a2, &buf).is_err() {
+                        return SysOutcome::Continue(EFAULT);
+                    }
+                }
+                if a1 != 0 {
+                    match mem.read_bytes(a1, 32) {
+                        Ok(b) => {
+                            let rd = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+                            sigs.handlers.insert(
+                                sig,
+                                SigAction {
+                                    handler: rd(0),
+                                    flags: rd(8),
+                                    restorer: rd(16),
+                                    mask: rd(24),
+                                },
+                            );
+                        }
+                        Err(_) => return SysOutcome::Continue(EFAULT),
+                    }
+                }
+                0
+            }
+        }
+        SYS_RT_SIGPROCMASK => {
+            let old = sigs.blocked;
+            if a2 != 0 && mem.write_u64(a2, old).is_err() {
+                return SysOutcome::Continue(EFAULT);
+            }
+            let mut new_mask = old;
+            if a1 != 0 {
+                match mem.read_u64(a1) {
+                    Ok(set) => match a0 {
+                        0 => new_mask = old | set,
+                        1 => new_mask = old & !set,
+                        2 => new_mask = set,
+                        _ => return SysOutcome::Continue(EINVAL),
+                    },
+                    Err(_) => return SysOutcome::Continue(EFAULT),
+                }
+            }
+            sigs.blocked = new_mask;
+            0
+        }
+        SYS_PRLIMIT64 | SYS_FUTEX => 0,
         SYS_RSEQ => -38,
         SYS_IOCTL => {
             if !vfs.is_tty(a0 as i32) {
                 ENOTTY
             } else {
-                0
+                match a1 {
+                    TCGETS => {
+                        let buf = vfs.tty.termios_to_bytes();
+                        match mem.write_bytes(a2, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    TCSETS | TCSETSW | TCSETSF => match mem.read_bytes(a2, 60) {
+                        Ok(buf) => {
+                            vfs.tty.termios_from_bytes(&buf);
+                            0
+                        }
+                        Err(_) => EFAULT,
+                    },
+                    TIOCGWINSZ => {
+                        let mut buf = [0u8; 8];
+                        buf[0..2].copy_from_slice(&vfs.tty.winsize_rows.to_le_bytes());
+                        buf[2..4].copy_from_slice(&vfs.tty.winsize_cols.to_le_bytes());
+                        match mem.write_bytes(a2, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    TIOCSWINSZ => match mem.read_bytes(a2, 8) {
+                        Ok(b) => {
+                            vfs.tty.winsize_rows = u16::from_le_bytes([b[0], b[1]]);
+                            vfs.tty.winsize_cols = u16::from_le_bytes([b[2], b[3]]);
+                            vfs.pending_signals.push_back(SIGWINCH);
+                            0
+                        }
+                        Err(_) => EFAULT,
+                    },
+                    FIONREAD => {
+                        let n = vfs.tty.readable_len() as i32;
+                        match mem.write_bytes(a2, &n.to_le_bytes()) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    _ => 0,
+                }
             }
         }
         SYS_BRK => mem.brk(a0) as i64,

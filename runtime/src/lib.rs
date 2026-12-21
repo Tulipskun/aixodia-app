@@ -6,6 +6,7 @@ pub mod jni;
 pub mod memory;
 pub mod runtime;
 pub mod syscall;
+pub mod tty;
 pub mod vfs;
 
 #[cfg(test)]
@@ -34,7 +35,7 @@ mod tests {
     fn executes_write_and_exit_group_syscalls() {
         let mut rt = Runtime::new(PathBuf::from("/tmp"));
         let code_base = 0x0040_0000u64;
-        rt.mem.map_fixed(code_base, 4096, Prot::RWX);
+        rt.proc.mem.map_fixed(code_base, 4096, Prot::RWX);
 
         let insns = [
             movz(0, 1),  // fd = 1 (stdout)
@@ -47,14 +48,17 @@ mod tests {
             SVC0,
         ];
         for (i, w) in insns.iter().enumerate() {
-            rt.mem.write_u32(code_base + (i as u64) * 4, *w).unwrap();
+            rt.proc
+                .mem
+                .write_u32(code_base + (i as u64) * 4, *w)
+                .unwrap();
         }
         // pc of adr is code_base + 4, +28 = code_base + 32
-        rt.mem.write_bytes(code_base + 32, b"hi!\n").unwrap();
+        rt.proc.mem.write_bytes(code_base + 32, b"hi!\n").unwrap();
 
-        rt.cpu = crate::cpu::Cpu::new(code_base, 0x007f_ffff_0000);
+        rt.proc.cpu = crate::cpu::Cpu::new(code_base, 0x007f_ffff_0000);
         assert_eq!(rt.run(100), RunResult::Exited(42));
-        assert_eq!(&rt.vfs.stdout_buf, b"hi!\n");
+        assert_eq!(&rt.proc.vfs.stdout_buf, b"hi!\n");
     }
 
     #[test]
@@ -181,5 +185,162 @@ mod tests {
         // addr = base+128 + (8 << 2) = base+160; low 32 bits there already
         // hold 0xCAFEF00D's low word from the str q0 above.
         assert_eq!(cpu.v[7], 0xCAFE_F00Du128);
+    }
+
+    #[test]
+    fn tty_line_discipline_echo_canonical_and_isig() {
+        let mut vfs = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
+        // "ls\r" echoes as "ls\r\n" and reads back as one canonical line.
+        assert_eq!(vfs.write_stdin(b"ls\r"), None);
+        assert_eq!(&vfs.stdout_buf, b"ls\r\n");
+        assert_eq!(vfs.read(0, 100).unwrap(), b"ls\n");
+        // Incomplete canonical line is not readable yet.
+        vfs.write_stdin(b"ab");
+        assert!(vfs.read(0, 100).unwrap().is_empty());
+        vfs.write_stdin(b"\r");
+        assert_eq!(vfs.read(0, 100).unwrap(), b"ab\n");
+        // ^C generates SIGINT, echoes nothing, and drops queued input.
+        let mut vfs2 = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
+        assert_eq!(vfs2.write_stdin(b"\x03"), Some(2));
+        assert!(vfs2.stdout_buf.is_empty());
+        assert!(vfs2.read(0, 100).unwrap().is_empty());
+        assert_eq!(vfs2.pending_signals.front(), Some(&2));
+        // Raw mode: bytes are readable immediately.
+        let mut vfs3 = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
+        vfs3.tty.lflag &= !crate::tty::ICANON;
+        vfs3.write_stdin(b"x");
+        assert_eq!(vfs3.read(0, 100).unwrap(), b"x");
+    }
+
+    #[test]
+    fn ioctl_termios_and_winsize_roundtrip() {
+        use crate::syscall::{dispatch, SigState, SysOutcome};
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut vfs = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
+        let mut sigs = SigState::default();
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let ioctl = |cpu: &mut crate::cpu::Cpu,
+                     mem: &mut GuestMemory,
+                     vfs: &mut crate::vfs::Vfs,
+                     sigs: &mut SigState,
+                     req: u64,
+                     ptr: u64| {
+            cpu.wx(8, 29, true);
+            cpu.wx(0, 0, true);
+            cpu.wx(1, req, true);
+            cpu.wx(2, ptr, true);
+            match dispatch(cpu, mem, vfs, sigs) {
+                SysOutcome::Continue(r) => r,
+                SysOutcome::Exit(_) => panic!("unexpected exit"),
+            }
+        };
+        // TIOCGWINSZ default 80x24
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5413, base),
+            0
+        );
+        assert_eq!(mem.read_u64(base).unwrap(), 24 | (80 << 16));
+        // TIOCSWINSZ 132x40, then read back; SIGWINCH queued
+        mem.write_u64(base, 40 | (132 << 16)).unwrap();
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5414, base),
+            0
+        );
+        assert_eq!(vfs.pending_signals.front(), Some(&crate::tty::SIGWINCH));
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5413, base + 16),
+            0
+        );
+        assert_eq!(mem.read_u64(base + 16).unwrap(), 40 | (132 << 16));
+        // TCGETS: 60-byte buffer, lflag (ISIG|ICANON|ECHO|ECHOE) at offset 12
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5401, base + 32),
+            0
+        );
+        let lflag = |mem: &GuestMemory, at: u64| {
+            u32::from_le_bytes(mem.read_bytes(at + 12, 4).unwrap().try_into().unwrap())
+        };
+        assert_eq!(lflag(&mem, base + 32), 0x1B);
+        // TCSETS clears lflag (raw mode), TCGETS reads it back
+        mem.write_u64(base + 32 + 12, 0).unwrap();
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5402, base + 32),
+            0
+        );
+        assert_eq!(
+            ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5401, base + 128),
+            0
+        );
+        assert_eq!(lflag(&mem, base + 128), 0);
+    }
+
+    #[test]
+    fn signal_delivery_to_handler_and_default_kill() {
+        use crate::syscall::SigAction;
+        let base = 0x0040_0000u64;
+        let setup_mem = |rt: &mut Runtime| {
+            rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+            // handler at +0x100: add x0, x0, #100; ret
+            rt.proc.mem.write_u32(base + 0x100, 0x9101_9000).unwrap();
+            rt.proc.mem.write_u32(base + 0x104, 0xD65F_03C0).unwrap();
+            // infinite loop at +0x200: b .
+            rt.proc.mem.write_u32(base + 0x200, 0x1400_0000).unwrap();
+            rt.proc.cpu = crate::cpu::Cpu::new(base + 0x200, base + 0x800);
+        };
+        // With a handler: ^C delivers signum in x0, handler runs and returns.
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        setup_mem(&mut rt);
+        rt.proc.sigs.handlers.insert(
+            2,
+            SigAction {
+                handler: base + 0x100,
+                ..Default::default()
+            },
+        );
+        rt.proc.vfs.write_stdin(b"\x03");
+        assert_eq!(rt.run(10), RunResult::StepLimit);
+        assert_eq!(rt.proc.cpu.rx(0), 102);
+        assert_eq!(rt.proc.cpu.pc, base + 0x200);
+        // Default disposition: SIGINT terminates with 128+2.
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        setup_mem(&mut rt);
+        rt.proc.vfs.write_stdin(b"\x03");
+        assert_eq!(rt.run(10), RunResult::Exited(130));
+    }
+
+    #[test]
+    fn fork_clone_wait4_reaps_child_status() {
+        let base = 0x0040_0000u64;
+        // Encodings verified with clang aarch64 assembler.
+        let insns: [u32; 15] = [
+            0xD280_1B88, // mov x8, #220 (clone)
+            0xD400_0001, // svc #0
+            0xB400_0120, // cbz x0, child (+0x2c)
+            0x9280_0000, // movn x0, #0  (wait4 pid = -1)
+            0x1000_0141, // adr x1, status (+0x38)
+            0xD280_2088, // mov x8, #260 (wait4)
+            0xD400_0001, // svc #0
+            0xF900_0420, // str x0, [x1, #8]  (store child pid)
+            0xD280_0000, // mov x0, #0
+            0xD280_0BA8, // mov x8, #93 (exit)
+            0xD400_0001, // svc #0
+            0xD280_00E0, // child: mov x0, #7
+            0xD280_0BA8, // mov x8, #93
+            0xD400_0001, // svc #0
+            0x0000_0000, // padding (status follows at +0x38 via adr)
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc.mem.write_u32(base + (i as u64) * 4, *w).unwrap();
+        }
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x800);
+        assert_eq!(rt.run(1000), RunResult::Exited(0));
+        // wait4 wrote exit status 7 << 8 at status, pid at status+8
+        assert_eq!(rt.proc.mem.read_u64(base + 0x38).unwrap(), 7 << 8);
+        let child_pid = rt.proc.mem.read_u64(base + 0x40).unwrap();
+        assert!(child_pid > 1, "child pid stored, got {child_pid}");
+        assert!(rt.proc.children.is_empty());
     }
 }

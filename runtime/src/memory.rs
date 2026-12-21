@@ -48,7 +48,7 @@ impl Region {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GuestMemory {
     regions: BTreeMap<u64, Region>,
     brk_base: u64,
