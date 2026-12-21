@@ -1,6 +1,16 @@
 package com.tulipskun.aixodia.ui.terminal
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -33,6 +43,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     var handle by remember { mutableLongStateOf(0L) }
     var terminalView by remember { mutableStateOf<TerminalView?>(null) }
+    var commandInput by remember { mutableStateOf("") }
 
     val output = remember {
         object : TerminalOutput {
@@ -90,7 +101,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
             val stdout = LocalRuntime.nativeDrainStdout(h)
             if (stdout.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
-                    emulator.write(stdout)
+                    emulator.write(normalizeCrlf(stdout))
                     terminalView?.onContentChanged()
                 }
             }
@@ -107,9 +118,10 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
         }
     }
 
-    Scaffold(modifier = Modifier.fillMaxSize().imePadding(), containerColor = Palette.ink) { innerPadding ->
+    Scaffold(modifier = Modifier.fillMaxSize(), containerColor = Palette.ink) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding).imePadding()) {
         AndroidView(
-            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
             factory = { ctx ->
                 TerminalView(ctx).apply {
                     setBackgroundColor(Palette.ink.toArgb())
@@ -142,5 +154,51 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 if (view.width > 0) view.onContentChanged()
             },
         )
+        TextField(
+            value = commandInput,
+            onValueChange = { commandInput = it },
+            modifier = Modifier.fillMaxWidth().background(Color(0xFF161920)),
+            placeholder = { Text("Type command...", color = Color(0xFF8B949E)) },
+            singleLine = true,
+            colors = TextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedContainerColor = Color(0xFF161920),
+                unfocusedContainerColor = Color(0xFF161920),
+                cursorColor = Color.White,
+                focusedIndicatorColor = Color(0xFF30363D),
+                unfocusedIndicatorColor = Color(0xFF30363D)
+            ),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+                onSend = {
+                    val cmd = commandInput
+                    val bytes = (cmd + "\n").toByteArray(Charsets.UTF_8)
+                    val echoBytes = (cmd + "\r\n").toByteArray(Charsets.UTF_8)
+                    val h = handle
+                    if (h != 0L) {
+                        scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
+                    }
+                    emulator.write(echoBytes)
+                    terminalView?.onContentChanged()
+                    commandInput = ""
+                }
+            )
+        )
+        }
     }
 }
+
+private fun normalizeCrlf(bytes: ByteArray): ByteArray {
+    val out = java.io.ByteArrayOutputStream(bytes.size + 16)
+    var prev: Byte = 0
+    for (b in bytes) {
+        if (b == 10.toByte() && prev != 13.toByte()) {
+            out.write(13)
+        }
+        out.write(b.toInt())
+        prev = b
+    }
+    return out.toByteArray()
+}
+
