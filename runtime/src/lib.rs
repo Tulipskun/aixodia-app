@@ -108,4 +108,78 @@ mod tests {
         assert_eq!(cpu.rx(4), 198);
         assert_eq!(cpu.rx(5), 61);
     }
+
+    #[test]
+    fn simd_ldr_str_imm9_and_register_offset() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, pc: &mut u64, insn: u32| {
+            mem.write_u32(*pc, insn).unwrap();
+            cpu.pc = *pc;
+            *pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        let mut pc = base;
+
+        // stur d0, [x0, #-8]  (0xFC1F8000): imm9, no writeback
+        cpu.wx(0, base + 64, true);
+        cpu.v[0] = 0xAABB_CCDD_EEFF_0011u128;
+        run(&mut cpu, &mut mem, &mut pc, 0xFC1F_8000);
+        assert_eq!(mem.read_u64(base + 56).unwrap(), 0xAABB_CCDD_EEFF_0011);
+        assert_eq!(mem.read_u64(base + 64).unwrap(), 0);
+        assert_eq!(cpu.rx(0), base + 64);
+
+        // ldur q6, [x8, #-16]  (0x3CDF0106): 128-bit load, zero-seeds whole reg
+        cpu.wx(8, base + 64, true);
+        mem.write_u64(base + 48, 0x0123_4567_89AB_CDEF).unwrap();
+        mem.write_u64(base + 56, 0xFEDC_BA98_7654_3210).unwrap();
+        cpu.v[6] = u128::MAX;
+        run(&mut cpu, &mut mem, &mut pc, 0x3CDF_0106);
+        assert_eq!(cpu.v[6], 0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEFu128);
+
+        // str q0, [x0, #-16]!  (0x3C9F0C00): pre-index writes base back
+        cpu.wx(0, base + 64, true);
+        cpu.v[0] = 0x0011_2233_4455_6677_8899_AABB_CCDD_EEFFu128;
+        run(&mut cpu, &mut mem, &mut pc, 0x3C9F_0C00);
+        assert_eq!(cpu.rx(0), base + 48);
+        assert_eq!(mem.read_u64(base + 48).unwrap(), 0x8899_AABB_CCDD_EEFF);
+        assert_eq!(mem.read_u64(base + 56).unwrap(), 0x0011_2233_4455_6677);
+
+        // ldr q1, [x2], #16  (0x3CC10441): post-index writes base back
+        cpu.wx(2, base + 48, true);
+        run(&mut cpu, &mut mem, &mut pc, 0x3CC1_0441);
+        assert_eq!(cpu.rx(2), base + 64);
+        assert_eq!(cpu.v[1], cpu.v[0]);
+
+        // ldur h2, [x3, #-2]  (0x7C5FE062): sub-64 load zeroes upper bits
+        cpu.wx(3, base + 52, true);
+        cpu.v[2] = u128::MAX;
+        run(&mut cpu, &mut mem, &mut pc, 0x7C5F_E062);
+        assert_eq!(cpu.v[2], 0xCCDDu128);
+
+        // str q0, [x0, x1]  (0x3CA16800): register offset must not decode as imm9
+        cpu.wx(0, base + 128, true);
+        cpu.wx(1, 32, true);
+        cpu.v[0] = 0xDEAD_BEEF_CAFE_F00Du128;
+        run(&mut cpu, &mut mem, &mut pc, 0x3CA1_6800);
+        assert_eq!(mem.read_u64(base + 160).unwrap(), 0xDEAD_BEEF_CAFE_F00D);
+
+        // ldr d0, [x0, x1, lsl #3]  (0xFC617800)
+        cpu.wx(0, base + 128, true);
+        cpu.wx(1, 4, true);
+        cpu.v[0] = u128::MAX;
+        run(&mut cpu, &mut mem, &mut pc, 0xFC61_7800);
+        assert_eq!(cpu.v[0], 0xDEAD_BEEF_CAFE_F00Du128);
+
+        // ldr s7, [x0, w1, uxtw #2]  (0xBC615807): W-index, scaled by 4
+        cpu.wx(0, base + 128, true);
+        cpu.wx(1, 0x1_0000_0008, true); // upper half ignored under UXTW
+        cpu.v[7] = u128::MAX;
+        run(&mut cpu, &mut mem, &mut pc, 0xBC61_5807);
+        // addr = base+128 + (8 << 2) = base+160; low 32 bits there already
+        // hold 0xCAFEF00D's low word from the str q0 above.
+        assert_eq!(cpu.v[7], 0xCAFE_F00Du128);
+    }
 }

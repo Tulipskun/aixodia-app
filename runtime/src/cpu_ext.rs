@@ -628,6 +628,118 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = if q { val } else { val & (u64::MAX as u128) };
         return Some(Step::Continue);
     }
+    // SIMD LDR / STR (unscaled / pre / post, imm9): Q/D/S/H/B
+    // bit21 == 0 distinguishes imm9 from the register-offset form below.
+    if (insn & 0x3F20_0000) == 0x3C00_0000 {
+        let size = (insn >> 30) & 3;
+        let opc = (insn >> 22) & 3;
+        let imm9 = sext(((insn >> 12) & 0x1FF) as u64, 9);
+        let mode = (insn >> 10) & 3;
+        let rn = (insn >> 5) & 31;
+        let rt = (insn & 31) as usize;
+        let base = cpu.rx_sp(rn);
+        let addr = if mode == 1 {
+            base
+        } else {
+            base.wrapping_add(imm9 as u64)
+        };
+        let r = if opc >= 2 {
+            let load = opc == 3;
+            if load {
+                match (mem.read_u64(addr), mem.read_u64(addr + 8)) {
+                    (Ok(lo), Ok(hi)) => {
+                        cpu.v[rt] = (lo as u128) | ((hi as u128) << 64);
+                        Ok(())
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                mem.write_u64(addr, cpu.v[rt] as u64)
+                    .and_then(|_| mem.write_u64(addr + 8, (cpu.v[rt] >> 64) as u64))
+            }
+        } else {
+            let load = opc == 1;
+            if load {
+                match size {
+                    0 => mem.read_u8(addr).map(|v| cpu.v[rt] = v as u128),
+                    1 => mem.read_u16(addr).map(|v| cpu.v[rt] = v as u128),
+                    2 => mem.read_u32(addr).map(|v| cpu.v[rt] = v as u128),
+                    _ => mem.read_u64(addr).map(|v| cpu.v[rt] = v as u128),
+                }
+            } else {
+                match size {
+                    0 => mem.write_u8(addr, cpu.v[rt] as u8),
+                    1 => mem.write_u16(addr, cpu.v[rt] as u16),
+                    2 => mem.write_u32(addr, cpu.v[rt] as u32),
+                    _ => mem.write_u64(addr, cpu.v[rt] as u64),
+                }
+            }
+        };
+        if let Err(e) = r {
+            return Some(Step::Fault(e));
+        }
+        if mode == 1 || mode == 3 {
+            cpu.wx_sp(rn, base.wrapping_add(imm9 as u64), true);
+        }
+        return Some(Step::Continue);
+    }
+    // SIMD LDR / STR register offset: Q/D/S/H/B
+    if (insn & 0x3F20_0C00) == 0x3C20_0800 {
+        let size = (insn >> 30) & 3;
+        let opc = (insn >> 22) & 3;
+        let rm = (insn >> 16) & 31;
+        let opt = (insn >> 13) & 7;
+        let s_bit = (insn >> 12) & 1 != 0;
+        let rn = (insn >> 5) & 31;
+        let rt = (insn & 31) as usize;
+        let mut idx = cpu.rx(rm);
+        idx = match opt {
+            2 => idx as u32 as u64,
+            3 => idx,
+            6 => idx as i32 as i64 as u64,
+            _ => return None,
+        };
+        if s_bit {
+            idx = idx.wrapping_shl(if opc >= 2 { 4 } else { size });
+        }
+        let addr = cpu.rx_sp(rn).wrapping_add(idx);
+        let r = if opc >= 2 {
+            let load = opc == 3;
+            if load {
+                match (mem.read_u64(addr), mem.read_u64(addr + 8)) {
+                    (Ok(lo), Ok(hi)) => {
+                        cpu.v[rt] = (lo as u128) | ((hi as u128) << 64);
+                        Ok(())
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                mem.write_u64(addr, cpu.v[rt] as u64)
+                    .and_then(|_| mem.write_u64(addr + 8, (cpu.v[rt] >> 64) as u64))
+            }
+        } else {
+            let load = opc == 1;
+            if load {
+                match size {
+                    0 => mem.read_u8(addr).map(|v| cpu.v[rt] = v as u128),
+                    1 => mem.read_u16(addr).map(|v| cpu.v[rt] = v as u128),
+                    2 => mem.read_u32(addr).map(|v| cpu.v[rt] = v as u128),
+                    _ => mem.read_u64(addr).map(|v| cpu.v[rt] = v as u128),
+                }
+            } else {
+                match size {
+                    0 => mem.write_u8(addr, cpu.v[rt] as u8),
+                    1 => mem.write_u16(addr, cpu.v[rt] as u16),
+                    2 => mem.write_u32(addr, cpu.v[rt] as u32),
+                    _ => mem.write_u64(addr, cpu.v[rt] as u64),
+                }
+            }
+        };
+        return Some(match r {
+            Ok(()) => Step::Continue,
+            Err(e) => Step::Fault(e),
+        });
+    }
     // SIMD LDR / STR Q (128-bit) and D (64-bit) unsigned imm
     if (insn & 0x3F00_0000) == 0x3D00_0000 {
         let size = (insn >> 30) & 3;
