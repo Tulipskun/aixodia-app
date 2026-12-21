@@ -100,7 +100,7 @@ class TerminalSocket(
     private val history: HistoryApi,
     private val room: RoomClient,
     private val clientToken: ClientToken = ClientToken.passThrough,
-) {
+) : com.tulipskun.aixodia.ui.terminal.TerminalBackend {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // The initial dial and the periodic refresh both reconcile the tab list.
@@ -108,31 +108,31 @@ class TerminalSocket(
     private val sessionSync = Mutex()
 
     private val _state = MutableStateFlow(TermState.CLOSED)
-    val state: StateFlow<TermState> = _state
+    override val state: StateFlow<TermState> = _state
 
     /** Known session ids on the engine, in creation order. */
     private val _sessions = MutableStateFlow<List<String>>(emptyList())
-    val sessions: StateFlow<List<String>> = _sessions
+    override val sessions: StateFlow<List<String>> = _sessions
 
     /** The pid the engine named for each known session id. */
     private val _sessionPids = MutableStateFlow<Map<String, Int>>(emptyMap())
-    val sessionPids: StateFlow<Map<String, Int>> = _sessionPids
+    override val sessionPids: StateFlow<Map<String, Int>> = _sessionPids
 
     /** What the program in each shell calls itself (OSC 0/2), from the engine. */
     private val _sessionTitles = MutableStateFlow<Map<String, String>>(emptyMap())
-    val sessionTitles: StateFlow<Map<String, String>> = _sessionTitles
+    override val sessionTitles: StateFlow<Map<String, String>> = _sessionTitles
 
     /** The id of the tab on screen (empty while a brand-new shell starts). */
     private val _activeSessionId = MutableStateFlow("")
-    val activeSessionId: StateFlow<String> = _activeSessionId
+    override val activeSessionId: StateFlow<String> = _activeSessionId
 
     /** A string resource id for why the active tab is not up; 0 when nothing is wrong. */
     private val _error = MutableStateFlow(0)
-    val error: StateFlow<Int> = _error
+    override val error: StateFlow<Int> = _error
 
     /** Detailed, English, human-readable status for the panel — no logcat needed. */
     private val _detail = MutableStateFlow("")
-    val detail: StateFlow<String> = _detail
+    override val detail: StateFlow<String> = _detail
 
     /**
      * Control frames from every tab, tagged with its session id. The panel only
@@ -140,7 +140,7 @@ class TerminalSocket(
      * banner when the user switches back.
      */
     private val _events = Channel<TabEvent>(Channel.UNLIMITED)
-    val events: Flow<TabEvent> = _events.receiveAsFlow()
+    override val events: Flow<TabEvent> = _events.receiveAsFlow()
 
     /**
      * The last modes seen for a session. The engine replays only the tail of a
@@ -215,10 +215,10 @@ class TerminalSocket(
         }
     }
 
-    fun rememberedModes(id: String): TerminalModes? =
+    override fun rememberedModes(id: String): TerminalModes? =
         if (id.isBlank()) null else sessionModes[id]
 
-    fun rememberModes(id: String, modes: TerminalModes) {
+    override fun rememberModes(id: String, modes: TerminalModes) {
         if (id.isNotBlank()) sessionModes[id] = modes
     }
 
@@ -227,7 +227,7 @@ class TerminalSocket(
      * kept across reconnects, so a late reader still receives the engine's
      * replay. Returns null until that tab's link exists.
      */
-    fun outputFor(id: String): Flow<ByteArray>? = lock.withLock {
+    override fun outputFor(id: String): Flow<ByteArray>? = lock.withLock {
         links[id]?.output?.receiveAsFlow()
     }
 
@@ -235,13 +235,13 @@ class TerminalSocket(
     fun tabState(id: String): TermState? = lock.withLock { links[id]?.state?.value }
 
     /** The ready frame of one tab, if it has attached. */
-    fun tabReady(id: String): TermEvent.Ready? = lock.withLock { links[id]?.readyEvent }
+    override fun tabReady(id: String): TermEvent.Ready? = lock.withLock { links[id]?.readyEvent }
 
     /** The last exit/failure of one tab, so switching back restores its banner. */
-    fun lastEvent(id: String): TermEvent? = lock.withLock { links[id]?.lastEvent }
+    override fun lastEvent(id: String): TermEvent? = lock.withLock { links[id]?.lastEvent }
 
     /** Opens every saved tab, if the window is not already up. */
-    fun open() {
+    override fun open() {
         lock.withLock {
             Log.i(TAG, "open(): links=${links.keys.take(6)} wanted=$wanted")
             wanted = true
@@ -345,7 +345,7 @@ class TerminalSocket(
      * shell can be killed from another terminal, or another phone can open one,
      * long after the initial dial.
      */
-    fun refreshSessions() {
+    override fun refreshSessions() {
         lock.withLock {
             if (!wanted || !appVisible) return
             if (refreshJob?.isActive == true) return
@@ -361,7 +361,7 @@ class TerminalSocket(
      * The activity came on or went off screen. Backgrounding must not hang up
      * anything. It only stops refreshing the tab list while nobody can see it.
      */
-    fun setAppVisible(visible: Boolean) {
+    override fun setAppVisible(visible: Boolean) {
         lock.withLock {
             appVisible = visible
             if (!visible) {
@@ -387,7 +387,7 @@ class TerminalSocket(
      * Switches the visible tab. The other tabs keep their streams and emulators
      * alive; this never hangs up or replays the tab being left.
      */
-    fun switchSession(id: String) {
+    override fun switchSession(id: String) {
         lock.withLock {
             if (id.isBlank()) return
             if (activeLink?.id == id) return
@@ -400,7 +400,7 @@ class TerminalSocket(
      * Adds a brand-new shell and makes it the visible tab. The shells already
      * open stay attached; only their tab labels are left behind.
      */
-    fun newSession() {
+    override fun newSession() {
         lock.withLock {
             autoNew = true
             // An ended tab is not a place a new shell can run. Drop its stale link
@@ -428,7 +428,7 @@ class TerminalSocket(
      * is left a single fresh shell opens. A closed tab is never the shell that
      * comes back, but an empty terminal is not a state the user is left sitting in.
      */
-    fun closeSession(id: String) {
+    override fun closeSession(id: String) {
         lock.withLock {
             if (id.isBlank()) return
             val link = links[id]
@@ -499,14 +499,14 @@ class TerminalSocket(
      * Keystrokes to the active shell, exactly as typed: control characters are
      * bytes, not commands (Ctrl-C is 0x03). False when that tab is not up.
      */
-    fun send(bytes: ByteArray): Boolean {
+    override fun send(bytes: ByteArray): Boolean {
         if (bytes.isEmpty()) return false
         val link = lock.withLock { activeLink } ?: return false
         return link.send(bytes)
     }
 
     /** Tells every live shell its window changed, so full-screen programs redraw. */
-    fun resize(cols: Int, rows: Int): Boolean {
+    override fun resize(cols: Int, rows: Int): Boolean {
         if (cols <= 0 || rows <= 0) return false
         // The view reports its size as soon as it is laid out, which is usually
         // before the streams are up. Keeping it means every shell is never left

@@ -208,7 +208,9 @@ private const val KEY_REPEAT_MS = 100L
  * fresh page even though the same shell never went away. This holder is created
  * once per screen and handed to every composition of [TerminalWindow].
  */
-class TerminalUiState(private val socket: TerminalSocket) {
+class TerminalUiState(private val socket: TerminalBackend) {
+    /** The engine-socket entry point TerminalHost uses. */
+    constructor(socket: com.tulipskun.aixodia.data.remote.TerminalSocket) : this(socket as TerminalBackend)
     /** One emulator per tab, kept across hide/show. Main thread only. */
     val emulators = mutableMapOf<String, TerminalEmulator>()
 
@@ -311,7 +313,7 @@ class TerminalUiState(private val socket: TerminalSocket) {
  */
 @Composable
 fun TerminalWindow(
-    socket: TerminalSocket,
+    socket: TerminalBackend,
     ui: TerminalUiState,
     /** The system back button: leave the window, the shells still running. */
     onLeave: () -> Unit,
@@ -1677,7 +1679,7 @@ internal fun HoldableKeyChip(
  */
 @Composable
 private fun TerminalComposer(
-    socket: TerminalSocket,
+    socket: TerminalBackend,
     field: TextFieldValue,
     onFieldChange: (TextFieldValue) -> Unit,
     directInput: Boolean = false,
