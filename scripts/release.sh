@@ -206,12 +206,13 @@ git push -f origin "refs/tags/$tag"
 
 if gh release view "$tag" >/dev/null 2>&1; then
   gh release upload "$tag" AIxodia.apk "$VERSION_ASSET" --clobber
-  gh release edit "$tag" --title "AIxodia $tag" --target "$SHA" --draft=false
+  gh release edit "$tag" --title "AIxodia $tag" --target "$SHA" --draft=false --latest
 else
   gh release create "$tag" AIxodia.apk "$VERSION_ASSET" \
     --title "AIxodia $tag" \
     --target "$SHA" \
-    --generate-notes
+    --generate-notes \
+    --latest
 fi
 echo "released $tag at $(git rev-parse --short HEAD)"
 
