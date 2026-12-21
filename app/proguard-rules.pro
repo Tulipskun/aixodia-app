@@ -15,3 +15,18 @@
 # them, so the warnings are suppressed instead of adding dead dependencies.
 -dontwarn com.google.api.client.http.**
 -dontwarn org.joda.time.**
+
+# JNI entry points for LocalRuntime (native ELF/rootfs runtime)
+-keep class com.tulipskun.aixodia.local.LocalRuntime { *; }
+-keepclassmembers class com.tulipskun.aixodia.local.LocalRuntime {
+    native <methods>;
+}
+
+# Preserve reflection and Moshi/JSON serialization metadata
+-keepattributes Signature, *Annotation*, InnerClasses, EnclosingMethod
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keepclassmembers class * {
+    @com.squareup.moshi.Json <fields>;
+}
+-keep class com.squareup.moshi.** { *; }
+-keep class kotlin.Metadata { *; }

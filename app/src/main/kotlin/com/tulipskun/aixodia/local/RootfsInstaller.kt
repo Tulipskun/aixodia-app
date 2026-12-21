@@ -8,11 +8,12 @@ import java.io.InputStream
 import java.util.zip.GZIPInputStream
 
 object RootfsInstaller {
+    const val ASSET_NAME_TGZ = "debian13-arm64.tgz"
     const val ASSET_NAME = "debian13-arm64.tar.gz"
     const val ASSET_NAME_TAR = "debian13-arm64.tar"
 
     private fun openBundledAsset(context: Context): Pair<String, InputStream>? {
-        for (name in listOf(ASSET_NAME, ASSET_NAME_TAR)) {
+        for (name in listOf(ASSET_NAME_TGZ, ASSET_NAME, ASSET_NAME_TAR)) {
             val stream = runCatching { context.assets.open(name) }.getOrNull()
             if (stream != null) return name to stream
         }
@@ -28,10 +29,10 @@ object RootfsInstaller {
     fun extractFromAssets(context: Context, onProgress: (String) -> Unit): Result<Int> = runCatching {
         val dest = LocalRuntime.rootfsDir(context)
         val (name, raw) = openBundledAsset(context)
-            ?: error("Bundled rootfs asset not found ($ASSET_NAME or $ASSET_NAME_TAR)")
+            ?: error("Bundled rootfs asset not found ($ASSET_NAME_TGZ, $ASSET_NAME or $ASSET_NAME_TAR)")
         raw.use {
             val buffered = BufferedInputStream(it, 64 * 1024)
-            val input = if (name.endsWith(".gz")) GZIPInputStream(buffered) else buffered
+            val input = if (name.endsWith(".gz") || name.endsWith(".tgz")) GZIPInputStream(buffered) else buffered
             input.use { stream ->
                 extractTar(stream, dest, onProgress)
             }

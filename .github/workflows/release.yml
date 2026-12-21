@@ -34,14 +34,21 @@ jobs:
             "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" > /dev/null
           fi
 
-      - name: Cache Gradle
+      - name: Cache Gradle dependencies & wrapper
         uses: actions/cache@v4
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
+
+      - name: Cache Gradle build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/caches/build-cache-*
+          key: gradle-bc-${{ runner.os }}-${{ github.sha }}
+          restore-keys: gradle-bc-${{ runner.os }}-
 
       - name: Check out private signing key
         uses: actions/checkout@v4
