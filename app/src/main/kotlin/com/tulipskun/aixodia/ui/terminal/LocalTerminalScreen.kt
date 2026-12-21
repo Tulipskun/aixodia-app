@@ -6,6 +6,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +56,7 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
     var ctrlOn by remember { mutableStateOf(false) }
     var altOn by remember { mutableStateOf(false) }
     var shiftOn by remember { mutableStateOf(false) }
+    var cmdText by remember { mutableStateOf("") }
 
     val output = remember {
         object : TerminalOutput {
@@ -190,6 +209,30 @@ fun LocalTerminalScreen(onBack: () -> Unit) {
                 }
             },
         )
+        val sendCommand: () -> Unit = {
+            val h = handle
+            if (h != 0L) {
+                val bytes = (cmdText.replace('\n', '\r') + "\n").toByteArray(Charsets.UTF_8)
+                scope.launch(Dispatchers.IO) { LocalRuntime.nativeWriteStdin(h, bytes) }
+            }
+            cmdText = ""
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(imageVector = Icons.Default.Terminal, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedTextField(
+                value = cmdText,
+                onValueChange = { cmdText = it },
+                modifier = Modifier.weight(1f),
+                placeholder = { Text("Type a command...", color = Palette.muted) },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Palette.ink),
+                maxLines = 3,
+                shape = RoundedCornerShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Palette.accent, unfocusedBorderColor = Palette.muted.copy(alpha = 0.4f), focusedContainerColor = Palette.surface1, unfocusedContainerColor = Palette.surface1, cursorColor = Palette.accent),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { sendCommand() }, onDone = { sendCommand() }),
+            )
+        }
         }
     }
 }
