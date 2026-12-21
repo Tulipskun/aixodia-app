@@ -219,7 +219,7 @@ echo "released $tag at $(git rev-parse --short HEAD)"
 # scheme are removed on the first run and never come back.
 gh release list --limit 1000 --json tagName --jq '.[].tagName' \
   | while read -r t; do
-      [ "$t" = "$tag" ] && continue
+      case "$t" in "$tag"|rootfs-*) continue ;; esac
       echo "deleting superseded release $t"
       gh release delete "$t" --yes --cleanup-tag
     done

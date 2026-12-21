@@ -5,12 +5,15 @@ import android.system.Os
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.zip.GZIPInputStream
 
 object RootfsInstaller {
     const val ASSET_NAME_TGZ = "debian13-arm64.tgz"
     const val ASSET_NAME = "debian13-arm64.tar.gz"
     const val ASSET_NAME_TAR = "debian13-arm64.tar"
+    const val DEFAULT_DOWNLOAD_URL = "https://github.com/Tulipskun/aixodia-app/releases/download/rootfs-debian13/debian13-arm64.tgz"
 
     private fun openBundledAsset(context: Context): Pair<String, InputStream>? {
         for (name in listOf(ASSET_NAME_TGZ, ASSET_NAME, ASSET_NAME_TAR)) {
@@ -36,6 +39,61 @@ object RootfsInstaller {
             input.use { stream ->
                 extractTar(stream, dest, onProgress)
             }
+        }
+    }
+
+
+    fun downloadAndExtract(
+        context: Context,
+        url: String = DEFAULT_DOWNLOAD_URL,
+        onProgress: (String) -> Unit,
+    ): Result<Int> = runCatching {
+        val tempFile = File.createTempFile("debian13-rootfs-", ".tgz", context.cacheDir)
+        try {
+            onProgress("Downloading rootfs from $url...")
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 30_000
+                readTimeout = 60_000
+                requestMethod = "GET"
+            }
+            try {
+                conn.connect()
+                val code = conn.responseCode
+                if (code !in 200..299) error("HTTP $code while downloading rootfs")
+                val total = conn.contentLengthLong
+                var downloaded = 0L
+                var lastPct = -1
+                conn.inputStream.use { input ->
+                    tempFile.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            downloaded += n
+                            if (total > 0) {
+                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                                    lastPct = pct
+                                    onProgress("Downloading rootfs: $pct% (${downloaded / (1024 * 1024)}/${total / (1024 * 1024)} MiB)")
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+            onProgress("Extracting rootfs...")
+            val dest = LocalRuntime.rootfsDir(context)
+            val count = tempFile.inputStream().buffered().use { raw ->
+                GZIPInputStream(raw).use { gz -> extractTar(gz, dest, onProgress) }
+            }
+            onProgress("Extracted $count entries.")
+            count
+        } finally {
+            tempFile.delete()
         }
     }
 

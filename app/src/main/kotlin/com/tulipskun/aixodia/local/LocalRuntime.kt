@@ -25,6 +25,7 @@ object LocalRuntime {
     external fun nativeCreate(rootfsPath: String): Long
     external fun nativeDestroy(handle: Long)
     external fun nativeDrainStdout(handle: Long): ByteArray
+    external fun nativeWriteStdin(handle: Long, data: ByteArray)
     external fun nativeRunElf(handle: Long, guestElfPath: String, maxSteps: Int): Int
 
     fun rootfsDir(context: Context): File =
