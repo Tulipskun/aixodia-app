@@ -87,7 +87,7 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeRunElf(
     let Ok(mut g) = rt.lock() else {
         return -2;
     };
-    let host = g.vfs.resolve(&p);
+    let host = g.proc.vfs.resolve(&p);
     let Ok(data) = std::fs::read(&host) else {
         return -3;
     };
