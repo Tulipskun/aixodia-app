@@ -148,3 +148,35 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+// ---------------------------------------------------------------------------
+// The Rust runtime (runtime/) is built from source into jniLibs before the app
+// is packaged.
+//
+// It used to be a prebuilt .so copied in by hand, which meant the binary in git
+// could drift from the source that produced it and a review could not see what
+// changed. Now the Android build runs `scripts/build-runtime.sh`, so the .so in
+// jniLibs is always produced from the checked-in Rust. A machine without the
+// Rust/NDK toolchain can pass -PaixodiaSkipRuntime to reuse whatever .so is
+// already in jniLibs (useful for Kotlin-only work), and the task reports that
+// choice loudly.
+val rustRuntimeSkip = providers.gradleProperty("aixodiaSkipRuntime").isPresent
+
+val buildRustRuntime by tasks.registering(Exec::class) {
+    group = "build"
+    description = "Compiles runtime/ into app/src/main/jniLibs/arm64-v8a/libaixodia_runtime.so"
+    workingDir = rootProject.projectDir
+    commandLine("bash", "scripts/build-runtime.sh")
+    onlyIf { !rustRuntimeSkip }
+    doFirst {
+        logger.lifecycle("building the Rust runtime from runtime/ …")
+    }
+}
+
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(buildRustRuntime)
+}
+
+if (rustRuntimeSkip) {
+    logger.lifecycle("aixodiaSkipRuntime set: reusing the existing libaixodia_runtime.so")
+}

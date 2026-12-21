@@ -5,6 +5,32 @@ on:
   workflow_dispatch:
 
 jobs:
+  runtime:
+    # The Rust runtime that executes the on-device shell. Its own tests are the
+    # only place the CPU/syscall engine is exercised apart from a phone, and
+    # building it here proves the checked-in .so can be reproduced from source.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+
+      - name: Format
+        run: cargo fmt --manifest-path runtime/Cargo.toml -- --check
+
+      - name: Test
+        run: cargo test --manifest-path runtime/Cargo.toml
+
+      - name: Clippy
+        run: cargo clippy --manifest-path runtime/Cargo.toml --all-targets -- -D warnings
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 25

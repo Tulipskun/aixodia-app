@@ -50,6 +50,23 @@ jobs:
           key: gradle-bc-${{ runner.os }}-${{ github.sha }}
           restore-keys: gradle-bc-${{ runner.os }}-
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runtime
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build the Rust runtime
+        # The .so is no longer committed; the APK's runtime comes from
+        # runtime/ through this step, so a release can never ship a binary that
+        # does not match the source in the tag.
+        run: bash scripts/build-runtime.sh
+
       - name: Check out private signing key
         uses: actions/checkout@v4
         with:
