@@ -33,7 +33,37 @@ in this project (D-011).
 
 ```text
 app/            Android client (.kt, Compose Material3, Room, OkHttp WS, Engine API only)
+runtime/        Rust CPU + syscall engine that runs the on-device shell (cdylib for jniLibs)
+scripts/        build-runtime.sh (rebuild the .so), release.sh (sign/publish), disk guards
 ```
+
+### The on-device runtime
+
+`runtime/` is a Rust crate that runs unmodified aarch64 Linux binaries inside the
+app's own process: an ARM64 interpreter plus a small Linux syscall layer. It is the
+`libaixodia_runtime.so` the local terminal loads through JNI
+(`local/LocalRuntime.kt`).
+
+The `.so` is **not committed**. `scripts/build-runtime.sh` builds it from
+`runtime/` with `cargo-ndk`, and the Android build runs that script
+(`buildRustRuntime` in `app/build.gradle.kts`) before packaging, so the binary in
+an APK always matches the source in the same commit.
+
+```sh
+# one-time toolchain
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/<version>"
+
+# rebuild the .so (also runs automatically in Gradle / CI)
+bash scripts/build-runtime.sh
+
+# Rust-side tests (CPU, syscalls, VFS), no Android needed
+cargo test --manifest-path runtime/Cargo.toml
+```
+
+For Kotlin-only work on a machine without the Rust/NDK toolchain, pass
+`-PaixodiaSkipRuntime` to reuse whatever `.so` is already in `jniLibs/`.
 
 ## Setup
 
