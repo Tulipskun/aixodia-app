@@ -188,6 +188,38 @@ mod tests {
     }
 
     #[test]
+    fn simd_umov_ins_lane_copy() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, pc: &mut u64, insn: u32| {
+            mem.write_u32(*pc, insn).unwrap();
+            cpu.pc = *pc;
+            *pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        // UMOV W1, V31.S[2] = 0x0e143fe1 (the tcgetattr encoding in glibc)
+        cpu.v[31] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        run(&mut cpu, &mut mem, &mut pc, 0x0E14_3FE1);
+        assert_eq!(cpu.rx(1), 0x5566_7788);
+        // UMOV X0, V0.D[1] = 0x4e183c00
+        cpu.v[0] = 0x0000_0000_0000_0001_8234_5678_9ABC_DEF0u128;
+        run(&mut cpu, &mut mem, &mut pc, 0x4E18_3C00);
+        assert_eq!(cpu.rx(0), 1);
+        // INS V0.S[1], W1 = 0x4e0c1c20: only lane 1 changes
+        cpu.wx(1, 0xCAFE_BABE, false);
+        run(&mut cpu, &mut mem, &mut pc, 0x4E0C_1C20);
+        assert_eq!(cpu.v[0], 0x0000_0000_0000_0001_CAFE_BABE9ABC_DEF0);
+        // INS V2.B[3], W5 = 0x4e071ca2
+        cpu.v[2] = 0;
+        cpu.wx(5, 0x1FF, false);
+        run(&mut cpu, &mut mem, &mut pc, 0x4E07_1CA2);
+        assert_eq!(cpu.v[2], 0xFFu128 << 24);
+    }
+
+    #[test]
     fn tty_line_discipline_echo_canonical_and_isig() {
         let mut vfs = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
         // "ls\r" echoes as "ls\r\n" and reads back as one canonical line.

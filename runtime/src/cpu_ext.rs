@@ -349,6 +349,74 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         _ => {}
     }
 
+    // UMOV / SMOV (SIMD lane -> general): e.g. MOV W1, V31.S[2] = 0x0e143fe1,
+    // MOV X0, V0.D[1] = 0x4e183c00. imm5's lowest set bit picks the element
+    // size (B/H/S/D), the remaining high bits are the lane index. U=1 sign-extends.
+    if (insn & 0x9FE0_FC00) == 0x0E00_3C00 {
+        let sign_extend = (insn >> 29) & 1 != 0;
+        let imm5 = (insn >> 16) & 0x1F;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = insn & 31;
+        let src = cpu.v[rn];
+        let (size_bits, idx) = if imm5 & 1 != 0 {
+            (8, imm5 >> 1)
+        } else if imm5 & 2 != 0 {
+            (16, imm5 >> 2)
+        } else if imm5 & 4 != 0 {
+            (32, imm5 >> 3)
+        } else if imm5 & 8 != 0 {
+            (64, imm5 >> 4)
+        } else if imm5 & 16 != 0 {
+            (64, imm5 >> 4)
+        } else {
+            return None;
+        };
+        let shift = idx * size_bits;
+        let mask: u128 = if size_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << size_bits) - 1
+        };
+        let elem = (src >> shift) & mask;
+        let value = if sign_extend && size_bits < 64 {
+            let signed = (elem << (64 - size_bits)) as u64 as i64 >> (64 - size_bits);
+            signed as u64 as u32 as u64
+        } else {
+            elem as u64
+        };
+        cpu.wx(rd, value, size_bits == 64);
+        return Some(Step::Continue);
+    }
+
+    // INS (general -> SIMD lane): e.g. MOV V0.S[1], W1 = 0x4e0c1c20,
+    // MOV V0.D[1], X1 = 0x4e181c20. Same imm5 size/index decoding as UMOV.
+    if (insn & 0x9FE0_FC00) == 0x0E00_1C00 && (insn >> 29) & 1 == 0 {
+        let imm5 = (insn >> 16) & 0x1F;
+        let rn = (insn >> 5) & 31;
+        let rd = (insn & 31) as usize;
+        let src = cpu.rx(rn);
+        let (size_bits, idx) = if imm5 & 1 != 0 {
+            (8, imm5 >> 1)
+        } else if imm5 & 2 != 0 {
+            (16, imm5 >> 2)
+        } else if imm5 & 4 != 0 {
+            (32, imm5 >> 3)
+        } else if imm5 & 16 != 0 {
+            (64, imm5 >> 4)
+        } else {
+            return None;
+        };
+        let shift = idx * size_bits;
+        let mask: u128 = if size_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << size_bits) - 1
+        };
+        let elem = (src as u128) & mask;
+        cpu.v[rd] = (cpu.v[rd] & !(mask << shift)) | (elem << shift);
+        return Some(Step::Continue);
+    }
+
     // DUP (general): e.g. DUP V0.16B, W1 = 0x4e010c20
     if (insn & 0xBFE0_FC00) == 0x0E00_0C00 {
         let q = (insn >> 30) & 1 != 0;
