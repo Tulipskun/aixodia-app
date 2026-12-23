@@ -135,8 +135,9 @@ class MainActivity : ComponentActivity() {
                             onBack = { nav.back() },
                         )
                         Place.LocalTerminal -> LocalTerminalScreen(
-                        onBack = { nav.back() },
-                    )
+                            settings = c.settings,
+                            onBack = { nav.back() },
+                        )
                     Place.Settings -> SettingsScreen(
                             settings = c.settings,
                             history = c.historyApi,

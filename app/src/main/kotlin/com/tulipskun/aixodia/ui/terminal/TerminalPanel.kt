@@ -135,7 +135,7 @@ import com.tulipskun.aixodia.R
 import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.data.remote.TermEvent
 import com.tulipskun.aixodia.data.remote.TermState
-import com.tulipskun.aixodia.data.remote.TerminalSocket
+import com.tulipskun.aixodia.data.remote.TerminalBackend
 import com.tulipskun.aixodia.term.KeyMods
 import com.tulipskun.aixodia.term.TerminalEmulator
 import com.tulipskun.aixodia.term.TerminalKeys
@@ -208,7 +208,7 @@ private const val KEY_REPEAT_MS = 100L
  * fresh page even though the same shell never went away. This holder is created
  * once per screen and handed to every composition of [TerminalWindow].
  */
-class TerminalUiState(private val socket: TerminalSocket) {
+class TerminalUiState(private val socket: TerminalBackend) {
     /** One emulator per tab, kept across hide/show. Main thread only. */
     val emulators = mutableMapOf<String, TerminalEmulator>()
 
@@ -311,7 +311,7 @@ class TerminalUiState(private val socket: TerminalSocket) {
  */
 @Composable
 fun TerminalWindow(
-    socket: TerminalSocket,
+    socket: TerminalBackend,
     ui: TerminalUiState,
     /** The system back button: leave the window, the shells still running. */
     onLeave: () -> Unit,
@@ -392,7 +392,7 @@ fun TerminalWindow(
         // while the terminal has tabs. It is started here, on the first open,
         // and deliberately not stopped when the window is hidden: going back to
         // the chat must not hang up a live shell.
-        TerminalLiveService.start(context)
+        if (socket.keepProcessAlive) TerminalLiveService.start(context)
         socket.open()
         onDispose {
             // The shell outlives this window; its modes must outlive it too.
@@ -421,7 +421,7 @@ fun TerminalWindow(
                     // If the system stopped the service while the task was
                     // still around, coming back restores the foreground
                     // protection before any socket is touched.
-                    TerminalLiveService.start(context)
+                    if (socket.keepProcessAlive) TerminalLiveService.start(context)
                     socket.setAppVisible(true)
                 }
                 Lifecycle.Event.ON_STOP -> socket.setAppVisible(false)
@@ -1677,7 +1677,7 @@ internal fun HoldableKeyChip(
  */
 @Composable
 private fun TerminalComposer(
-    socket: TerminalSocket,
+    socket: TerminalBackend,
     field: TextFieldValue,
     onFieldChange: (TextFieldValue) -> Unit,
     directInput: Boolean = false,

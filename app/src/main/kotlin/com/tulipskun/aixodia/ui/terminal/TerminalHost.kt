@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tulipskun.aixodia.data.remote.ClientToken
 import com.tulipskun.aixodia.data.remote.HistoryApi
+import com.tulipskun.aixodia.data.remote.RemoteTerminalBackend
 import com.tulipskun.aixodia.data.remote.RoomClient
 import com.tulipskun.aixodia.data.remote.TerminalSocket
 import com.tulipskun.aixodia.HapticStrength
@@ -48,7 +49,7 @@ fun TerminalHost(
     LaunchedEffect(runtime) {
         if (runtime == null) {
             val socket = TerminalSocket(settings, history, room, clientToken)
-            runtime = socket to TerminalUiState(socket)
+            runtime = socket to TerminalUiState(RemoteTerminalBackend(socket))
         }
     }
     val context = LocalContext.current
@@ -78,6 +79,7 @@ fun TerminalHost(
         return
     }
     val (socket, ui) = current
+    val backend = remember(socket) { RemoteTerminalBackend(socket) }
     val haptics by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
         initialValue = HapticStrength.LIGHT,
     )
@@ -85,7 +87,7 @@ fun TerminalHost(
     val keyboardHeightPx by settings.keyboardHeightFlow.collectAsStateWithLifecycle(initialValue = 0)
     val scope = rememberCoroutineScope()
     TerminalWindow(
-        socket = socket,
+        socket = backend,
         ui = ui,
         onLeave = onLeave,
         haptics = haptics,
