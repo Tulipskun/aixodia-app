@@ -231,8 +231,10 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // LD1/ST1 1-reg (e.g. LD1 {V1.16B}, [X2] = 0x4c407041)
-    if (insn & 0xBFBF_F000) == 0x0C40_7000 || (insn & 0xBFBF_F000) == 0x0C00_7000 {
+    // LD1/ST1 1-reg (e.g. LD1 {V1.16B}, [X2] = 0x4c407041), incl. post-index
+    // forms (LD1 {V1.16B}, [X2], #16 = 0x4cdf7041; Rm=31 means immediate).
+    let ld1_post = (insn & 0xBFC0_F000) == 0x0CC0_7000;
+    if ld1_post || (insn & 0xBFBF_F000) == 0x0C40_7000 || (insn & 0xBFBF_F000) == 0x0C00_7000 {
         let q = (insn >> 30) & 1 != 0;
         let load = (insn >> 22) & 1 != 0;
         let rn = (insn >> 5) & 31;
@@ -256,6 +258,19 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         } else {
             mem.write_u64(addr, cpu.v[rt] as u64)
         };
+        if r.is_ok() && ld1_post {
+            let rm = (insn >> 16) & 31;
+            let amt = if rm == 31 {
+                if q {
+                    16
+                } else {
+                    8
+                }
+            } else {
+                cpu.rx(rm)
+            };
+            cpu.wx_sp(rn, addr.wrapping_add(amt), true);
+        }
         return Some(match r {
             Ok(()) => Step::Continue,
             Err(e) => Step::Fault(e),
@@ -512,52 +527,85 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = if q { res } else { res & (u64::MAX as u128) };
         return Some(Step::Continue);
     }
-    // SIMD UMAXP (register): e.g. umaxp v5.16b, v2.16b, v2.16b (0x6e22a445)
-    if (insn & 0xBF20_FC00) == 0x2E20_A400 {
+    // SIMD pairwise ADDP/SMAXP/UMAXP/SMINP/UMINP (register): low half of the
+    // destination is the pairwise op over Rn pairs, high half over Rm pairs.
+    // e.g. addp v5.16b, v2.16b, v2.16b (0x4e22bc45), umaxp (0x6e22a445).
+    {
+        let key = insn & 0xBF20_FC00;
+        #[derive(Clone, Copy, PartialEq)]
+        enum PairOp {
+            Add,
+            SMax,
+            UMax,
+            SMin,
+            UMin,
+        }
+        let pair_op = match key {
+            0x0E20_BC00 => Some(PairOp::Add),
+            0x0E20_A400 => Some(PairOp::SMax),
+            0x2E20_A400 => Some(PairOp::UMax),
+            0x0E20_AC00 => Some(PairOp::SMin),
+            0x2E20_AC00 => Some(PairOp::UMin),
+            _ => None,
+        };
+        if let Some(op) = pair_op {
+            let q = (insn >> 30) & 1 != 0;
+            let size = (insn >> 22) & 3;
+            let rm = ((insn >> 16) & 31) as usize;
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let a = cpu.v[rn];
+            let b = cpu.v[rm];
+            let ebits = 8u32 << size;
+            let total = if q { 128 } else { 64 };
+            let lanes = total / ebits;
+            let half = lanes / 2;
+            let emask: u128 = if ebits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << ebits) - 1
+            };
+            let lane = |v: u128, i: u32| -> u128 { (v >> (i * ebits)) & emask };
+            let sext = |x: u128| -> i128 { ((x << (128 - ebits)) as i128) >> (128 - ebits) };
+            let apply = |x: u128, y: u128| -> u128 {
+                match op {
+                    PairOp::Add => x.wrapping_add(y) & emask,
+                    PairOp::UMax => x.max(y),
+                    PairOp::UMin => x.min(y),
+                    PairOp::SMax => (sext(x).max(sext(y)) as u128) & emask,
+                    PairOp::SMin => (sext(x).min(sext(y)) as u128) & emask,
+                }
+            };
+            let mut res = 0u128;
+            for i in 0..half {
+                let lo = apply(lane(a, 2 * i), lane(a, 2 * i + 1));
+                let hi = apply(lane(b, 2 * i), lane(b, 2 * i + 1));
+                res |= lo << (i * ebits);
+                res |= hi << ((half + i) * ebits);
+            }
+            cpu.v[rd] = if q { res } else { res & (u64::MAX as u128) };
+            return Some(Step::Continue);
+        }
+    }
+    // SIMD EXT (extract): result bytes are a window over Rn||Rm concatenation.
+    if (insn & 0xBF20_8000) == 0x2E00_0000 {
         let q = (insn >> 30) & 1 != 0;
-        let size = (insn >> 22) & 3;
         let rm = ((insn >> 16) & 31) as usize;
+        let imm4 = ((insn >> 11) & 0xF) as usize;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
-        let a = cpu.v[rn];
-        let b = cpu.v[rm];
+        let nbytes = if q { 16 } else { 8 };
         let mut res = 0u128;
-        let bytes = if q { 16 } else { 8 };
-        match size {
-            0 => {
-                let half = bytes / 2;
-                for i in 0..half {
-                    let lo = ((a >> (2 * i * 8)) as u8).max((a >> ((2 * i + 1) * 8)) as u8) as u128;
-                    let hi = ((b >> (2 * i * 8)) as u8).max((b >> ((2 * i + 1) * 8)) as u8) as u128;
-                    res |= lo << (i * 8);
-                    res |= hi << ((half + i) * 8);
-                }
-            }
-            1 => {
-                let half = (bytes / 2) / 2;
-                for i in 0..half {
-                    let lo =
-                        ((a >> (2 * i * 16)) as u16).max((a >> ((2 * i + 1) * 16)) as u16) as u128;
-                    let hi =
-                        ((b >> (2 * i * 16)) as u16).max((b >> ((2 * i + 1) * 16)) as u16) as u128;
-                    res |= lo << (i * 16);
-                    res |= hi << ((half + i) * 16);
-                }
-            }
-            2 => {
-                let half = (bytes / 4) / 2;
-                for i in 0..half {
-                    let lo =
-                        ((a >> (2 * i * 32)) as u32).max((a >> ((2 * i + 1) * 32)) as u32) as u128;
-                    let hi =
-                        ((b >> (2 * i * 32)) as u32).max((b >> ((2 * i + 1) * 32)) as u32) as u128;
-                    res |= lo << (i * 32);
-                    res |= hi << ((half + i) * 32);
-                }
-            }
-            _ => return None,
+        for i in 0..nbytes {
+            let idx = imm4 + i;
+            let byte = if idx < 16 {
+                (cpu.v[rn] >> (idx * 8)) & 0xFF
+            } else {
+                (cpu.v[rm] >> ((idx - 16) * 8)) & 0xFF
+            };
+            res |= byte << (i * 8);
         }
-        cpu.v[rd] = if q { res } else { res & (u64::MAX as u128) };
+        cpu.v[rd] = res;
         return Some(Step::Continue);
     }
     // SIMD SHRN / SHRN2: e.g. shrn v5.8b, v2.8h, #0x4 (0x0f0c8445)
@@ -885,6 +933,54 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         if mode == 1 || mode == 3 {
             cpu.wx_sp(rn, base.wrapping_add(imm7 as u64), true);
         }
+        return Some(Step::Continue);
+    }
+    // SIMD ADDHN/SUBHN/RADDHN/RSUBHN (narrowing, Q=0 forms emitted by compilers)
+    if (insn & 0x1F20_DC00) == 0x0E20_4000 {
+        let u = (insn >> 29) & 1 != 0;
+        let sub = (insn >> 13) & 1 != 0;
+        let rounding = u;
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        if size == 3 || (insn >> 30) & 1 != 0 {
+            return None;
+        }
+        let se = 16u32 << size; // source element bits
+        let de = se / 2; // destination element bits
+        let lanes = 64 / de;
+        let smask: u128 = if se >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << se) - 1
+        };
+        let dmask: u128 = (1u128 << de) - 1;
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let mut res: u128 = 0;
+        for i in 0..lanes {
+            let av = (a >> (i * se)) & smask;
+            let bv = (b >> (i * se)) & smask;
+            let lane: u128 = if rounding {
+                let sext = |v: u128| -> i128 {
+                    let s = v << (128 - se);
+                    (s as i128) >> (128 - se)
+                };
+                let t = if sub {
+                    sext(av) - sext(bv)
+                } else {
+                    sext(av) + sext(bv)
+                };
+                ((t + (1i128 << (se - 1))) >> se) as u128
+            } else if sub {
+                av.wrapping_sub(bv)
+            } else {
+                av.wrapping_add(bv)
+            };
+            res |= (lane & dmask) << (i * de);
+        }
+        cpu.v[rd] = res;
         return Some(Step::Continue);
     }
     // SIMD bitwise ORR/AND/EOR/BIC 8B/16B

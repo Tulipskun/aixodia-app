@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::tty::TtyState;
@@ -147,6 +148,26 @@ impl Vfs {
         }
     }
 
+    /// Positional read for file-backed mmap; short at EOF, EBADF for non-files.
+    pub fn read_at(&mut self, fd: i32, offset: u64, len: usize) -> Result<Vec<u8>, i64> {
+        match self.fds.get(&fd) {
+            Some(Fd::File(f)) => {
+                let mut buf = vec![0u8; len];
+                let mut done = 0usize;
+                while done < len {
+                    match f.read_at(&mut buf[done..], offset + done as u64) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(_) => return Err(EINVAL),
+                    }
+                }
+                buf.truncate(done);
+                Ok(buf)
+            }
+            _ => Err(EBADF),
+        }
+    }
+
     pub fn write(&mut self, fd: i32, data: &[u8]) -> i64 {
         match self.fds.get_mut(&fd) {
             Some(Fd::Stdout) => {
@@ -173,6 +194,24 @@ impl Vfs {
             _ => return EINVAL,
         };
         f.seek(pos).map(|n| n as i64).unwrap_or(EINVAL)
+    }
+
+    /// (mode, size, dev, ino) for fstat. dev/ino must be the host file's:
+    /// the dynamic loader dedupes objects by file id, and all-zero ids make
+    /// every library look like an already-loaded one.
+    pub fn fstat(&self, fd: i32) -> Option<(u32, i64, u64, u64)> {
+        match self.fds.get(&fd) {
+            Some(Fd::File(f)) => f.metadata().ok().map(|m| {
+                (
+                    if m.is_dir() { 0o040755 } else { 0o100644 },
+                    m.len() as i64,
+                    m.dev(),
+                    m.ino(),
+                )
+            }),
+            Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => Some((0o020620, 0, 0, 0)),
+            None => None,
+        }
     }
 
     pub fn is_tty(&self, fd: i32) -> bool {

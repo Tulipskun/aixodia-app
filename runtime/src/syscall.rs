@@ -106,6 +106,8 @@ pub fn dispatch(
     let a1 = cpu.rx(1);
     let a2 = cpu.rx(2);
     let a3 = cpu.rx(3);
+    let a4 = cpu.rx(4);
+    let a5 = cpu.rx(5);
 
     let ret = match nr {
         SYS_EXIT | SYS_EXIT_GROUP => return SysOutcome::Exit(a0 as i32),
@@ -195,6 +197,11 @@ pub fn dispatch(
                     Ok(m) => {
                         let mut st = [0u8; 128];
                         let mode: u32 = if m.is_dir() { 0o040755 } else { 0o100755 };
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            st[0..8].copy_from_slice(&m.dev().to_le_bytes());
+                            st[8..16].copy_from_slice(&m.ino().to_le_bytes());
+                        }
                         st[16..20].copy_from_slice(&mode.to_le_bytes());
                         st[20..24].copy_from_slice(&1u32.to_le_bytes());
                         st[48..56].copy_from_slice(&(m.len() as i64).to_le_bytes());
@@ -209,16 +216,19 @@ pub fn dispatch(
         },
         SYS_FSTAT => {
             let mut st = [0u8; 128];
-            let mode: u32 = if vfs.is_tty(a0 as i32) {
-                0o020620
-            } else {
-                0o100644
-            };
-            st[16..20].copy_from_slice(&mode.to_le_bytes());
-            st[20..24].copy_from_slice(&1u32.to_le_bytes());
-            st[56..60].copy_from_slice(&4096i32.to_le_bytes());
-            let _ = mem.write_bytes(a1, &st);
-            0
+            match vfs.fstat(a0 as i32) {
+                Some((mode, size, dev, ino)) => {
+                    st[0..8].copy_from_slice(&dev.to_le_bytes());
+                    st[8..16].copy_from_slice(&ino.to_le_bytes());
+                    st[16..20].copy_from_slice(&mode.to_le_bytes());
+                    st[20..24].copy_from_slice(&1u32.to_le_bytes());
+                    st[48..56].copy_from_slice(&size.to_le_bytes());
+                    st[56..60].copy_from_slice(&4096i32.to_le_bytes());
+                    let _ = mem.write_bytes(a1, &st);
+                    0
+                }
+                None => EBADF,
+            }
         }
         SYS_CLOCK_GETTIME => {
             let d = std::time::SystemTime::now()
@@ -336,8 +346,29 @@ pub fn dispatch(
         }
         SYS_BRK => mem.brk(a0) as i64,
         SYS_MMAP => {
+            const MAP_FIXED: u64 = 0x10;
+            const MAP_ANONYMOUS: u64 = 0x20;
             let prot = Prot::from_linux(a2);
-            if a0 != 0 && (a3 & 0x10) != 0 {
+            if a3 & MAP_ANONYMOUS == 0 && (a4 as i64) >= 0 {
+                // File-backed: the dynamic loader maps ELF segments this way
+                // and expects the file's bytes, not zero pages.
+                match vfs.read_at(a4 as i32, a5, a1 as usize) {
+                    Ok(mut data) => {
+                        let addr = if a3 & MAP_FIXED != 0 || a0 != 0 {
+                            mem.map_fixed(a0, a1, prot);
+                            a0
+                        } else {
+                            mem.map_anon(a1, prot)
+                        };
+                        data.resize(a1 as usize, 0);
+                        match mem.write_bytes(addr, &data) {
+                            Ok(()) => addr as i64,
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    Err(e) => e,
+                }
+            } else if a0 != 0 && a3 & MAP_FIXED != 0 {
                 mem.map_fixed(a0, a1, prot);
                 a0 as i64
             } else {
