@@ -285,10 +285,18 @@ mod tests {
             0
         );
         assert_eq!(mem.read_u64(base + 16).unwrap(), 40 | (132 << 16));
-        // TCGETS: 60-byte buffer, lflag (ISIG|ICANON|ECHO|ECHOE) at offset 12
+        // TCGETS: the kernel writes 36 bytes, lflag at offset 12. Bytes
+        // past 36 are the caller's own stack: a 60-byte write here smashed
+        // dash's canary the moment interactive mode asked for its termios.
+        mem.write_bytes(base + 32 + 36, &[0xAA; 24]).unwrap();
         assert_eq!(
             ioctl(&mut cpu, &mut mem, &mut vfs, &mut sigs, 0x5401, base + 32),
             0
+        );
+        assert_eq!(
+            mem.read_bytes(base + 32 + 36, 24).unwrap(),
+            vec![0xAA; 24],
+            "TCGETS must not write past the 36-byte kernel termios"
         );
         let lflag = |mem: &GuestMemory, at: u64| {
             u32::from_le_bytes(mem.read_bytes(at + 12, 4).unwrap().try_into().unwrap())
@@ -374,5 +382,46 @@ mod tests {
         let child_pid = rt.proc.mem.read_u64(base + 0x40).unwrap();
         assert!(child_pid > 1, "child pid stored, got {child_pid}");
         assert!(rt.proc.children.is_empty());
+    }
+
+    #[test]
+    fn stdin_read_blocks_until_a_line_arrives() {
+        let base = 0x0040_0000u64;
+        // read(0, buf, 16); exit_group(x0) — the exit code is the byte count.
+        let insns: [u32; 7] = [
+            movz(8, 63),
+            movz(0, 0),
+            adr(1, 32),
+            movz(2, 16),
+            SVC0,
+            movz(8, 93),
+            SVC0,
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc.mem.write_u32(base + (i as u64) * 4, *w).unwrap();
+        }
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x800);
+        // No input yet: the read suspends the slice at the svc instead of
+        // returning 0, which the guest would take for EOF and exit on.
+        assert_eq!(rt.run(100), RunResult::StepLimit);
+        assert_eq!(rt.proc.cpu.pc, base + 16, "pc rewound to the read svc");
+        // A canonical line arrives; the same read now returns it.
+        rt.proc.vfs.write_stdin(b"hi\r");
+        assert_eq!(rt.run(100), RunResult::Exited(3));
+        assert_eq!(rt.proc.mem.read_bytes(base + 40, 3).unwrap(), b"hi\n");
+    }
+
+    #[test]
+    fn veof_on_an_empty_line_yields_one_eof() {
+        let mut vfs = crate::vfs::Vfs::new(PathBuf::from("/tmp"));
+        vfs.write_stdin(b"\x04");
+        assert!(vfs.tty.stdin_eof_pending());
+        assert!(vfs.read(0, 100).unwrap().is_empty());
+        assert!(
+            !vfs.tty.stdin_eof_pending(),
+            "the EOF is delivered once; later reads block until input"
+        );
     }
 }

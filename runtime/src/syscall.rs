@@ -29,6 +29,9 @@ pub const SYS_WRITEV: u64 = 66;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+pub const SYS_KILL: u64 = 129;
+pub const SYS_GETPGRP: u64 = 154;
+pub const SYS_GETPGID: u64 = 155;
 pub const SYS_UNAME: u64 = 160;
 pub const SYS_GETPID: u64 = 172;
 pub const SYS_GETUID: u64 = 174;
@@ -86,6 +89,8 @@ const TCSETSF: u64 = 0x5404;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const FIONREAD: u64 = 0x541B;
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
 
 fn write_uts_field(mem: &mut GuestMemory, base: u64, off: u64, s: &str) {
     let mut field = [0u8; 65];
@@ -308,13 +313,15 @@ pub fn dispatch(
                             Err(_) => EFAULT,
                         }
                     }
-                    TCSETS | TCSETSW | TCSETSF => match mem.read_bytes(a2, 60) {
-                        Ok(buf) => {
-                            vfs.tty.termios_from_bytes(&buf);
-                            0
+                    TCSETS | TCSETSW | TCSETSF => {
+                        match mem.read_bytes(a2, crate::tty::KERNEL_TERMIOS_LEN) {
+                            Ok(buf) => {
+                                vfs.tty.termios_from_bytes(&buf);
+                                0
+                            }
+                            Err(_) => EFAULT,
                         }
-                        Err(_) => EFAULT,
-                    },
+                    }
                     TIOCGWINSZ => {
                         let mut buf = [0u8; 8];
                         buf[0..2].copy_from_slice(&vfs.tty.winsize_rows.to_le_bytes());
@@ -329,6 +336,22 @@ pub fn dispatch(
                             vfs.tty.winsize_rows = u16::from_le_bytes([b[0], b[1]]);
                             vfs.tty.winsize_cols = u16::from_le_bytes([b[2], b[3]]);
                             vfs.pending_signals.push_back(SIGWINCH);
+                            0
+                        }
+                        Err(_) => EFAULT,
+                    },
+                    // Job-control startup asks who owns the terminal: an
+                    // unanswered TIOCGPGRP leaves whatever was in the
+                    // caller's buffer (0) there, dash reads a foreign
+                    // process group and loops sending itself SIGTTIN
+                    // forever — the prompt never appears.
+                    TIOCGPGRP => match mem.write_bytes(a2, &vfs.tty.fg_pgrp.to_le_bytes()) {
+                        Ok(()) => 0,
+                        Err(_) => EFAULT,
+                    },
+                    TIOCSPGRP => match mem.read_bytes(a2, 4) {
+                        Ok(b) => {
+                            vfs.tty.fg_pgrp = i32::from_le_bytes(b.try_into().unwrap());
                             0
                         }
                         Err(_) => EFAULT,
@@ -384,6 +407,31 @@ pub fn dispatch(
             0
         }
         SYS_SET_TID_ADDRESS => 1,
+        SYS_KILL => {
+            let pid = a0 as i32;
+            let sig = a1 as i32;
+            if sig == 0 {
+                if pid == 0 || pid == 1 || pid == -1 {
+                    0
+                } else {
+                    -3
+                }
+            } else if !(1..=64).contains(&sig) {
+                EINVAL
+            } else if pid == 0 || pid == 1 || pid == -1 || pid < 0 {
+                // This process is the terminal's only process group, so
+                // process-group and self kills both land here.
+                vfs.pending_signals.push_back(sig);
+                0
+            } else {
+                -3 // ESRCH: no such guest pid
+            }
+        }
+        SYS_GETPGRP => vfs.tty.fg_pgrp as i64,
+        SYS_GETPGID => match a0 as i32 {
+            0 | 1 => vfs.tty.fg_pgrp as i64,
+            _ => -3,
+        },
         SYS_GETPID | SYS_GETTID => 1,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         SYS_UNAME => {

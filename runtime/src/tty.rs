@@ -25,6 +25,14 @@ const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VSUSP: usize = 10;
 
+/// Bytes of the kernel `struct termios` (asm-generic termbits.h): four
+/// tcflag_t fields, the line discipline byte and 19 control characters.
+/// TCGETS writes exactly this many bytes to the pointer it is given, and
+/// glibc's tcgetattr hands it a 36-byte kernel struct on its own stack —
+/// writing the 60-byte userspace struct (with c_ispeed/c_ospeed) over it
+/// smashed the caller's stack canary.
+pub const KERNEL_TERMIOS_LEN: usize = 36;
+
 #[derive(Clone)]
 pub struct TtyState {
     pub iflag: u32,
@@ -38,6 +46,9 @@ pub struct TtyState {
     pub fg_pgrp: i32,
     readable: VecDeque<u8>,
     canon: Vec<u8>,
+    /// A ^D typed on an empty canonical line: the next read returns 0
+    /// (EOF) exactly once, as a real tty does, instead of blocking.
+    eof_pending: bool,
 }
 
 impl Default for TtyState {
@@ -61,6 +72,7 @@ impl Default for TtyState {
             fg_pgrp: 1,
             readable: VecDeque::new(),
             canon: Vec::new(),
+            eof_pending: false,
         }
     }
 }
@@ -75,9 +87,19 @@ impl TtyState {
     }
 
     pub fn read(&mut self, len: usize) -> Vec<u8> {
+        if self.readable.is_empty() && self.eof_pending {
+            self.eof_pending = false;
+            return Vec::new();
+        }
         self.readable
             .drain(..len.min(self.readable.len()))
             .collect()
+    }
+
+    /// Whether the next stdin read should return EOF (a ^D on an empty
+    /// canonical line) rather than block waiting for input.
+    pub fn stdin_eof_pending(&self) -> bool {
+        self.eof_pending
     }
 
     pub fn push_readable(&mut self, bytes: &[u8]) {
@@ -122,6 +144,9 @@ impl TtyState {
             if self.lflag & ICANON != 0 {
                 if c == self.cc[VEOF] {
                     let line: Vec<u8> = self.canon.drain(..).collect();
+                    if line.is_empty() {
+                        self.eof_pending = true;
+                    }
                     self.readable.extend(line);
                     continue;
                 }
@@ -156,10 +181,10 @@ impl TtyState {
         }
     }
 
-    /// 60-byte userspace termios buffer; the kernel layout (36 bytes) lives
-    /// in the first 36 bytes: iflag@0 oflag@4 cflag@8 lflag@12 line@16 cc@17.
-    pub fn termios_to_bytes(&self) -> [u8; 60] {
-        let mut buf = [0u8; 60];
+    /// The kernel termios layout: iflag@0 oflag@4 cflag@8 lflag@12
+    /// line@16 cc@17, 36 bytes in all ([`KERNEL_TERMIOS_LEN`]).
+    pub fn termios_to_bytes(&self) -> [u8; KERNEL_TERMIOS_LEN] {
+        let mut buf = [0u8; KERNEL_TERMIOS_LEN];
         buf[0..4].copy_from_slice(&self.iflag.to_le_bytes());
         buf[4..8].copy_from_slice(&self.oflag.to_le_bytes());
         buf[8..12].copy_from_slice(&self.cflag.to_le_bytes());

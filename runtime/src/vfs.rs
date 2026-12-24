@@ -217,4 +217,8 @@ impl Vfs {
     pub fn is_tty(&self, fd: i32) -> bool {
         matches!(self.fds.get(&fd), Some(Fd::Stdin | Fd::Stdout | Fd::Stderr))
     }
+
+    pub fn is_stdin(&self, fd: i32) -> bool {
+        matches!(self.fds.get(&fd), Some(Fd::Stdin))
+    }
 }

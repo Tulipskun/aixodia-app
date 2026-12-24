@@ -17,6 +17,7 @@ pub enum RunResult {
 }
 
 // aarch64 syscall numbers handled by the process loop itself
+const SYS_READ: u64 = 63;
 const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_WAIT4: u64 = 260;
@@ -41,6 +42,10 @@ pub struct Proc {
     pub children: Vec<Proc>,
     /// Encoded wait status once exited (exit code << 8, or killing signal).
     pub wait_status: Option<i32>,
+    /// Set when a blocking wait4 suspended in `do_wait4`: the run loop
+    /// rewinds to the wait4 svc and ends the slice instead of returning
+    /// a fake pid 0 the guest would spin on.
+    wait_suspended: bool,
 }
 
 impl Proc {
@@ -54,6 +59,7 @@ impl Proc {
             pending_signals: VecDeque::new(),
             children: Vec::new(),
             wait_status: None,
+            wait_suspended: false,
         }
     }
 
@@ -114,11 +120,17 @@ impl Proc {
                 }
             },
             h => {
-                // Simplified frame: signum on the stack and in x0, and the
-                // interrupted pc in x30 so a plain `ret` resumes the guest.
-                // (A real kernel frame + sigreturn trampoline is out of scope.)
-                self.cpu.sp = self.cpu.sp.wrapping_sub(16);
-                let _ = self.mem.write_u64(self.cpu.sp, sig as u64);
+                // Simplified delivery: signum in x0 (where the kernel puts
+                // it) and the interrupted pc in x30, so a plain `ret`
+                // resumes the guest. sp is left exactly as it was: the
+                // interrupted function's epilogue pops its saved x29/x30
+                // from slots relative to sp, and shifting sp by a fake
+                // frame (the old sp-16 write) made it pop the wrong slots
+                // on return — dash's wait4 epilogue loaded a stack-data
+                // pointer as its return address and jumped into the argv
+                // strings. (A real kernel frame + sigreturn trampoline,
+                // which SA_SIGINFO handlers receive in x1/x2, is out of
+                // scope.)
                 self.cpu.wx(0, sig as u64, true);
                 self.cpu.x[30] = self.cpu.pc;
                 self.cpu.pc = h;
@@ -152,6 +164,7 @@ impl Proc {
             pending_signals: VecDeque::new(),
             children: Vec::new(),
             wait_status: None,
+            wait_suspended: false,
         };
         self.children.push(child);
         pid as i64
@@ -237,26 +250,31 @@ impl Proc {
             return 0; // WNOHANG: child exists but has not been run to exit
         }
         let mut child = self.children.remove(idx);
-        // Run the child to completion in slices so the parent is suspended
-        // exactly like a blocking wait4.
-        let mut guard = 0;
-        let result = loop {
-            let r = child.run(1_000_000);
-            guard += 1;
-            if r != RunResult::StepLimit || guard >= 200 {
-                break r;
-            }
-        };
+        // One terminal serves parent and child alike: input fed to the
+        // parent between slices has to reach the child, and termios or
+        // line input the child consumed has to come back. Sync it both
+        // ways around the child's slice, as a real shared tty would.
+        child.vfs.tty = self.vfs.tty.clone();
+        let result = child.run(1_000_000);
+        self.vfs.tty = child.vfs.tty.clone();
+        self.vfs
+            .pending_signals
+            .append(&mut child.vfs.pending_signals);
         if result == RunResult::StepLimit {
+            // The child is still running (computing, or blocked on input):
+            // keep it and suspend the parent at the wait4 svc. The next
+            // slice re-enters here, re-syncs the tty and runs it further;
+            // signals queued meanwhile are delivered by the parent's run
+            // loop before pc reaches the svc again.
             self.children.insert(idx, child);
+            self.wait_suspended = true;
             return 0;
         }
         let status = child.wait_status.unwrap_or(0);
-        // The child's buffered output belongs to the shared terminal.
+        // The child's buffered output belongs to the shared terminal. Its
+        // tty was synced back above, unread input included.
         self.vfs.stdout_buf.extend_from_slice(&child.vfs.stdout_buf);
         self.vfs.stderr_buf.extend_from_slice(&child.vfs.stderr_buf);
-        let leftover = child.vfs.tty.take_readable();
-        self.vfs.tty.push_readable(&leftover);
         self.pending_signals.push_back(SIGCHLD);
         if status_ptr != 0
             && self
@@ -283,6 +301,22 @@ impl Proc {
                 Step::Continue => {}
                 Step::Syscall(_) => {
                     let nr = self.cpu.rx(8);
+                    // A read on an empty tty stdin blocks on a real terminal;
+                    // here it must not return 0, which the guest reads as
+                    // EOF and exits on (an interactive shell died on its
+                    // first prompt). Suspend the slice with pc rewound to
+                    // the svc so the read re-executes once input arrives.
+                    // A ^D on an empty line is excepted: eof_pending makes
+                    // that read return 0 exactly once, as a tty does.
+                    if nr == SYS_READ
+                        && self.cpu.rx(2) > 0
+                        && self.vfs.is_stdin(self.cpu.rx(0) as i32)
+                        && self.vfs.tty.readable_len() == 0
+                        && !self.vfs.tty.stdin_eof_pending()
+                    {
+                        self.cpu.pc = cur_pc;
+                        return RunResult::StepLimit;
+                    }
                     match nr {
                         SYS_CLONE => {
                             let pid = self.do_clone();
@@ -293,7 +327,12 @@ impl Proc {
                             self.cpu.wx(0, ret as u64, true);
                         }
                         SYS_WAIT4 => {
+                            self.wait_suspended = false;
                             let ret = self.do_wait4();
+                            if self.wait_suspended {
+                                self.cpu.pc = cur_pc;
+                                return RunResult::StepLimit;
+                            }
                             self.cpu.wx(0, ret as u64, true);
                         }
                         _ => {
