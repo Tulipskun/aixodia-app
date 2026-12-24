@@ -23,6 +23,7 @@ pub const SYS_IOCTL: u64 = 29;
 pub const SYS_OPENAT: u64 = 56;
 pub const SYS_CLOSE: u64 = 57;
 pub const SYS_LSEEK: u64 = 62;
+pub const SYS_GETDENTS64: u64 = 61;
 pub const SYS_READ: u64 = 63;
 pub const SYS_WRITE: u64 = 64;
 pub const SYS_WRITEV: u64 = 66;
@@ -44,6 +45,7 @@ pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_GETRANDOM: u64 = 278;
+pub const SYS_FACCESSAT2: u64 = 291;
 
 const ENOSYS: i64 = -38;
 const EFAULT: i64 = -14;
@@ -116,6 +118,13 @@ pub fn dispatch(
 
     let ret = match nr {
         SYS_EXIT | SYS_EXIT_GROUP => return SysOutcome::Exit(a0 as i32),
+        SYS_GETDENTS64 => match vfs.getdents(a0 as i32, a2 as usize) {
+            Ok(data) => match mem.write_bytes(a1, &data) {
+                Ok(()) => data.len() as i64,
+                Err(_) => EFAULT,
+            },
+            Err(e) => e,
+        },
         SYS_READ => match vfs.read(a0 as i32, a2 as usize) {
             Ok(data) => match mem.write_bytes(a1, &data) {
                 Ok(()) => data.len() as i64,
@@ -169,7 +178,9 @@ pub fn dispatch(
         }
         SYS_CHDIR => 0,
         SYS_FCNTL => 0,
-        SYS_FACCESSAT => match mem.read_cstring(a1, 4096) {
+        // faccessat2 adds a flags argument (AT_EACCESS/AT_SYMLINK_NOFOLLOW)
+        // that changes nothing for this single-uid guest.
+        SYS_FACCESSAT | SYS_FACCESSAT2 => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
                 if vfs.resolve(&path).exists() {

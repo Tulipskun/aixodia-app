@@ -418,27 +418,67 @@ impl Cpu {
             }
             return Step::Continue;
         }
-        // LDR / STR (unsigned immediate offset) for B/H/W/X
+        // LDR / STR (unsigned immediate offset) for B/H/W/X.
+        // opc (bits 23-22) is the operation: 0=STR, 1=LDR, 2=LDRS to a
+        // 64-bit register, 3=LDRS to a 32-bit register. Reading bit 22
+        // alone as "load" executed LDRSW (opc=2) as a store — GNU ls
+        // died the first time it sign-loaded an index. The imm9 and
+        // register-offset forms in cpu_ext already decode opc this way.
         if (insn & 0x3F00_0000) == 0x3900_0000 {
             let size = (insn >> 30) & 3; // 0=B,1=H,2=W,3=X
-            let load = (insn >> 22) & 1 != 0;
+            let opc = (insn >> 22) & 3;
             let imm12 = ((insn >> 10) & 0xFFF) as u64;
             let rn = (insn >> 5) & 31;
             let rt = insn & 31;
             let addr = self.rx_sp(rn).wrapping_add(imm12 << size);
-            let r = if load {
-                match size {
-                    0 => mem.read_u8(addr).map(|v| self.wx(rt, v as u64, false)),
-                    1 => mem.read_u16(addr).map(|v| self.wx(rt, v as u64, false)),
-                    2 => mem.read_u32(addr).map(|v| self.wx(rt, v as u64, false)),
-                    _ => mem.read_u64(addr).map(|v| self.wx(rt, v, true)),
-                }
-            } else {
+            if opc >= 2 && size == 3 {
+                return Step::Undefined(insn, pc);
+            }
+            let r = if opc == 0 {
                 match size {
                     0 => mem.write_u8(addr, self.rx(rt) as u8),
                     1 => mem.write_u16(addr, self.rx(rt) as u16),
                     2 => mem.write_u32(addr, self.rx(rt) as u32),
                     _ => mem.write_u64(addr, self.rx(rt)),
+                }
+            } else {
+                let signed = opc >= 2;
+                let dst64 = if signed { opc == 2 } else { size == 3 };
+                match size {
+                    0 => mem.read_u8(addr).map(|v| {
+                        self.wx(
+                            rt,
+                            if signed {
+                                v as i8 as i64 as u64
+                            } else {
+                                v as u64
+                            },
+                            dst64,
+                        )
+                    }),
+                    1 => mem.read_u16(addr).map(|v| {
+                        self.wx(
+                            rt,
+                            if signed {
+                                v as i16 as i64 as u64
+                            } else {
+                                v as u64
+                            },
+                            dst64,
+                        )
+                    }),
+                    2 => mem.read_u32(addr).map(|v| {
+                        self.wx(
+                            rt,
+                            if signed {
+                                v as i32 as i64 as u64
+                            } else {
+                                v as u64
+                            },
+                            dst64,
+                        )
+                    }),
+                    _ => mem.read_u64(addr).map(|v| self.wx(rt, v, true)),
                 }
             };
             return match r {

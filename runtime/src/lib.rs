@@ -424,4 +424,176 @@ mod tests {
             "the EOF is delivered once; later reads block until input"
         );
     }
+
+    #[test]
+    fn simd_dup_element_replicates_a_lane() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        // The exact word glibc's SIMD memset faulted on in GNU ls:
+        // DUP V29.2D, V26.D[0] broadcasts lane 0 into both halves.
+        cpu.v[26] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        mem.write_u32(base, 0x4E08_075D).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[29], 0x99AA_BBCC_DDEE_FF00_99AA_BBCC_DDEE_FF00u128);
+        // DUP V0.16B, V1.B[1]: imm5 = index<<1 | 1 = 3, Q=1.
+        cpu.v[1] = 0x5A00u128; // lane 1 (the dup source) holds 0x5A
+        let insn = 0x4E00_0400 | (3 << 16) | (1 << 5);
+        mem.write_u32(base, insn).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[0], u128::from_le_bytes([0x5A; 16]));
+    }
+
+    #[test]
+    fn simd_shift_right_immediate_logical_and_arithmetic() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        // USHR D30, D27, #8 (scalar, the glibc memset word): logical.
+        cpu.v[27] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        mem.write_u32(base, 0x7F78_077E).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[30], 0x99AA_BBCC_DDEE_FF00u128 >> 8);
+        // USHR V30.4S, V27.4S, #8 = 0x6f38077e (vector form).
+        mem.write_u32(base, 0x6F38_077E).unwrap();
+        cpu.pc = base;
+        cpu.v[27] = 0x8000_0001_0000_0100_0100_0000_FF00_00FFu128;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[30], 0x0080_0000_0000_0001_0001_0000_00FF_0000u128);
+        // SSHR D30, D27, #8 (U=0): arithmetic fills with the sign bit.
+        cpu.v[27] = 0x8000_0000_0000_0000u128;
+        mem.write_u32(base, 0x5F78_077E).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[30], 0xFF80_0000_0000_0000u128);
+    }
+
+    #[test]
+    fn simd_ushl_ins_element_and_uzp1() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(base, insn).unwrap();
+            cpu.pc = base;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        // USHL V29.2D, V29.2D, V25.2D = 0x6ef947bd: lane0 <<4, lane1 >>8.
+        cpu.v[29] = (0x0001_0000_0000_0000u128 << 64) | 0x10;
+        cpu.v[25] = (0xFFFF_FFFF_FFFF_FFF8u128 << 64) | 4;
+        run(&mut cpu, &mut mem, 0x6EF9_47BD);
+        assert_eq!(cpu.v[29], (0x0000_0100_0000_0000u128 << 64) | 0x100);
+        // MOV V30.D[1], V27.D[0] = 0x6e18077e: lane copy, other lane kept.
+        cpu.v[27] = 0x1122_3344_5566_7788u128;
+        cpu.v[30] = (0xBB << 64) | 0xAA;
+        run(&mut cpu, &mut mem, 0x6E18_077E);
+        assert_eq!(cpu.v[30], (0x1122_3344_5566_7788u128 << 64) | 0xAA);
+        // UZP1 V31.4S = evens of each operand concatenated.
+        let pack = |lanes: [u32; 4]| -> u128 {
+            lanes
+                .iter()
+                .enumerate()
+                .fold(0u128, |acc, (i, v)| acc | ((*v as u128) << (32 * i)))
+        };
+        cpu.v[31] = pack([10, 11, 12, 13]);
+        cpu.v[29] = pack([20, 21, 22, 23]);
+        run(&mut cpu, &mut mem, 0x4E9D_1BFF);
+        assert_eq!(cpu.v[31], pack([10, 12, 20, 22]));
+    }
+
+    #[test]
+    fn unsigned_imm_sign_extending_loads_sign_extend() {
+        use crate::cpu::Step;
+        use crate::memory::GuestMemory;
+        let base = 0x0040_0000u64;
+        let mut mem = GuestMemory::new();
+        mem.map_fixed(base, 4096, Prot::RWX);
+        mem.write_u32(base + 0x100, 0x8000_0080).unwrap();
+        let mut cpu = crate::cpu::Cpu::new(base, base + 0x800);
+        cpu.wx(0, base + 0x100, true);
+        // LDRSW x1, [x0] (opc=2): sign-extends into the full register.
+        // Regression: bit 22 alone read as "not load", so this stored.
+        mem.write_u32(base, 0xB980_0001).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.rx(1), 0xFFFF_FFFF_8000_0080);
+        assert_eq!(
+            mem.read_u32(base + 0x100).unwrap(),
+            0x8000_0080,
+            "a load must not write"
+        );
+        // LDRSW w2, [x0] (opc=3): sign-extends to 32 bits, top zeroed.
+        mem.write_u32(base, 0xB9C0_0002).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.rx(2), 0x8000_0080);
+        // LDRSB x3, [x0] (opc=2, size=0): 0x80 sign-extends to all-ones high bits.
+        mem.write_u32(base, 0x3980_0003).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.rx(3), 0xFFFF_FFFF_FFFF_FF80);
+    }
+
+    #[test]
+    fn getdents64_walks_a_directory_by_cookie() {
+        use crate::vfs::Vfs;
+
+        let root = std::env::temp_dir().join(format!("aixodia-getdents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub/adir")).unwrap();
+        std::fs::write(root.join("sub/file1"), b"one").unwrap();
+        std::fs::write(root.join("sub/file2"), b"two").unwrap();
+
+        let mut vfs = Vfs::new(root.clone());
+        let fd = vfs.openat("/sub", 0);
+        assert!(fd >= 3, "openat dir fd: {fd}");
+
+        fn names(bytes: &[u8]) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                let reclen =
+                    u16::from_le_bytes(bytes[at + 16..at + 18].try_into().unwrap()) as usize;
+                assert!(
+                    reclen >= 20 && at + reclen <= bytes.len(),
+                    "bad reclen {reclen}"
+                );
+                let name = &bytes[at + 19..at + reclen];
+                let end = name.iter().position(|&b| b == 0).unwrap();
+                out.push(String::from_utf8_lossy(&name[..end]).into_owned());
+                at += reclen;
+            }
+            out
+        }
+
+        // A 40-byte buffer forces several calls; the cookie carries the
+        // walk across them, and an empty batch ends it.
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            let batch = vfs.getdents(fd as i32, 40).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            seen.extend(names(&batch));
+        }
+        assert_eq!(seen, [".", "..", "adir", "file1", "file2"]);
+        assert!(
+            vfs.getdents(fd as i32, 40).unwrap().is_empty(),
+            "an exhausted walk stays at the end"
+        );
+        // lseek SEEK_SET 0 rewinds the walk, as rewinddir does.
+        assert_eq!(vfs.lseek(fd as i32, 0, 0), 0);
+        assert_eq!(names(&vfs.getdents(fd as i32, 4096).unwrap()).len(), 5);
+
+        let file_fd = vfs.openat("/sub/file1", 0);
+        assert_eq!(vfs.getdents(file_fd as i32, 4096), Err(-20)); // ENOTDIR
+        assert_eq!(vfs.getdents(99, 4096), Err(-9)); // EBADF
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

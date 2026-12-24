@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::tty::TtyState;
 
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+pub const ENOTDIR: i64 = -20;
+pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
 
 pub enum Fd {
@@ -15,6 +18,14 @@ pub enum Fd {
     Stdout,
     Stderr,
     File(File),
+    /// A directory opened for reading: getdents64 walks it from `cursor`,
+    /// the index of the next entry in the virtual list (".", "..", then
+    /// the host entries by name) — the cookie d_off hands back is that
+    /// index, so the walk needs no stored position beyond it.
+    Dir {
+        host: PathBuf,
+        cursor: usize,
+    },
 }
 
 pub struct Vfs {
@@ -71,6 +82,10 @@ impl Vfs {
                     Ok(f2) => Fd::File(f2),
                     Err(_) => continue,
                 },
+                Fd::Dir { host, cursor } => Fd::Dir {
+                    host: host.clone(),
+                    cursor: *cursor,
+                },
                 Fd::Stdin => Fd::Stdin,
                 Fd::Stdout => Fd::Stdout,
                 Fd::Stderr => Fd::Stderr,
@@ -120,7 +135,12 @@ impl Vfs {
             Ok(f) => {
                 let fd = self.next_fd;
                 self.next_fd += 1;
-                self.fds.insert(fd, Fd::File(f));
+                let entry = if f.metadata().is_ok_and(|m| m.is_dir()) {
+                    Fd::Dir { host, cursor: 0 }
+                } else {
+                    Fd::File(f)
+                };
+                self.fds.insert(fd, entry);
                 fd as i64
             }
             Err(_) => ENOENT,
@@ -144,6 +164,7 @@ impl Vfs {
                 buf.truncate(n);
                 Ok(buf)
             }
+            Fd::Dir { .. } => Err(EISDIR),
             _ => Err(EBADF),
         }
     }
@@ -184,6 +205,21 @@ impl Vfs {
     }
 
     pub fn lseek(&mut self, fd: i32, off: i64, whence: i32) -> i64 {
+        // A directory's file position is the getdents64 cookie, so
+        // SEEK_SET/SEEK_CUR rewind or advance the walk (rewinddir is a
+        // SEEK_SET to 0).
+        if let Some(Fd::Dir { cursor, .. }) = self.fds.get_mut(&fd) {
+            let next = match whence {
+                0 => off,
+                1 => *cursor as i64 + off,
+                _ => return EINVAL,
+            };
+            if next < 0 {
+                return EINVAL;
+            }
+            *cursor = next as usize;
+            return next;
+        }
         let Some(Fd::File(f)) = self.fds.get_mut(&fd) else {
             return EBADF;
         };
@@ -209,9 +245,93 @@ impl Vfs {
                     m.ino(),
                 )
             }),
+            Some(Fd::Dir { host, .. }) => std::fs::metadata(host)
+                .ok()
+                .map(|m| (0o040755, m.len() as i64, m.dev(), m.ino())),
             Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => Some((0o020620, 0, 0, 0)),
             None => None,
         }
+    }
+
+    /// One getdents64 batch: linux_dirent64 records (ino@0, d_off@8,
+    /// reclen@16, type@18, name@19, NUL-padded to 8) filling at most
+    /// `count` bytes, starting at the fd's cookie. An empty result is
+    /// end-of-directory; a first record that cannot fit is EINVAL, as
+    /// in the kernel. Without this the syscall answered ENOSYS and
+    /// every directory read in the guest — `ls` first of all — failed
+    /// with "Function not implemented".
+    pub fn getdents(&mut self, fd: i32, count: usize) -> Result<Vec<u8>, i64> {
+        const DT_DIR: u8 = 4;
+        const DT_REG: u8 = 8;
+        const DT_LNK: u8 = 10;
+        let (host, cursor) = match self.fds.get(&fd) {
+            Some(Fd::Dir { host, cursor }) => (host.clone(), *cursor),
+            Some(_) => return Err(ENOTDIR),
+            None => return Err(EBADF),
+        };
+        let meta = std::fs::metadata(&host).map_err(|_| ENOENT)?;
+        let parent_ino = host
+            .parent()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.ino())
+            .unwrap_or_else(|| meta.ino());
+        // (ino, type, name): "." and ".." first, as a real getdents64
+        // stream starts, then the host entries. The host order is the
+        // filesystem's; sorting by name only keeps the walk
+        // deterministic between the calls of one listing — listings
+        // sort for display themselves.
+        let mut ents: Vec<(u64, u8, Vec<u8>)> = vec![
+            (meta.ino(), DT_DIR, b".".to_vec()),
+            (parent_ino, DT_DIR, b"..".to_vec()),
+        ];
+        let mut host_ents: Vec<_> = std::fs::read_dir(&host)
+            .map_err(|_| ENOENT)?
+            .filter_map(|e| e.ok())
+            .collect();
+        host_ents.sort_by_key(|e| e.file_name());
+        for e in host_ents {
+            let ty = e
+                .file_type()
+                .map(|t| {
+                    if t.is_dir() {
+                        DT_DIR
+                    } else if t.is_symlink() {
+                        DT_LNK
+                    } else if t.is_file() {
+                        DT_REG
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            ents.push((e.ino(), ty, e.file_name().as_os_str().as_bytes().to_vec()));
+        }
+
+        let mut out = Vec::new();
+        let mut idx = cursor;
+        while idx < ents.len() {
+            let (ino, ty, name) = &ents[idx];
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if reclen > count && out.is_empty() {
+                return Err(EINVAL);
+            }
+            if out.len() + reclen > count {
+                break;
+            }
+            let start = out.len();
+            out.extend_from_slice(&ino.to_le_bytes());
+            out.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
+            out.extend_from_slice(&(reclen as u16).to_le_bytes());
+            out.push(*ty);
+            out.extend_from_slice(name);
+            out.push(0);
+            out.resize(start + reclen, 0);
+            idx += 1;
+        }
+        if let Some(Fd::Dir { cursor: c, .. }) = self.fds.get_mut(&fd) {
+            *c = idx;
+        }
+        Ok(out)
     }
 
     pub fn is_tty(&self, fd: i32) -> bool {

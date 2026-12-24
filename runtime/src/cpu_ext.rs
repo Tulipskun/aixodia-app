@@ -417,6 +417,39 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
+    // INS (element -> element): e.g. MOV V30.D[1], V27.D[0] = 0x6e18077e.
+    // imm5 picks the size and the destination lane (the UMOV scheme);
+    // imm4 (bits 14-11) picks the source lane in the same scheme.
+    // U=1 distinguishes it from DUP (element), whose mask this shares.
+    // bit21 is 0 in the copy class (three-same shifts like USHL have it
+    // set and share this mask space otherwise).
+    if (insn & 0xBF20_8400) == 0x2E00_0400 {
+        let imm5 = (insn >> 16) & 0x1F;
+        let imm4 = (insn >> 11) & 0xF;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let (size_bits, dst_idx, src_idx) = if imm5 & 1 != 0 {
+            (8, imm5 >> 1, imm4)
+        } else if imm5 & 2 != 0 {
+            (16, imm5 >> 2, imm4 >> 1)
+        } else if imm5 & 4 != 0 {
+            (32, imm5 >> 3, imm4 >> 2)
+        } else if imm5 & 8 != 0 {
+            (64, imm5 >> 4, imm4 >> 3)
+        } else {
+            return None;
+        };
+        let mask: u128 = if size_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << size_bits) - 1
+        };
+        let elem = (cpu.v[rn] >> (src_idx * size_bits)) & mask;
+        cpu.v[rd] =
+            (cpu.v[rd] & !(mask << (dst_idx * size_bits))) | (elem << (dst_idx * size_bits));
+        return Some(Step::Continue);
+    }
+
     // DUP (general): e.g. DUP V0.16B, W1 = 0x4e010c20
     if (insn & 0xBFE0_FC00) == 0x0E00_0C00 {
         let q = (insn >> 30) & 1 != 0;
@@ -450,6 +483,118 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             return None;
         }
         cpu.v[rd] = u128::from_le_bytes(out);
+        return Some(Step::Continue);
+    }
+
+    // DUP (element -> vector): e.g. DUP V29.2D, V26.D[0] = 0x4e08075d, the
+    // broadcast glibc's SIMD memset opens with. Same imm5 size/index
+    // decoding as UMOV; the chosen lane replicates across the
+    // destination arrangement (16 bytes with Q, else 8).
+    if (insn & 0x9FE0_FC00) == 0x0E00_0400 {
+        let q = (insn >> 30) & 1 != 0;
+        let imm5 = (insn >> 16) & 0x1F;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src = cpu.v[rn];
+        let (size_bits, idx) = if imm5 & 1 != 0 {
+            (8, imm5 >> 1)
+        } else if imm5 & 2 != 0 {
+            (16, imm5 >> 2)
+        } else if imm5 & 4 != 0 {
+            (32, imm5 >> 3)
+        } else if imm5 & 8 != 0 {
+            (64, imm5 >> 4)
+        } else {
+            return None;
+        };
+        let shift = idx * size_bits;
+        let mask: u128 = if size_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << size_bits) - 1
+        };
+        let elem = (src >> shift) & mask;
+        let lanes = (if q { 128 } else { 64 }) / size_bits;
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            out |= elem << (lane * size_bits);
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // SIMD shift right by immediate (SSHR/USHR and the accumulating
+    // SSRA/USRA), vector and scalar forms: e.g. USHR D30, D27, #8 =
+    // 0x7f78077e (the scalar form glibc's memset uses), USHR V30.4S,
+    // V27.4S, #8 = 0x6f38077e. bit28 selects scalar, bit29 unsigned
+    // (logical; clear is arithmetic), bit12 accumulate. immh:immb is
+    // (2*esize - shift); immh's highest set bit picks the element size.
+    // immh == 0 is not a shift at all: the same mask space holds MOVI
+    // (handled below), so an immh of 0 must fall through, not return.
+    if (insn & 0x8F07_0C00) == 0x0F00_0400 && (insn >> 19) & 0xF != 0 {
+        let q = (insn >> 30) & 1 != 0;
+        let unsigned = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let immh = (insn >> 19) & 0xF;
+        let immb = (insn >> 13) & 0x7;
+        let accumulate = (insn >> 12) & 1 != 0;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize: u32 = if immh & 8 != 0 {
+            64
+        } else if immh & 4 != 0 {
+            32
+        } else if immh & 2 != 0 {
+            16
+        } else {
+            8
+        };
+        let imm7 = (immh << 3) | immb;
+        let shift = 2 * esize - imm7;
+        let src = cpu.v[rn];
+        let lanes = if scalar {
+            1
+        } else {
+            (if q { 128 } else { 64 }) / esize
+        };
+        let lane_mask: u128 = (1u128 << esize) - 1;
+        let mut out: u128 = if accumulate { cpu.v[rd] } else { 0 };
+        for lane in 0..lanes {
+            let at = lane * esize;
+            let elem = (src >> at) & lane_mask;
+            let shifted = if shift >= esize {
+                // Shifting a lane by its full width: logical gives 0,
+                // arithmetic gives the sign bit replicated.
+                if unsigned {
+                    0
+                } else if (elem >> (esize - 1)) & 1 == 1 {
+                    lane_mask
+                } else {
+                    0
+                }
+            } else if unsigned {
+                elem >> shift
+            } else {
+                // Arithmetic shift within the lane: sign-extend first.
+                let signed = match esize {
+                    8 => elem as u8 as i8 as i64,
+                    16 => elem as u16 as i16 as i64,
+                    32 => elem as u32 as i32 as i64,
+                    _ => elem as u64 as i64,
+                };
+                (signed >> shift) as u64 as u128 & lane_mask
+            };
+            let merged = if accumulate {
+                (((out >> at) & lane_mask) + shifted) & lane_mask
+            } else {
+                shifted
+            };
+            out = (out & !(lane_mask << at)) | (merged << at);
+        }
+        if !accumulate && !scalar && !q {
+            out &= u64::MAX as u128;
+        }
+        cpu.v[rd] = out;
         return Some(Step::Continue);
     }
 
@@ -1051,6 +1196,132 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = res;
         return Some(Step::Continue);
     }
+    // SIMD shift left by register (SSHL/USHL): e.g. USHL V29.2D, V29.2D,
+    // V25.2D = 0x6ef947bd. Each lane's shift amount is the signed value
+    // in the matching lane of the second operand: negative means shift
+    // right (logical for USHL, arithmetic for SSHL).
+    if (insn & 0x9F20_FC00) == 0x0E20_4400 {
+        let q = (insn >> 30) & 1 != 0;
+        let unsigned = (insn >> 29) & 1 != 0;
+        let size_bits: u32 = 8 << ((insn >> 22) & 3);
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let lanes = (if q { 128 } else { 64 }) / size_bits;
+        let lane_mask: u128 = (1u128 << size_bits) - 1;
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            let at = lane * size_bits;
+            let elem = (a >> at) & lane_mask;
+            let raw = ((b >> at) & lane_mask) as u64;
+            let amt = match size_bits {
+                8 => raw as u8 as i8 as i32,
+                16 => raw as u16 as i16 as i32,
+                32 => raw as u32 as i32,
+                _ => raw as i64 as i32,
+            };
+            let shifted = if amt >= 0 {
+                if (amt as u32) < size_bits {
+                    (elem << amt as u32) & lane_mask
+                } else {
+                    0
+                }
+            } else if unsigned {
+                elem >> (-amt) as u32
+            } else {
+                let signed = match size_bits {
+                    8 => elem as u8 as i8 as i64,
+                    16 => elem as u16 as i16 as i64,
+                    32 => elem as u32 as i32 as i64,
+                    _ => elem as u64 as i64,
+                };
+                if -amt >= size_bits as i32 {
+                    if signed < 0 {
+                        lane_mask
+                    } else {
+                        0
+                    }
+                } else {
+                    (signed >> (-amt)) as u64 as u128 & lane_mask
+                }
+            };
+            out |= shifted << at;
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // SIMD permute (UZP1/2, TRN1/2, ZIP1/2): e.g. UZP1 V31.4S, V31.4S,
+    // V29.4S = 0x4e9d1bff, emitted by glibc's SIMD memset. bits14-12
+    // select the operation (1/5/2/6/3/7); the rest of the family space
+    // with those bits falls through to later handlers.
+    if (insn & 0x9F20_8C00) == 0x0E00_0800 && matches!((insn >> 12) & 7, 1 | 2 | 3 | 5 | 6 | 7) {
+        let q = (insn >> 30) & 1 != 0;
+        let size_bits: u32 = 8 << ((insn >> 22) & 3);
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let op = (insn >> 12) & 7;
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let lanes = (if q { 128 } else { 64 }) / size_bits;
+        let lane_mask: u128 = (1u128 << size_bits) - 1;
+        let lane_of = |v: u128, i: u32| (v >> (i * size_bits)) & lane_mask;
+        let mut out: u128 = 0;
+        let mut put = |i: u32, val: u128| {
+            out |= val << (i * size_bits);
+        };
+        let half = lanes / 2;
+        match op {
+            // UZP1: even lanes of each operand, concatenated.
+            1 => {
+                for i in 0..half {
+                    put(i, lane_of(a, 2 * i));
+                    put(half + i, lane_of(b, 2 * i));
+                }
+            }
+            // UZP2: odd lanes.
+            5 => {
+                for i in 0..half {
+                    put(i, lane_of(a, 2 * i + 1));
+                    put(half + i, lane_of(b, 2 * i + 1));
+                }
+            }
+            // ZIP1: interleave the low halves.
+            3 => {
+                for i in 0..half {
+                    put(2 * i, lane_of(a, i));
+                    put(2 * i + 1, lane_of(b, i));
+                }
+            }
+            // ZIP2: interleave the high halves.
+            7 => {
+                for i in 0..half {
+                    put(2 * i, lane_of(a, half + i));
+                    put(2 * i + 1, lane_of(b, half + i));
+                }
+            }
+            // TRN1: first lanes of each pair, interleaved.
+            2 => {
+                for i in 0..half {
+                    put(2 * i, lane_of(a, 2 * i));
+                    put(2 * i + 1, lane_of(b, 2 * i));
+                }
+            }
+            // TRN2: second lanes of each pair, interleaved.
+            _ => {
+                for i in 0..half {
+                    put(2 * i, lane_of(a, 2 * i + 1));
+                    put(2 * i + 1, lane_of(b, 2 * i + 1));
+                }
+            }
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
     // SIMD bitwise ORR/AND/EOR/BIC 8B/16B
     if (insn & 0x9F20_FC00) == 0x0E20_1C00 {
         let q = (insn >> 30) & 1 != 0;
