@@ -656,6 +656,31 @@ mod tests {
     }
 
     #[test]
+    fn vector_register_conversions_and_rounding_modes() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(base, insn).unwrap();
+            cpu.pc = base;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        // UCVTF D0, D2 = 0x7e61d840: integer 3 in lane 0 -> 3.0.
+        cpu.v[2] = 3;
+        run(&mut cpu, &mut mem, 0x7E61_D840);
+        assert_eq!(f64::from_bits(cpu.v[0] as u64), 3.0);
+        // FRINTM D31, D31 = 0x1e6543ff: floor(2.7) = 2.0.
+        cpu.v[31] = 2.7f64.to_bits() as u128;
+        run(&mut cpu, &mut mem, 0x1E65_43FF);
+        assert_eq!(f64::from_bits(cpu.v[31] as u64), 2.0);
+        // FCVTMU X1, D28 = 0x9e710381: floor(3.7) -> 3 (unsigned).
+        cpu.v[28] = 3.7f64.to_bits() as u128;
+        run(&mut cpu, &mut mem, 0x9E71_0381);
+        assert_eq!(cpu.rx(1), 3);
+    }
+
+    #[test]
     fn pipes_share_a_buffer_and_dirfd_resolution_works() {
         use crate::vfs::Vfs;
         let root = std::env::temp_dir().join(format!("aixodia-pipes-{}", std::process::id()));

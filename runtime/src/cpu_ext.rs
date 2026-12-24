@@ -637,6 +637,111 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         _ => {}
     }
 
+    // Scalar FRINT* (round-to-integer codes, used by printf/sort in
+    // glibc): N nearest-even, P +inf, M -inf, Z toward zero, A away.
+    let frint = insn & 0xFFBF_FC00;
+    if frint == 0x1E24_4000
+        || frint == 0x1E24_C000
+        || frint == 0x1E25_4000
+        || frint == 0x1E25_C000
+        || frint == 0x1E26_4000
+        || frint == 0x1E27_4000
+        || frint == 0x1E27_C000
+    {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let f = if dbl {
+            f64::from_bits(cpu.v[rn] as u64)
+        } else {
+            f32::from_bits(cpu.v[rn] as u32) as f64
+        };
+        let r = match frint {
+            0x1E24_4000 => f.round_ties_even(),
+            0x1E24_C000 => f.ceil(),
+            0x1E25_4000 => f.floor(),
+            0x1E25_C000 => f.trunc(),
+            0x1E26_4000 => f.round(),
+            _ => f.round_ties_even(),
+        };
+        cpu.v[rd] = if dbl {
+            r.to_bits() as u128
+        } else {
+            (r as f32).to_bits() as u128
+        };
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD scalar/vector integer <-> float conversions that take a
+    // vector register source (e.g. UCVTF D0, D28 = 0x7e61db80 used by
+    // coreutils sort and apt).
+    let vcvt = insn & 0xEF3F_FC00;
+    if vcvt == 0x6E21_D800
+        || vcvt == 0x4E21_D800
+        || vcvt == 0x4E21_B800
+        || vcvt == 0x6E21_B800
+    {
+        let scalar = (insn >> 28) & 1 != 0;
+        let is64 = (insn >> 22) & 1 != 0;
+        let unsigned = (insn >> 29) & 1 != 0;
+        let to_int = vcvt == 0x4E21_B800 || vcvt == 0x6E21_B800;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let lanes = if scalar {
+            1
+        } else if is64 {
+            2
+        } else {
+            4
+        };
+        let esize = if is64 { 64 } else { 32 };
+        let mask: u128 = if is64 { u64::MAX as u128 } else { u32::MAX as u128 };
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            let shift = lane * esize;
+            let elem = (cpu.v[rn] >> shift) & mask;
+            let res_elem: u128 = if !to_int {
+                let f: f64 = if is64 {
+                    if unsigned { elem as u64 as f64 } else { elem as u64 as i64 as f64 }
+                } else if unsigned {
+                    elem as u32 as f64
+                } else {
+                    elem as u32 as i32 as f64
+                };
+                if is64 { f.to_bits() as u128 } else { (f as f32).to_bits() as u128 }
+            } else {
+                let f: f64 = if is64 {
+                    f64::from_bits(elem as u64)
+                } else {
+                    f32::from_bits(elem as u32) as f64
+                };
+                let t = if f.is_nan() { 0.0 } else { f.trunc() };
+                let v = if unsigned {
+                    let max = if is64 { u64::MAX as f64 } else { u32::MAX as f64 };
+                    if t <= 0.0 { 0u64 } else if t >= max { max as u64 } else { t as u64 }
+                } else if is64 {
+                    if t <= i64::MIN as f64 {
+                        i64::MIN as u64
+                    } else if t >= i64::MAX as f64 {
+                        i64::MAX as u64
+                    } else {
+                        (t as i64) as u64
+                    }
+                } else if t <= i32::MIN as f64 {
+                    (i32::MIN as u32) as u64
+                } else if t >= i32::MAX as f64 {
+                    (i32::MAX as u32) as u64
+                } else {
+                    (t as i32 as u32) as u64
+                };
+                v as u128 & mask
+            };
+            out |= (res_elem & mask) << shift;
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
     // Scalar integer <-> float conversions that glibc's string code
     // (grep, find) uses: UCvTF/SvTF (x/w -> s/d) and FCVTZS/FCVTZU (s/d -> w/x).
     let conv = insn & 0x7FBF_FC00;
@@ -661,10 +766,22 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         };
         return Some(Step::Continue);
     }
-    if conv == 0x1E38_0000 || conv == 0x1E39_0000 {
+    if matches!(
+        conv,
+        0x1E20_0000
+            | 0x1E21_0000
+            | 0x1E24_0000
+            | 0x1E25_0000
+            | 0x1E28_0000
+            | 0x1E29_0000
+            | 0x1E30_0000
+            | 0x1E31_0000
+            | 0x1E38_0000
+            | 0x1E39_0000
+    ) {
         let sf = (insn >> 31) & 1 != 0;
         let src_d = (insn >> 22) & 1 != 0;
-        let unsigned = conv == 0x1E39_0000;
+        let unsigned = conv & 1 != 0;
         let rn = ((insn >> 5) & 31) as u32;
         let rd = insn & 31;
         let raw = cpu.v[rn as usize];
@@ -676,7 +793,13 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         let val = if f.is_nan() {
             0u64
         } else {
-            let t = f.trunc();
+            let t = match conv & !1 {
+                0x1E20_0000 => f.round_ties_even(),
+                0x1E28_0000 => f.ceil(),
+                0x1E30_0000 => f.floor(),
+                0x1E24_0000 => f.round(),
+                _ => f.trunc(),
+            };
             if unsigned {
                 let max = if sf { u64::MAX as f64 } else { u32::MAX as f64 };
                 if t <= 0.0 { 0 } else if t >= max { max as u64 } else { t as u64 }
