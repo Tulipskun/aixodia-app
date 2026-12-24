@@ -277,6 +277,101 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         });
     }
 
+    // LD1-4 / ST1-4 (multiple structures): e.g. LD1 {V1.16B, V2.16B}, [X1]
+    // = 0x4c40a021, the wide load glibc's memcpy opens with. bits15-12
+    // pick structures x registers (1010:1x2, 0110:1x3, 0010:1x4, 1000:2x2,
+    // 0100:3x3, 0000:4x4); bit22 load, bit23 post-index (Rm=31 immediate,
+    // else register). LDn deinterleaves by n, STn interleaves.
+    if (insn & 0xBF00_0000) == 0x0C00_0000 {
+        let (structs, regs): (usize, usize) = match (insn >> 12) & 0xF {
+            0b1010 => (1, 2),
+            0b0110 => (1, 3),
+            0b0010 => (1, 4),
+            0b1000 => (2, 2),
+            0b0100 => (3, 3),
+            0b0000 => (4, 4),
+            _ => (0, 0),
+        };
+        if regs > 0 {
+            let q = (insn >> 30) & 1 != 0;
+            let load = (insn >> 22) & 1 != 0;
+            let post = (insn >> 23) & 1 != 0;
+            let rm = (insn >> 16) & 31;
+            let esize: usize = 8 << ((insn >> 10) & 3);
+            let rn = (insn >> 5) & 31;
+            let rt = (insn & 31) as usize;
+            let vec_bytes: usize = if q { 16 } else { 8 };
+            let lanes = vec_bytes * 8 / esize;
+            let total = regs * vec_bytes;
+            let addr = cpu.rx_sp(rn);
+            // Gather the whole block first: destination registers may be
+            // the sources of the deinterleave, and memory may alias Rn.
+            let mut block = [0u8; 64];
+            let r = if load {
+                let mut at = 0usize;
+                let mut res: Result<(), crate::memory::MemError> = Ok(());
+                while at < total && res.is_ok() {
+                    res = mem
+                        .read_u64(addr + at as u64)
+                        .map(|v| block[at..at + 8].copy_from_slice(&v.to_le_bytes()));
+                    at += 8;
+                }
+                res
+            } else {
+                for s in 0..regs {
+                    let src = cpu.v[(rt + s) % 32];
+                    let bytes = src.to_le_bytes();
+                    for lane in 0..lanes {
+                        // LD1 packs whole registers back to back; LDn
+                        // (n>1) interleaves its structs element-wise.
+                        let pos = if structs == 1 {
+                            s * lanes + lane
+                        } else {
+                            lane * structs + s
+                        };
+                        let dst = pos * esize / 8;
+                        let src_at = lane * esize / 8;
+                        let n = esize / 8;
+                        block[dst..dst + n].copy_from_slice(&bytes[src_at..src_at + n]);
+                    }
+                }
+                let mut at = 0usize;
+                let mut res: Result<(), crate::memory::MemError> = Ok(());
+                while at < total && res.is_ok() {
+                    let v = u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
+                    res = mem.write_u64(addr + at as u64, v);
+                    at += 8;
+                }
+                res
+            };
+            if let Err(e) = r {
+                return Some(Step::Fault(e));
+            }
+            if load {
+                for s in 0..regs {
+                    let mut out = [0u8; 16];
+                    for lane in 0..lanes {
+                        let pos = if structs == 1 {
+                            s * lanes + lane
+                        } else {
+                            lane * structs + s
+                        };
+                        let src_at = pos * esize / 8;
+                        let dst_at = lane * esize / 8;
+                        let n = esize / 8;
+                        out[dst_at..dst_at + n].copy_from_slice(&block[src_at..src_at + n]);
+                    }
+                    cpu.v[(rt + s) % 32] = u128::from_le_bytes(out);
+                }
+            }
+            if post {
+                let amt = if rm == 31 { total as u64 } else { cpu.rx(rm) };
+                cpu.wx_sp(rn, addr.wrapping_add(amt), true);
+            }
+            return Some(Step::Continue);
+        }
+    }
+
     // LD1/ST1 single .D[Q] (e.g. LD1 {V31.D}[1], [X2] = 0x4d40845f)
     if (insn & 0xBFFF_FC00) == 0x0D40_8400 {
         let idx = ((insn >> 30) & 1) as u32;

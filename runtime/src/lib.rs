@@ -508,6 +508,43 @@ mod tests {
     }
 
     #[test]
+    fn simd_ld1_st1_multiple_structures() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let pattern: Vec<u8> = (0..64u8).collect();
+        mem.write_bytes(base + 0x100, &pattern).unwrap();
+        cpu.wx(1, base + 0x100, true);
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(base, insn).unwrap();
+            cpu.pc = base;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        // LD1 {V1.16B, V2.16B}, [X1]: two whole vectors, back to back.
+        run(&mut cpu, &mut mem, 0x4C40_A021);
+        let expect =
+            |v: u128, at: usize| u128::from_le_bytes(pattern[at..at + 16].try_into().unwrap()) == v;
+        assert!(expect(cpu.v[1], 0), "v1 = {:#x}", cpu.v[1]);
+        assert!(expect(cpu.v[2], 16), "v2 = {:#x}", cpu.v[2]);
+        assert_eq!(cpu.rx(1), base + 0x100, "no post-index without bit23");
+        // ST1 {V1.16B, V2.16B}, [X1] writes them back out.
+        mem.write_bytes(base + 0x100, &[0xEE; 64]).unwrap();
+        run(&mut cpu, &mut mem, 0x4C00_A021);
+        assert_eq!(&mem.read_bytes(base + 0x100, 32).unwrap(), &pattern[..32]);
+        // Post-indexed immediate form advances Rn by the block size.
+        run(&mut cpu, &mut mem, 0x4CDF_A021);
+        assert_eq!(cpu.rx(1), base + 0x100 + 32);
+        // LD2 deinterleaves: even bytes to V1, odd bytes to V2.
+        cpu.wx(1, base + 0x100, true);
+        run(&mut cpu, &mut mem, 0x4C40_8021);
+        let evens: Vec<u8> = pattern[..32].iter().step_by(2).copied().collect();
+        let odds: Vec<u8> = pattern[..32].iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(cpu.v[1].to_le_bytes()[..16], evens[..]);
+        assert_eq!(cpu.v[2].to_le_bytes()[..16], odds[..]);
+    }
+
+    #[test]
     fn unsigned_imm_sign_extending_loads_sign_extend() {
         use crate::cpu::Step;
         use crate::memory::GuestMemory;
