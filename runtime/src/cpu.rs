@@ -85,7 +85,7 @@ impl Cpu {
         }
     }
 
-    fn cond_holds(&self, cond: u32) -> bool {
+    pub(crate) fn cond_holds(&self, cond: u32) -> bool {
         let p = self.pstate;
         let base = match (cond >> 1) & 0x7 {
             0 => p.z,                // EQ / NE
@@ -487,6 +487,12 @@ impl Cpu {
             };
         }
         // MRS/MSR TPIDR_EL0
+        // MRS FPCR / FPSR: the runtime does no FP exception tracking,
+        // so both read as zero.
+        if insn & 0xFFFF_FFE0 == 0xD53B_4400 || insn & 0xFFFF_FFE0 == 0xD53B_4420 {
+            self.wx(insn & 31, 0, true);
+            return Step::Continue;
+        }
         if insn & 0xFFFF_FFE0 == 0xD53B_D040 {
             self.wx(insn & 31, self.tpidr_el0, true);
             return Step::Continue;

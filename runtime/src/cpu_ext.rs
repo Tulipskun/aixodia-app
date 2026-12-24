@@ -277,6 +277,38 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         });
     }
 
+    // AdvSIMD three-same ADD/SUB (e.g. ADD V30.2D, V31.2D, V30.2D = 0x4efe87fe)
+    let three_same = insn & 0xBF20_FC00;
+    if three_same == 0x0E20_8400 || three_same == 0x2E20_8400 {
+        let is_sub = three_same == 0x2E20_8400;
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 1usize << size;
+        let lanes = if q { 16 / esize } else { 8 / esize };
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let mut out = [0u8; 16];
+        for lane in 0..lanes {
+            let shift = lane * esize * 8;
+            let mask: u128 = if esize == 8 { u128::MAX } else { (1u128 << (esize * 8)) - 1 };
+            let av = (a >> shift) & mask;
+            let bv = (b >> shift) & mask;
+            let r = if is_sub {
+                av.wrapping_sub(bv) & mask
+            } else {
+                av.wrapping_add(bv) & mask
+            };
+            let bytes = r.to_le_bytes();
+            out[lane * esize..(lane + 1) * esize]
+                .copy_from_slice(&bytes[..esize]);
+        }
+        cpu.v[rd] = if q { u128::from_le_bytes(out) } else { u64::from_le_bytes(out[..8].try_into().unwrap()) as u128 };
+        return Some(Step::Continue);
+    }
+
     // LD1-4 / ST1-4 (multiple structures): e.g. LD1 {V1.16B, V2.16B}, [X1]
     // = 0x4c40a021, the wide load glibc's memcpy opens with. bits15-12
     // pick structures x registers (1010:1x2, 0110:1x3, 0010:1x4, 1000:2x2,
@@ -372,6 +404,46 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         }
     }
 
+    // LD1R/LD2R/LD3R/LD4R (load one structure and replicate it): e.g.
+    // LD1R {V31.2D}, [X0] = 0x4d40cc1f, which glibc reaches for in printf
+    // paths. bits15-12 = 1100 is 1 or 2 registers (bit21 adds one),
+    // 1110 is 3 or 4; bits11-10 pick the element size (B/H/S/D). Each
+    // 8/16-byte piece is filled with its element replicated.
+    let rep_form = insn & 0xBF00_F000;
+    if (rep_form == 0x0D00_C000 || rep_form == 0x0D00_E000) && (insn >> 22) & 1 != 0 {
+        let q = (insn >> 30) & 1 != 0;
+        let post = (insn >> 23) & 1 != 0;
+        let double = (insn >> 21) & 1 != 0;
+        let base_regs = if (insn >> 13) & 1 != 0 { 3 } else { 1 };
+        let nregs = base_regs + usize::from(double);
+        let esize: usize = 1 << ((insn >> 10) & 3);
+        let rn = (insn >> 5) & 31;
+        let rt = (insn & 31) as usize;
+        let rm = (insn >> 16) & 31;
+        let addr = cpu.rx_sp(rn);
+        let total = nregs * esize;
+        let elems = match mem.read_bytes(addr, total) {
+            Ok(b) => b,
+            Err(e) => return Some(Step::Fault(e)),
+        };
+        let vec_bytes = if q { 16 } else { 8 };
+        for r in 0..nregs {
+            let elem = &elems[r * esize..(r + 1) * esize];
+            let mut out = [0u8; 16];
+            let mut at = 0;
+            while at < vec_bytes {
+                out[at..at + esize].copy_from_slice(elem);
+                at += esize;
+            }
+            cpu.v[(rt + r) % 32] = u128::from_le_bytes(out);
+        }
+        if post {
+            let amt = if rm == 31 { total as u64 } else { cpu.rx(rm) };
+            cpu.wx_sp(rn, addr.wrapping_add(amt), true);
+        }
+        return Some(Step::Continue);
+    }
+
     // LD1/ST1 single .D[Q] (e.g. LD1 {V31.D}[1], [X2] = 0x4d40845f)
     if (insn & 0xBFFF_FC00) == 0x0D40_8400 {
         let idx = ((insn >> 30) & 1) as u32;
@@ -404,6 +476,228 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             Ok(()) => Step::Continue,
             Err(e) => Step::Fault(e),
         });
+    }
+
+    // FCSEL (scalar FP conditional select).
+    if insn & 0xFFA0_0C00 == 0x1E20_0C00 {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let cond = (insn >> 12) & 0xF;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let pick = if cpu.cond_holds(cond) { rn } else { rm };
+        if dbl {
+            cpu.v[rd] = cpu.v[pick] & 0xFFFF_FFFF_FFFF_FFFF;
+        } else {
+            cpu.v[rd] = cpu.v[pick] & 0xFFFF_FFFF;
+        }
+        return Some(Step::Continue);
+    }
+
+    // FMOV (immediate): e.g. FMOV D31, #1.0 = 0x1e6e101f. The 8-bit
+    // immediate is VFPExpandImm.
+    if insn & 0xFFA0_1FE0 == 0x1E20_1000 {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rd = (insn & 31) as usize;
+        let imm8 = ((insn >> 13) & 0xFF) as u32;
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let b = (imm8 >> 6) & 1;
+        let cd = ((imm8 >> 4) & 3) as u64;
+        let frac = (imm8 & 0xF) as u64;
+        if dbl {
+            let exp = (((b ^ 1) as u64) << 10)
+                | (if b != 0 { 0xFFu64 << 2 } else { 0 })
+                | cd;
+            let bits = (sign << 63) | (exp << 52) | (frac << 48);
+            cpu.v[rd] = bits as u128;
+        } else {
+            let exp = (((b ^ 1) as u64) << 7)
+                | (if b != 0 { 0x1Fu64 << 2 } else { 0 })
+                | cd;
+            let bits = (sign << 31) | (exp << 23) | (frac << 19);
+            cpu.v[rd] = bits as u128;
+        }
+        return Some(Step::Continue);
+    }
+
+    // SCALAR FP compare (FCMP/FCMPE): sets NZCV for the following
+    // conditional branches/cselects.
+    if insn & 0x7FA0_FC00 == 0x1E20_2000 {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let (a, b) = if dbl {
+            (
+                f64::from_bits(cpu.v[rn] as u64),
+                f64::from_bits(cpu.v[rm] as u64),
+            )
+        } else {
+            (
+                f32::from_bits(cpu.v[rn] as u32) as f64,
+                f32::from_bits(cpu.v[rm] as u32) as f64,
+            )
+        };
+        cpu.pstate = if a.is_nan() || b.is_nan() {
+            crate::cpu::Pstate { n: false, z: false, c: true, v: true }
+        } else if a == b {
+            crate::cpu::Pstate { n: false, z: true, c: true, v: false }
+        } else if a < b {
+            crate::cpu::Pstate { n: true, z: false, c: false, v: false }
+        } else {
+            crate::cpu::Pstate { n: false, z: false, c: true, v: false }
+        };
+        return Some(Step::Continue);
+    }
+
+    // Scalar FP two-source arithmetic: FADD/FSUB/FMUL/FDIV/FMAX/FMIN.
+    let fop = insn & 0x7FA0_FC00;
+    let binop = match fop {
+        0x1E20_2800 => Some(0),
+        0x1E20_3800 => Some(1),
+        0x1E20_0800 => Some(2),
+        0x1E20_1800 => Some(3),
+        0x1E20_4800 => Some(4),
+        0x1E20_5800 => Some(5),
+        _ => None,
+    };
+    if let Some(op) = binop {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let a = if dbl {
+            f64::from_bits(cpu.v[rn] as u64)
+        } else {
+            f32::from_bits(cpu.v[rn] as u32) as f64
+        };
+        let b = if dbl {
+            f64::from_bits(cpu.v[rm] as u64)
+        } else {
+            f32::from_bits(cpu.v[rm] as u32) as f64
+        };
+        let r = match op {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a.max(b),
+            _ => a.min(b),
+        };
+        cpu.v[rd] = if dbl {
+            r.to_bits() as u128
+        } else {
+            (r as f32).to_bits() as u128
+        };
+        return Some(Step::Continue);
+    }
+    // Scalar FP one-source: FABS/FNEG/FSQRT/FCVT.
+    match insn & 0x7FBF_FC00 {
+        0x1E20_C000 | 0x1E21_4000 | 0x1E21_C000 => {
+            let dbl = (insn >> 22) & 1 != 0;
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let r = if dbl {
+                let v = f64::from_bits(cpu.v[rn] as u64);
+                match insn & 0x7FBF_FC00 {
+                    0x1E20_C000 => v.abs(),
+                    0x1E21_4000 => -v,
+                    _ => v.sqrt(),
+                }
+            } else {
+                let v = f32::from_bits(cpu.v[rn] as u32);
+                (match insn & 0x7FBF_FC00 {
+                    0x1E20_C000 => v.abs(),
+                    0x1E21_4000 => -v,
+                    _ => v.sqrt(),
+                }) as f64
+            };
+            cpu.v[rd] = if dbl {
+                r.to_bits() as u128
+            } else {
+                (r as f32).to_bits() as u128
+            };
+            return Some(Step::Continue);
+        }
+        0x1E22_C000 => {
+            // FCVT d, s
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let v = f32::from_bits(cpu.v[rn] as u32) as f64;
+            cpu.v[rd] = v.to_bits() as u128;
+            return Some(Step::Continue);
+        }
+        0x1E22_4000 => {
+            // FCVT s, d
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let v = f64::from_bits(cpu.v[rn] as u64) as f32;
+            cpu.v[rd] = v.to_bits() as u128;
+            return Some(Step::Continue);
+        }
+        _ => {}
+    }
+
+    // Scalar integer <-> float conversions that glibc's string code
+    // (grep, find) uses: UCvTF/SvTF (x/w -> s/d) and FCVTZS/FCVTZU (s/d -> w/x).
+    let conv = insn & 0x7FBF_FC00;
+    if conv == 0x1E22_0000 || conv == 0x1E23_0000 {
+        let sf = (insn >> 31) & 1 != 0;
+        let dest_d = (insn >> 22) & 1 != 0;
+        let unsigned = conv == 0x1E23_0000;
+        let rn = ((insn >> 5) & 31) as u32;
+        let rd = insn & 31;
+        let raw = cpu.rx(rn);
+        let f: f64 = if sf {
+            if unsigned { raw as f64 } else { (raw as i64) as f64 }
+        } else if unsigned {
+            (raw as u32) as f64
+        } else {
+            (raw as u32 as i32) as f64
+        };
+        cpu.v[rd as usize] = if dest_d {
+            f.to_bits() as u128
+        } else {
+            (f as f32).to_bits() as u128
+        };
+        return Some(Step::Continue);
+    }
+    if conv == 0x1E38_0000 || conv == 0x1E39_0000 {
+        let sf = (insn >> 31) & 1 != 0;
+        let src_d = (insn >> 22) & 1 != 0;
+        let unsigned = conv == 0x1E39_0000;
+        let rn = ((insn >> 5) & 31) as u32;
+        let rd = insn & 31;
+        let raw = cpu.v[rn as usize];
+        let f: f64 = if src_d {
+            f64::from_bits(raw as u64)
+        } else {
+            f32::from_bits(raw as u32) as f64
+        };
+        let val = if f.is_nan() {
+            0u64
+        } else {
+            let t = f.trunc();
+            if unsigned {
+                let max = if sf { u64::MAX as f64 } else { u32::MAX as f64 };
+                if t <= 0.0 { 0 } else if t >= max { max as u64 } else { t as u64 }
+            } else if sf {
+                if t <= i64::MIN as f64 {
+                    i64::MIN as u64
+                } else if t >= i64::MAX as f64 {
+                    i64::MAX as u64
+                } else {
+                    (t as i64) as u64
+                }
+            } else if t <= i32::MIN as f64 {
+                (i32::MIN as u32) as u64
+            } else if t >= i32::MAX as f64 {
+                (i32::MAX as u32) as u64
+            } else {
+                (t as i32 as u32) as u64
+            }
+        };
+        cpu.wx(rd, val, sf);
+        return Some(Step::Continue);
     }
 
     // FMOV (register D/S, e.g. FMOV D31, D30 = 0x1e6043df)

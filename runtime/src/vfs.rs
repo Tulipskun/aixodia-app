@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -18,6 +20,9 @@ pub enum Fd {
     Stdout,
     Stderr,
     File(File),
+    /// A pipe end: both ends share one queue (Rc so fork keeps sharing).
+    PipeRead(Rc<RefCell<VecDeque<u8>>>),
+    PipeWrite(Rc<RefCell<VecDeque<u8>>>),
     /// A directory opened for reading: getdents64 walks it from `cursor`,
     /// the index of the next entry in the virtual list (".", "..", then
     /// the host entries by name) — the cookie d_off hands back is that
@@ -30,6 +35,7 @@ pub enum Fd {
 
 pub struct Vfs {
     root: PathBuf,
+    cwd: PathBuf,
     fds: BTreeMap<i32, Fd>,
     next_fd: i32,
     pub tty: TtyState,
@@ -44,8 +50,14 @@ impl Vfs {
         fds.insert(0, Fd::Stdin);
         fds.insert(1, Fd::Stdout);
         fds.insert(2, Fd::Stderr);
+        let cwd = if root.join("root").is_dir() {
+            root.join("root")
+        } else {
+            root.clone()
+        };
         Self {
             root,
+            cwd,
             fds,
             next_fd: 3,
             tty: TtyState::new(),
@@ -89,11 +101,14 @@ impl Vfs {
                 Fd::Stdin => Fd::Stdin,
                 Fd::Stdout => Fd::Stdout,
                 Fd::Stderr => Fd::Stderr,
+                Fd::PipeRead(q) => Fd::PipeRead(Rc::clone(q)),
+                Fd::PipeWrite(q) => Fd::PipeWrite(Rc::clone(q)),
             };
             fds.insert(fd, cloned);
         }
         Vfs {
             root: self.root.clone(),
+            cwd: self.cwd.clone(),
             fds,
             next_fd: self.next_fd,
             tty: self.tty.clone(),
@@ -119,8 +134,40 @@ impl Vfs {
         out
     }
 
+    /// Resolve a path the way *at syscalls do: absolute paths from the
+    /// rootfs, relative paths under the directory fd (or the root, which
+    /// stands in for the fake cwd on AT_FDCWD).
+    pub fn resolve_at(&self, dirfd: i32, guest_path: &str) -> PathBuf {
+        if guest_path.starts_with('/') {
+            return self.resolve(guest_path);
+        }
+        let mut out = match dirfd {
+            -100 => self.cwd.clone(),
+            fd => match self.fds.get(&fd) {
+                Some(Fd::Dir { host, .. }) => host.clone(),
+                _ => self.cwd.clone(),
+            },
+        };
+        for comp in Path::new(guest_path).components() {
+            match comp {
+                Component::Normal(p) => out.push(p),
+                Component::ParentDir => {
+                    if out != self.root {
+                        out.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     pub fn openat(&mut self, guest_path: &str, flags: i32) -> i64 {
-        let host = self.resolve(guest_path);
+        self.openat_in(-100, guest_path, flags)
+    }
+
+    pub fn openat_in(&mut self, dirfd: i32, guest_path: &str, flags: i32) -> i64 {
+        let host = self.resolve_at(dirfd, guest_path);
         let acc = flags & 3;
         let create = (flags & 0o100) != 0;
         let trunc = (flags & 0o1000) != 0;
@@ -158,6 +205,12 @@ impl Vfs {
     pub fn read(&mut self, fd: i32, len: usize) -> Result<Vec<u8>, i64> {
         match self.fds.get_mut(&fd).ok_or(EBADF)? {
             Fd::Stdin => Ok(self.tty.read(len)),
+            Fd::PipeRead(q) => {
+                let mut q = q.borrow_mut();
+                let n = q.len().min(len);
+                Ok(q.drain(..n).collect())
+            }
+            Fd::PipeWrite(_) => Err(EBADF),
             Fd::File(f) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|_| EINVAL)?;
@@ -199,6 +252,11 @@ impl Vfs {
                 self.stderr_buf.extend_from_slice(data);
                 data.len() as i64
             }
+            Some(Fd::PipeWrite(q)) => {
+                q.borrow_mut().extend(data);
+                data.len() as i64
+            }
+            Some(Fd::PipeRead(_)) => EBADF,
             Some(Fd::File(f)) => f.write(data).map(|n| n as i64).unwrap_or(EINVAL),
             _ => EBADF,
         }
@@ -249,6 +307,7 @@ impl Vfs {
                 .ok()
                 .map(|m| (0o040755, m.len() as i64, m.dev(), m.ino())),
             Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => Some((0o020620, 0, 0, 0)),
+            Some(Fd::PipeRead(_) | Fd::PipeWrite(_)) => Some((0o010600, 0, 0, 0)),
             None => None,
         }
     }
@@ -332,6 +391,82 @@ impl Vfs {
             *c = idx;
         }
         Ok(out)
+    }
+
+    /// chdir(2): move the process cwd (kept as a host path inside rootfs).
+    pub fn chdir(&mut self, guest_path: &str) -> i64 {
+        let target = self.resolve_at(-100, guest_path);
+        if target.is_dir() {
+            self.cwd = target;
+            0
+        } else {
+            ENOENT
+        }
+    }
+
+    pub fn fchdir(&mut self, fd: i32) -> i64 {
+        match self.fds.get(&fd) {
+            Some(Fd::Dir { host, .. }) => {
+                self.cwd = host.clone();
+                0
+            }
+            Some(_) => ENOTDIR,
+            None => EBADF,
+        }
+    }
+
+    pub fn getcwd(&self) -> String {
+        let rel = self.cwd.strip_prefix(&self.root).unwrap_or(std::path::Path::new(""));
+        let s = rel.to_string_lossy();
+        if s.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{s}")
+        }
+    }
+
+    pub fn next_free_fd(&self) -> i32 {
+        let mut fd = 3;
+        while self.fds.contains_key(&fd) {
+            fd += 1;
+        }
+        fd
+    }
+
+    /// pipe2(2): returns the two new fds (read, write).
+    pub fn pipe(&mut self) -> (i32, i32) {
+        let q = Rc::new(RefCell::new(VecDeque::new()));
+        let rd = self.next_fd;
+        let wr = rd + 1;
+        self.next_fd += 2;
+        self.fds.insert(rd, Fd::PipeRead(Rc::clone(&q)));
+        self.fds.insert(wr, Fd::PipeWrite(q));
+        (rd, wr)
+    }
+
+    /// dup3(2): copy oldfd onto newfd (pipes keep sharing the queue).
+    pub fn dup3(&mut self, oldfd: i32, newfd: i32) -> i64 {
+        let entry = match self.fds.get(&oldfd) {
+            Some(Fd::File(f)) => match f.try_clone() {
+                Ok(f2) => Fd::File(f2),
+                Err(_) => return EINVAL,
+            },
+            Some(Fd::Dir { host, cursor }) => Fd::Dir {
+                host: host.clone(),
+                cursor: *cursor,
+            },
+            Some(Fd::Stdin) => Fd::Stdin,
+            Some(Fd::Stdout) => Fd::Stdout,
+            Some(Fd::Stderr) => Fd::Stderr,
+            Some(Fd::PipeRead(q)) => Fd::PipeRead(Rc::clone(q)),
+            Some(Fd::PipeWrite(q)) => Fd::PipeWrite(Rc::clone(q)),
+            None => return EBADF,
+        };
+        self.fds.insert(newfd, entry);
+        if newfd >= self.next_fd {
+            self.next_fd = newfd + 1;
+        }
+        newfd as i64
     }
 
     pub fn is_tty(&self, fd: i32) -> bool {

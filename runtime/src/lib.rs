@@ -545,6 +545,166 @@ mod tests {
     }
 
     #[test]
+    fn simd_ld1r_replicates_the_loaded_element() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let value: u64 = 0x0123_4567_89AB_CDEF;
+        mem.write_bytes(base + 0x100, &value.to_le_bytes()).unwrap();
+        cpu.wx(0, base + 0x100, true);
+        // LD1R {V31.2D}, [X0] = 0x4d40cc1f: the loaded D fills both lanes.
+        mem.write_u32(base, 0x4D40_CC1F).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[31], ((value as u128) << 64) | value as u128);
+
+        // LD2R {V3.16B, V4.16B}, [X0]: two bytes, each broadcast across
+        // its own register.
+        mem.write_bytes(base + 0x100, &[0xAB, 0xCD]).unwrap();
+        cpu.wx(0, base + 0x100, true);
+        // ld2r {v3.16b, v4.16b}, [x0] (rt=3, rn=0, Q=1, size=B, R=1)
+        let ld2r = 0x4D60_C003u32;
+        mem.write_u32(base, ld2r).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[3], u128::from_le_bytes([0xAB; 16]));
+        assert_eq!(cpu.v[4], u128::from_le_bytes([0xCD; 16]));
+    }
+
+    #[test]
+    fn statx_reports_directory_mode_and_faccessat2_uses_syscall_439() {
+        use crate::syscall::{dispatch, SigState, SysOutcome};
+        use crate::vfs::Vfs;
+        let root = std::env::temp_dir().join(format!("aixodia-statx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let mut vfs = Vfs::new(root);
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        mem.write_bytes(base, b"/sub\0").unwrap();
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut sigs = SigState {
+            handlers: std::collections::BTreeMap::new(),
+            blocked: 0,
+        };
+        // statx(AT_FDCWD, "/sub", 0, 0, buf)
+        cpu.wx(8, 291, true);
+        cpu.wx(0, (-100i64) as u64, true);
+        cpu.wx(1, base, true);
+        cpu.wx(4, base + 256, true);
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+            SysOutcome::Continue(r) => assert_eq!(r, 0),
+            SysOutcome::Exit(_) => panic!("exit"),
+        }
+        let st = mem.read_bytes(base + 256, 64).unwrap();
+        let mode = u16::from_le_bytes(st[28..30].try_into().unwrap());
+        assert_eq!(mode, 0o040755, "stx_mode must mark a directory");
+        // faccessat2 is 439 on aarch64, not 291.
+        cpu.wx(8, 439, true);
+        cpu.wx(1, base, true);
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+            SysOutcome::Continue(r) => assert_eq!(r, 0),
+            SysOutcome::Exit(_) => panic!("exit"),
+        }
+        let _ = std::fs::remove_dir_all(vfs.root());
+    }
+
+    #[test]
+    fn scalar_fp_and_vector_add_operations() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(base, insn).unwrap();
+            cpu.pc = base;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        // FMOV D31, #1.0 = 0x1e6e101f
+        run(&mut cpu, &mut mem, 0x1E6E_101F);
+        assert_eq!(cpu.v[31], 1.0f64.to_bits() as u128);
+        // UCvTF S31, X0 = 0x9e23001f with x0 = 42 -> 42.0f32
+        cpu.wx(0, 42, true);
+        run(&mut cpu, &mut mem, 0x9E23_001F);
+        assert_eq!(cpu.v[31] as u32, 42.0f32.to_bits());
+        // FCVTZS X0, D0 = 0x9e780000 with d0 = 7.9 -> 7
+        cpu.v[0] = 7.9f64.to_bits() as u128;
+        run(&mut cpu, &mut mem, 0x9E78_0000);
+        assert_eq!(cpu.rx(0), 7);
+        // FADD D0, D0, D0 with 7.0 -> 14.0
+        cpu.v[0] = 7.0f64.to_bits() as u128;
+        run(&mut cpu, &mut mem, 0x1E60_2800);
+        assert_eq!(f64::from_bits(cpu.v[0] as u64), 14.0);
+        // FCSEL S0, S0, S1, EQ after FCMP equal (FCMP sets Z=1)
+        cpu.v[0] = 1.0f32.to_bits() as u128;
+        cpu.v[1] = 2.0f32.to_bits() as u128;
+        cpu.v[2] = 3.0f32.to_bits() as u128;
+        // FCMP S0, S1 = 0x1e212000 (s0 == s1? no -> Z=0) use same regs:
+        cpu.v[1] = cpu.v[0];
+        run(&mut cpu, &mut mem, 0x1E21_2000);
+        // FCSEL S0, S0, S2, EQ = 0x1e220c00 | (rn=0)<<5 | rd=0? use table
+        // fcsel s0, s0, s2, eq: rm=2, cond=0, rn=0, rd=0
+        let fcsel = 0x1E22_0C00 | (2 << 16);
+        run(&mut cpu, &mut mem, fcsel);
+        assert_eq!(cpu.v[0] as u32, 1.0f32.to_bits());
+        // Vector add: ADD V30.2D, V31.2D, V30.2D = 0x4efe87fe
+        cpu.v[31] = 5;
+        cpu.v[30] = 7;
+        run(&mut cpu, &mut mem, 0x4EFE_87FE);
+        assert_eq!(cpu.v[30] as u64, 12);
+    }
+
+    #[test]
+    fn pipes_share_a_buffer_and_dirfd_resolution_works() {
+        use crate::vfs::Vfs;
+        let root = std::env::temp_dir().join(format!("aixodia-pipes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/hello"), b"hi").unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        let (rd, wr) = vfs.pipe();
+        assert_eq!(vfs.write(wr, b"abc"), 3);
+        assert_eq!(vfs.read(rd, 2).unwrap(), b"ab");
+        assert_eq!(vfs.read(rd, 2).unwrap(), b"c");
+        // A relative openat under an open directory fd sees that dir.
+        let dfd = vfs.openat_in(-100, "/sub", 0) as i32;
+        let host = vfs.resolve_at(dfd, "hello");
+        assert_eq!(std::fs::read(host).unwrap(), b"hi");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mincore_fails_on_unmapped_ranges() {
+        use crate::syscall::{dispatch, SigState, SysOutcome};
+        use crate::vfs::Vfs;
+        let mut vfs = Vfs::new(std::env::temp_dir());
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(8192, Prot::RW);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 8192);
+        let mut sigs = SigState {
+            handlers: std::collections::BTreeMap::new(),
+            blocked: 0,
+        };
+        // Mapped page -> 0 with vec set.
+        cpu.wx(8, 232, true);
+        cpu.wx(0, base, true);
+        cpu.wx(1, 4096, true);
+        cpu.wx(2, base + 0x1000, true);
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+            SysOutcome::Continue(r) => assert_eq!(r, 0),
+            SysOutcome::Exit(_) => panic!("exit"),
+        }
+        assert_eq!(mem.read_u8(base + 0x1000).unwrap(), 1);
+        // Unmapped page -> ENOMEM (-12), so grep's address scan terminates.
+        cpu.wx(0, 0x1234_0000_0000, true);
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+            SysOutcome::Continue(r) => assert_eq!(r, -12),
+            SysOutcome::Exit(_) => panic!("exit"),
+        }
+    }
+
+    #[test]
     fn unsigned_imm_sign_extending_loads_sign_extend() {
         use crate::cpu::Step;
         use crate::memory::GuestMemory;

@@ -10,6 +10,7 @@ pub const SYS_GETCWD: u64 = 17;
 pub const SYS_FCNTL: u64 = 25;
 pub const SYS_FACCESSAT: u64 = 48;
 pub const SYS_CHDIR: u64 = 49;
+pub const SYS_FCHDIR: u64 = 50;
 pub const SYS_READLINKAT: u64 = 78;
 pub const SYS_NEWFSTATAT: u64 = 79;
 pub const SYS_FSTAT: u64 = 80;
@@ -20,6 +21,9 @@ pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_RSEQ: u64 = 293;
 pub const SYS_IOCTL: u64 = 29;
+pub const SYS_DUP: u64 = 23;
+pub const SYS_DUP3: u64 = 24;
+pub const SYS_PIPE2: u64 = 59;
 pub const SYS_OPENAT: u64 = 56;
 pub const SYS_CLOSE: u64 = 57;
 pub const SYS_LSEEK: u64 = 62;
@@ -43,9 +47,12 @@ pub const SYS_GETTID: u64 = 178;
 pub const SYS_BRK: u64 = 214;
 pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_MMAP: u64 = 222;
+pub const SYS_MINCORE: u64 = 232;
+pub const SYS_MADVISE: u64 = 233;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_GETRANDOM: u64 = 278;
-pub const SYS_FACCESSAT2: u64 = 291;
+pub const SYS_STATX: u64 = 291;
+pub const SYS_FACCESSAT2: u64 = 439;
 
 const ENOSYS: i64 = -38;
 const EFAULT: i64 = -14;
@@ -159,16 +166,29 @@ pub fn dispatch(
         SYS_OPENAT => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                vfs.openat(&path, a2 as i32)
+                vfs.openat_in(a0 as i32, &path, a2 as i32)
             }
             Err(_) => EFAULT,
         },
+        SYS_PIPE2 => {
+            let (rd, wr) = vfs.pipe();
+            let ok = mem.write_bytes(a0, &(rd as i32).to_le_bytes()).is_ok()
+                && mem.write_bytes(a0 + 4, &(wr as i32).to_le_bytes()).is_ok();
+            if ok { 0 } else { EFAULT }
+        }
+        SYS_DUP3 => vfs.dup3(a0 as i32, a1 as i32),
+        SYS_DUP => {
+            let old = a0 as i32;
+            let new = vfs.next_free_fd();
+            vfs.dup3(old, new)
+        }
         SYS_CLOSE => vfs.close(a0 as i32),
         SYS_LSEEK => vfs.lseek(a0 as i32, a1 as i64, a2 as i32),
         SYS_GETCWD => {
-            let cwd = b"/root\0";
+            let mut cwd = vfs.getcwd().into_bytes();
+            cwd.push(0);
             if a1 as usize >= cwd.len() {
-                match mem.write_bytes(a0, cwd) {
+                match mem.write_bytes(a0, &cwd) {
                     Ok(()) => cwd.len() as i64,
                     Err(_) => EFAULT,
                 }
@@ -176,14 +196,18 @@ pub fn dispatch(
                 -34
             }
         }
-        SYS_CHDIR => 0,
+        SYS_CHDIR => match mem.read_cstring(a0, 4096) {
+            Ok(b) => vfs.chdir(&String::from_utf8_lossy(&b)),
+            Err(_) => EFAULT,
+        },
+        SYS_FCHDIR => vfs.fchdir(a0 as i32),
         SYS_FCNTL => 0,
         // faccessat2 adds a flags argument (AT_EACCESS/AT_SYMLINK_NOFOLLOW)
         // that changes nothing for this single-uid guest.
         SYS_FACCESSAT | SYS_FACCESSAT2 => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                if vfs.resolve(&path).exists() {
+                if vfs.resolve_at(a0 as i32, &path).exists() {
                     0
                 } else {
                     -2
@@ -205,10 +229,53 @@ pub fn dispatch(
             }
             Err(_) => EFAULT,
         },
+        // glibc's stat() on aarch64 is statx(291). ls uses it to decide
+        // whether an argument is a directory; a stubbed answer leaves
+        // stx_mode zero, so `ls /` printed "/" as a plain file and never
+        // called getdents64.
+        SYS_STATX => match mem.read_cstring(a1, 4096) {
+            Ok(bytes) => {
+                let path = String::from_utf8_lossy(&bytes);
+                let host = vfs.resolve_at(a0 as i32, &path);
+                match std::fs::metadata(&host) {
+                    Ok(m) => {
+                        use std::os::unix::fs::MetadataExt;
+                        let mut st = [0u8; 256];
+                        let mode: u16 = if m.is_dir() { 0o040755 } else { 0o100755 };
+                        st[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                        st[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                        st[16..20].copy_from_slice(&(m.nlink() as u32).to_le_bytes());
+                        st[20..24].copy_from_slice(&(m.uid()).to_le_bytes());
+                        st[24..28].copy_from_slice(&(m.gid()).to_le_bytes());
+                        st[28..30].copy_from_slice(&mode.to_le_bytes());
+                        st[32..40].copy_from_slice(&m.ino().to_le_bytes());
+                        st[40..48].copy_from_slice(&(m.len() as i64).to_le_bytes());
+                        st[48..56].copy_from_slice(&(m.blocks()).to_le_bytes());
+                        let times = [(64usize, m.atime(), m.atime_nsec()),
+                                     (96, m.ctime(), m.ctime_nsec()),
+                                     (112, m.mtime(), m.mtime_nsec())];
+                        for (off, sec, nsec) in times {
+                            st[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+                            st[off + 8..off + 12]
+                                .copy_from_slice(&(nsec as u32).to_le_bytes());
+                        }
+                        let dev = m.dev();
+                        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+                        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+                        st[136..140].copy_from_slice(&(major as u32).to_le_bytes());
+                        st[140..144].copy_from_slice(&(minor as u32).to_le_bytes());
+                        let _ = mem.write_bytes(a4, &st);
+                        0
+                    }
+                    Err(_) => -2,
+                }
+            }
+            Err(_) => EFAULT,
+        },
         SYS_NEWFSTATAT => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                let host = vfs.resolve(&path);
+                let host = vfs.resolve_at(a0 as i32, &path);
                 match std::fs::metadata(&host) {
                     Ok(m) => {
                         let mut st = [0u8; 128];
@@ -413,6 +480,34 @@ pub fn dispatch(
             mem.unmap(a0, a1);
             0
         }
+        // grep probes its heap with mincore to see which pages are resident
+        // before it decides an allocation succeeded; answering ENOSYS made
+        // it report "memory exhausted".
+        SYS_MINCORE => {
+            let addr = a0;
+            let len = a1;
+            let pages = ((len + 4095) / 4096).min(4096) as usize;
+            let vec = vec![1u8; pages];
+            let mut res = 0i64;
+            for i in 0..pages {
+                let page = addr.wrapping_add((i as u64) * 4096);
+                if mem.read_bytes(page, 1).is_err() {
+                    // An address range with any unmapped page fails with
+                    // ENOMEM. grep's allocator walks down this way until
+                    // it finds mapped memory; success everywhere made it
+                    // scan the whole address space forever.
+                    res = -12;
+                    break;
+                }
+            }
+            if res == 0 {
+                if mem.write_bytes(a2, &vec).is_err() {
+                    res = EFAULT;
+                }
+            }
+            res
+        }
+        SYS_MADVISE => 0,
         SYS_MPROTECT => {
             mem.protect(a0, a1, Prot::from_linux(a2));
             0
