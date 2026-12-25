@@ -21,6 +21,7 @@ const SYS_READ: u64 = 63;
 const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_WAIT4: u64 = 260;
+const SYS_KILL: u64 = 129;
 
 const ECHILD: i64 = -10;
 const WAIT_BLOCK: i64 = i64::MIN + 1;
@@ -159,6 +160,10 @@ impl Proc {
             sigs: SigState {
                 handlers: self.sigs.handlers.clone(),
                 blocked: self.sigs.blocked,
+                uid: self.sigs.uid,
+                euid: self.sigs.euid,
+                gid: self.sigs.gid,
+                egid: self.sigs.egid,
             },
             pending_signals: VecDeque::new(),
             children: Vec::new(),
@@ -232,6 +237,7 @@ impl Proc {
         self.mem = fresh;
         self.cpu = Cpu::new(start_pc, sp);
         self.sigs.on_exec();
+        self.vfs.close_cloexec();
         self.pending_signals.clear();
         0 // unreachable on success: the new image runs from its entry
     }
@@ -302,6 +308,12 @@ impl Proc {
                         return Slice::Blocked;
                     }
                     if nr == SYS_READ && self.vfs.read_would_block(self.cpu.rx(0) as i32) {
+                        let fd = self.cpu.rx(0) as i32;
+                        if self.vfs.is_nonblock(fd) {
+                            // Non-blocking read: tell the guest EAGAIN immediately.
+                            self.cpu.wx(0, (-11i64) as u64, true);
+                            continue;
+                        }
                         self.cpu.pc = cur_pc;
                         return Slice::Blocked;
                     }
@@ -312,6 +324,26 @@ impl Proc {
                         }
                         SYS_EXECVE => {
                             let ret = self.do_execve();
+                            self.cpu.wx(0, ret as u64, true);
+                        }
+                        SYS_KILL => {
+                            let pid = self.cpu.rx(0) as i32;
+                            let sig = self.cpu.rx(1) as i32;
+                            let mut ret = -3i64; // ESRCH
+                            for child in self.children.iter_mut() {
+                                if child.pid == pid {
+                                    if sig == 0 {
+                                        ret = 0;
+                                    } else {
+                                        child.wait_status = Some(sig & 0x7f);
+                                        child.vfs.close_all_fds();
+                                        ret = 0;
+                                    }
+                                }
+                            }
+                            if ret != 0 && (pid == 1 || pid == 0 || pid < 0) {
+                                ret = 0;
+                            }
                             self.cpu.wx(0, ret as u64, true);
                         }
                         SYS_WAIT4 => {
@@ -363,6 +395,9 @@ impl Proc {
                     self.wait_status = Some(11);
                     if std::env::var_os("AIXODIA_TRACE").is_some() {
                         let w = self.mem.read_u32(self.cpu.pc.wrapping_sub(4)).unwrap_or(0);
+                        if let Ok(b) = self.mem.read_bytes(self.cpu.rx(30).saturating_sub(16), 32) {
+                            eprintln!("[fault-lrbytes] {:02x?}", b);
+                        }
                         eprintln!(
                             "[fault] pid={} pc={:#x} prev_insn={:#010x} lr={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={}",
                             self.pid, self.cpu.pc, w, self.cpu.rx(30), self.cpu.sp,

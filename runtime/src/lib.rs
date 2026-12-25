@@ -587,6 +587,10 @@ mod tests {
         let mut sigs = SigState {
             handlers: std::collections::BTreeMap::new(),
             blocked: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
         };
         // statx(AT_FDCWD, "/sub", 0, 0, buf)
         cpu.wx(8, 291, true);
@@ -736,6 +740,10 @@ mod tests {
         let mut sigs = SigState {
             handlers: std::collections::BTreeMap::new(),
             blocked: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
         };
         // Mapped page -> 0 with vec set.
         cpu.wx(8, 232, true);

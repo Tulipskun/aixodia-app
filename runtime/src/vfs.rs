@@ -1,6 +1,7 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -15,7 +16,19 @@ pub const ENOTDIR: i64 = -20;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
 
+static PIPE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub struct SocketState {
+    pub domain: i32,
+    pub kind: i32,
+    pub udp: Option<UdpSocket>,
+    pub tcp: Option<TcpStream>,
+    pub listener: Option<TcpListener>,
+    pub connected_udp: Option<SocketAddr>,
+}
+
 pub struct Pipe {
+    pub id: u32,
     pub buf: VecDeque<u8>,
     pub writers: usize,
 }
@@ -25,6 +38,7 @@ pub enum Fd {
     Stdout,
     Stderr,
     File(File),
+    Socket(SocketState),
     /// A pipe end: both ends share one queue (Rc so fork keeps sharing).
     PipeRead(Rc<RefCell<Pipe>>),
     PipeWrite(Rc<RefCell<Pipe>>),
@@ -42,6 +56,8 @@ pub struct Vfs {
     root: PathBuf,
     cwd: PathBuf,
     fds: BTreeMap<i32, Fd>,
+    cloexec: BTreeSet<i32>,
+    nonblock: BTreeSet<i32>,
     next_fd: i32,
     pub tty: TtyState,
     pub pending_signals: VecDeque<i32>,
@@ -64,6 +80,8 @@ impl Vfs {
             root,
             cwd,
             fds,
+            cloexec: BTreeSet::new(),
+            nonblock: BTreeSet::new(),
             next_fd: 3,
             tty: TtyState::new(),
             pending_signals: VecDeque::new(),
@@ -106,6 +124,7 @@ impl Vfs {
                 Fd::Stdin => Fd::Stdin,
                 Fd::Stdout => Fd::Stdout,
                 Fd::Stderr => Fd::Stderr,
+                Fd::Socket(_) => continue,
                 Fd::PipeRead(q) => Fd::PipeRead(Rc::clone(q)),
                 Fd::PipeWrite(q) => {
                     q.borrow_mut().writers += 1;
@@ -118,6 +137,8 @@ impl Vfs {
             root: self.root.clone(),
             cwd: self.cwd.clone(),
             fds,
+            cloexec: self.cloexec.clone(),
+            nonblock: self.nonblock.clone(),
             next_fd: self.next_fd,
             tty: self.tty.clone(),
             pending_signals: VecDeque::new(),
@@ -196,6 +217,9 @@ impl Vfs {
                     Fd::File(f)
                 };
                 self.fds.insert(fd, entry);
+                if flags & 0x80000 != 0 {
+                    self.cloexec.insert(fd);
+                }
                 fd as i64
             }
             Err(_) => ENOENT,
@@ -203,10 +227,15 @@ impl Vfs {
     }
 
     pub fn close(&mut self, fd: i32) -> i64 {
+        self.cloexec.remove(&fd);
+        self.nonblock.remove(&fd);
         match self.fds.remove(&fd) {
             Some(Fd::PipeWrite(q)) => {
                 let mut q = q.borrow_mut();
                 q.writers = q.writers.saturating_sub(1);
+                if std::env::var_os("AIXODIA_TRACE").is_some() {
+                    eprintln!("[pipe-close] id={} writers={}", q.id, q.writers);
+                }
                 0
             }
             Some(_) => 0,
@@ -220,9 +249,17 @@ impl Vfs {
             Fd::PipeRead(q) => {
                 let mut q = q.borrow_mut();
                 let n = q.buf.len().min(len);
-                Ok(q.buf.drain(..n).collect())
+                let out: Vec<u8> = q.buf.drain(..n).collect();
+                if std::env::var_os("AIXODIA_TRACE").is_some() && !out.is_empty() && out[0].is_ascii_graphic() {
+                    eprintln!("[pipe-read] fd={fd} id={} n={} head={:?}", q.id, out.len(), String::from_utf8_lossy(&out[..out.len().min(80)]));
+                }
+                Ok(out)
             }
             Fd::PipeWrite(_) => Err(EBADF),
+            Fd::Socket(_) => {
+                // handled by socket path in syscall before reaching here
+                Err(EINVAL)
+            }
             Fd::File(f) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|_| EINVAL)?;
@@ -265,10 +302,15 @@ impl Vfs {
                 data.len() as i64
             }
             Some(Fd::PipeWrite(q)) => {
-                q.borrow_mut().buf.extend(data);
+                let mut q = q.borrow_mut();
+                if std::env::var_os("AIXODIA_TRACE").is_some() {
+                    eprintln!("[pipe-write] fd={fd} id={} n={} buf_before={} head={:?}", q.id, data.len(), q.buf.len(), String::from_utf8_lossy(&data[data.len().saturating_sub(160)..]));
+                }
+                q.buf.extend(data);
                 data.len() as i64
             }
             Some(Fd::PipeRead(_)) => EBADF,
+            Some(Fd::Socket(_)) => EINVAL,
             Some(Fd::File(f)) => f.write(data).map(|n| n as i64).unwrap_or(EINVAL),
             _ => EBADF,
         }
@@ -320,6 +362,7 @@ impl Vfs {
                 .map(|m| (0o040755, m.len() as i64, m.dev(), m.ino())),
             Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => Some((0o020620, 0, 0, 0)),
             Some(Fd::PipeRead(_) | Fd::PipeWrite(_)) => Some((0o010600, 0, 0, 0)),
+            Some(Fd::Socket(_)) => Some((0o140777, 0, 0, 0)),
             None => None,
         }
     }
@@ -437,19 +480,277 @@ impl Vfs {
         }
     }
 
+    pub fn set_nonblock(&mut self, fd: i32, on: bool) {
+        if on {
+            self.nonblock.insert(fd);
+        } else {
+            self.nonblock.remove(&fd);
+        }
+    }
+
+    pub fn is_nonblock(&self, fd: i32) -> bool {
+        self.nonblock.contains(&fd)
+    }
+
+    pub fn set_cloexec(&mut self, fd: i32, on: bool) {
+        if on {
+            self.cloexec.insert(fd);
+        } else {
+            self.cloexec.remove(&fd);
+        }
+    }
+
+    pub fn is_cloexec(&self, fd: i32) -> bool {
+        self.cloexec.contains(&fd)
+    }
+
+    /// execve closes every fd marked FD_CLOEXEC.
+    pub fn close_cloexec(&mut self) {
+        let fds: Vec<i32> = self.cloexec.iter().copied().collect();
+        for fd in fds {
+            self.close(fd);
+        }
+    }
+
     /// Close every fd (a process exit closes its ends of shared pipes).
     pub fn close_all_fds(&mut self) {
+        self.cloexec.clear();
+        self.nonblock.clear();
         let fds = std::mem::take(&mut self.fds);
         for (_, entry) in fds {
             if let Fd::PipeWrite(q) = entry {
                 let mut q = q.borrow_mut();
                 q.writers = q.writers.saturating_sub(1);
+                if std::env::var_os("AIXODIA_TRACE").is_some() {
+                    eprintln!("[pipe-exit-close] id={} writers={}", q.id, q.writers);
+                }
             }
         }
     }
 
+    pub fn open_socket(&mut self, domain: i32, kind: i32) -> i64 {
+        let udp = if kind == 2 && (domain == 2 || domain == 10) {
+            let bind_addr = if domain == 10 { "[::]:0" } else { "0.0.0.0:0" };
+            match UdpSocket::bind(bind_addr) {
+                Ok(s) => {
+                    let _ = s.set_nonblocking(true);
+                    Some(s)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if kind == 2 && udp.is_none() {
+            return -97; // EAFNOSUPPORT
+        }
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.fds.insert(
+            fd,
+            Fd::Socket(SocketState {
+                domain,
+                kind,
+                udp,
+                tcp: None,
+                listener: None,
+                connected_udp: None,
+            }),
+        );
+        fd as i64
+    }
+
+    pub fn socket_connect(&mut self, fd: i32, addr: SocketAddr) -> i64 {
+        let Some(Fd::Socket(s)) = self.fds.get_mut(&fd) else {
+            return EBADF;
+        };
+        if s.domain == 1 {
+            return -111; // AF_UNIX not implemented: connect refused
+        }
+        if s.kind == 2 {
+            if let Some(u) = &s.udp {
+                match u.connect(addr) {
+                    Ok(()) => {
+                        s.connected_udp = Some(addr);
+                        return 0;
+                    }
+                    Err(_) => return -101,
+                }
+            }
+            return -97;
+        }
+        match TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10)) {
+            Ok(t) => {
+                let _ = t.set_nonblocking(true);
+                s.tcp = Some(t);
+                0
+            }
+            Err(e) => {
+                use std::io::ErrorKind::*;
+                match e.kind() {
+                    ConnectionRefused => -111,
+                    TimedOut => -110,
+                    _ => -101, // ENETUNREACH
+                }
+            }
+        }
+    }
+
+    pub fn socket_send(
+        &mut self,
+        fd: i32,
+        data: &[u8],
+        addr: Option<SocketAddr>,
+    ) -> Result<usize, i64> {
+        let Some(Fd::Socket(s)) = self.fds.get_mut(&fd) else {
+            return Err(EBADF);
+        };
+        if s.domain == 1 {
+            return Err(-111);
+        }
+        if s.kind == 2 {
+            let Some(u) = &s.udp else { return Err(-97) };
+            let res = match addr.or(s.connected_udp) {
+                Some(a) => u.send_to(data, a),
+                None => u.send(data),
+            };
+            return match res {
+                Ok(n) => Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(-11),
+                Err(_) => Err(-111),
+            };
+        }
+        let Some(t) = &mut s.tcp else { return Err(-107) }; // ENOTCONN
+        use std::io::Write;
+        match (&*t).write(data) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(-11),
+            Err(_) => Err(-111),
+        }
+    }
+
+    pub fn socket_recv(
+        &mut self,
+        fd: i32,
+        len: usize,
+        want_addr: bool,
+    ) -> Result<(Vec<u8>, Option<SocketAddr>), i64> {
+        let Some(Fd::Socket(s)) = self.fds.get_mut(&fd) else {
+            return Err(EBADF);
+        };
+        if s.domain == 1 {
+            return Ok((Vec::new(), None));
+        }
+        if s.kind == 2 {
+            let Some(u) = &s.udp else { return Err(-97) };
+            let mut buf = vec![0u8; len];
+            let res = if want_addr {
+                u.recv_from(&mut buf)
+            } else {
+                match u.recv(&mut buf) {
+                    Ok(n) => Ok((n, u.local_addr().unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap()))),
+                    Err(e) => Err(e),
+                }
+            };
+            return match res {
+                Ok((n, src)) => {
+                    buf.truncate(n);
+                    Ok((buf, if want_addr { Some(src) } else { None }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(-11),
+                Err(_) => Ok((Vec::new(), None)),
+            };
+        }
+        let Some(t) = &mut s.tcp else { return Err(-107) };
+        use std::io::Read;
+        let mut buf = vec![0u8; len];
+        match (&*t).read(&mut buf) {
+            Ok(0) => Ok((Vec::new(), None)),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok((buf, None))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(-11),
+            Err(_) => Ok((Vec::new(), None)),
+        }
+    }
+
+    pub fn socket_shutdown(&mut self, fd: i32) -> i64 {
+        if let Some(Fd::Socket(s)) = self.fds.get(&fd) {
+            if let Some(t) = &s.tcp {
+                let _ = t.shutdown(std::net::Shutdown::Both);
+            }
+            0
+        } else {
+            EBADF
+        }
+    }
+
+    pub fn is_socket(&self, fd: i32) -> bool {
+        matches!(self.fds.get(&fd), Some(Fd::Socket(_)))
+    }
+
     pub fn has_fd(&self, fd: i32) -> bool {
         self.fds.contains_key(&fd)
+    }
+
+    /// Read readiness for poll/select: None = bad fd, Some(false) = would block.
+    pub fn fd_readable(&self, fd: i32) -> Option<bool> {
+        match self.fds.get(&fd) {
+            Some(Fd::Stdin) => Some(
+                self.tty.readable_len() > 0 || self.tty.stdin_eof_pending(),
+            ),
+            Some(Fd::PipeRead(q)) => {
+                let q = q.borrow();
+                Some(!q.buf.is_empty() || q.writers == 0)
+            }
+            Some(Fd::File(_)) | Some(Fd::Dir { .. }) => Some(true),
+            Some(Fd::Stdout) | Some(Fd::Stderr) | Some(Fd::PipeWrite(_)) => Some(false),
+            Some(Fd::Socket(sock)) => {
+                if sock.kind == 2 {
+                    if let Some(u) = &sock.udp {
+                        let mut b = [0u8; 1];
+                        return Some(!matches!(u.peek_from(&mut b), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                    }
+                } else if let Some(t) = &sock.tcp {
+                    let mut b = [0u8; 1];
+                    return Some(!matches!(t.peek(&mut b), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                }
+                Some(true)
+            }
+            None => None,
+        }
+    }
+
+    pub fn fd_writable(&self, fd: i32) -> Option<bool> {
+        match self.fds.get(&fd) {
+            Some(Fd::Stdout) | Some(Fd::Stderr) | Some(Fd::PipeWrite(_)) => Some(true),
+            Some(Fd::File(_)) => Some(true),
+            Some(Fd::Stdin) | Some(Fd::PipeRead(_)) | Some(Fd::Dir { .. }) => Some(false),
+            Some(Fd::Socket(_)) => Some(true),
+            None => None,
+        }
+    }
+
+    pub fn fd_hangup(&self, fd: i32) -> bool {
+        matches!(self.fds.get(&fd), Some(Fd::PipeRead(q)) if q.borrow().writers == 0 && q.borrow().buf.is_empty())
+    }
+
+    pub fn pipe_writers(&self, fd: i32) -> usize {
+        match self.fds.get(&fd) {
+            Some(Fd::PipeRead(q)) => q.borrow().writers,
+            _ => 0,
+        }
+    }
+
+    pub fn pipe_info(&self, fd: i32) -> String {
+        match self.fds.get(&fd) {
+            Some(Fd::PipeRead(q)) => {
+                let q = q.borrow();
+                format!("id={} buf={} writers={}", q.id, q.buf.len(), q.writers)
+            }
+            _ => "notpipe".into(),
+        }
     }
 
     pub fn read_would_block(&self, fd: i32) -> bool {
@@ -472,7 +773,12 @@ impl Vfs {
 
     /// pipe2(2): returns the two new fds (read, write).
     pub fn pipe(&mut self) -> (i32, i32) {
+        let id = PIPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("AIXODIA_TRACE").is_some() {
+            eprintln!("[pipe] id={id} rd={} wr={}", self.next_fd, self.next_fd + 1);
+        }
         let q = Rc::new(RefCell::new(Pipe {
+            id,
             buf: VecDeque::new(),
             writers: 1,
         }));
@@ -503,8 +809,14 @@ impl Vfs {
                 q.borrow_mut().writers += 1;
                 Fd::PipeWrite(Rc::clone(q))
             }
+            Some(Fd::Socket(_)) => return EINVAL,
             None => return EBADF,
         };
+        if std::env::var_os("AIXODIA_TRACE").is_some() {
+            eprintln!("[dup3] old={oldfd} new={newfd}");
+        }
+        self.cloexec.remove(&newfd);
+        self.nonblock.remove(&newfd);
         self.fds.insert(newfd, entry);
         if newfd >= self.next_fd {
             self.next_fd = newfd + 1;

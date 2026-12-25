@@ -290,6 +290,90 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         });
     }
 
+    // AdvSIMD three-same MUL / MLA / MLS (vector integer multiply).
+    let vmul = insn & 0xBF20_FC00;
+    if vmul == 0x0E20_9C00 || vmul == 0x0E20_9400 || vmul == 0x2E20_9400 {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 1usize << size;
+        let lanes = if q { 16 / esize } else { 8 / esize };
+        let mask: u128 = (1u128 << (esize * 8)) - 1;
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let mut dest = if vmul == 0x0E20_9C00 { 0 } else { cpu.v[rd] };
+        for lane in 0..lanes {
+            let sh = lane * esize * 8;
+            let ea = (a >> sh) & mask;
+            let eb = (b >> sh) & mask;
+            let prod = (ea.wrapping_mul(eb)) & mask;
+            let v = match vmul {
+                0x0E20_9C00 => prod,
+                0x0E20_9400 => ((dest >> sh) & mask).wrapping_add(prod) & mask,
+                _ => ((dest >> sh) & mask).wrapping_sub(prod) & mask,
+            };
+            dest = (dest & !(mask << sh)) | ((v & mask) << sh);
+        }
+        cpu.v[rd] = if q { dest } else { dest & u64::MAX as u128 };
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD long multiply (wide): UMULL/SMULL, UMLAL/SMLAL, UMLSL/SMLSL.
+    let longmul = insn & 0xBF20_FC00;
+    if matches!(
+        longmul,
+        0x0E20_8000
+            | 0x0E20_A000
+            | 0x0E20_C000
+            | 0x2E20_8000
+            | 0x2E20_A000
+            | 0x2E20_C000
+    ) {
+        let hi = (insn >> 30) & 1 != 0;
+        let unsigned = (insn >> 29) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src_bits = 8usize << size;
+        let dst_bits = src_bits * 2;
+        let count = 64 / src_bits;
+        let op = (insn >> 12) & 0xF; // 8=MLA, A=MLS, C=MUL
+        let src_off = if hi { 64 } else { 0 };
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let mut dest = if op == 0xC { 0u128 } else { cpu.v[rd] };
+        if op == 0xC {
+            dest = 0;
+        }
+        for lane in 0..count {
+            let ea = (a >> (src_off + lane * src_bits)) & ((1u128 << src_bits) - 1);
+            let eb = (b >> (src_off + lane * src_bits)) & ((1u128 << src_bits) - 1);
+            let (va, vb) = if unsigned {
+                (ea as i128, eb as i128)
+            } else {
+                (
+                    sign_extend_128(ea, src_bits),
+                    sign_extend_128(eb, src_bits),
+                )
+            };
+            let prod = va * vb;
+            let shift = lane * dst_bits;
+            let mask = (1u128 << dst_bits) - 1;
+            let old = (dest >> shift) & mask;
+            let newv = match op {
+                0x8 => (old as i128 + prod) as u128,
+                0xA => (old as i128 - prod) as u128,
+                _ => prod as u128,
+            };
+            dest = (dest & !(mask << shift)) | ((newv & mask) << shift);
+        }
+        cpu.v[rd] = dest;
+        return Some(Step::Continue);
+    }
+
     // AdvSIMD narrowing: XTN/XTN2, SQXTN/2, UQXTN/2, SQXTUN/2.
     // Bases after masking away Q (bit30), size (bits23-22), rn, rd:
     let narrow = insn & 0xBF3F_FC00;
@@ -582,6 +666,42 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             let bits = (sign << 31) | (exp << 23) | (frac << 19);
             cpu.v[rd] = bits as u128;
         }
+        return Some(Step::Continue);
+    }
+
+    // Scalar FP fused multiply-add family: FMADD/FMSUB/FNMADD/FNMSUB.
+    let fm = insn & 0x7F20_8000;
+    if fm == 0x1F00_0000 || fm == 0x1F00_8000 || fm == 0x1F20_0000 || fm == 0x1F20_8000 {
+        let dbl = (insn >> 22) & 1 != 0;
+        let neg = (insn >> 21) & 1 != 0;
+        let sub = (insn >> 15) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let ra = ((insn >> 10) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let (a, b, c) = if dbl {
+            (
+                f64::from_bits(cpu.v[ra] as u64),
+                f64::from_bits(cpu.v[rn] as u64),
+                f64::from_bits(cpu.v[rm] as u64),
+            )
+        } else {
+            (
+                f32::from_bits(cpu.v[ra] as u32) as f64,
+                f32::from_bits(cpu.v[rn] as u32) as f64,
+                f32::from_bits(cpu.v[rm] as u32) as f64,
+            )
+        };
+        let prod = b * c;
+        let mut r = if sub { a - prod } else { a + prod };
+        if neg {
+            r = -r;
+        }
+        cpu.v[rd] = if dbl {
+            r.to_bits() as u128
+        } else {
+            (r as f32).to_bits() as u128
+        };
         return Some(Step::Continue);
     }
 
@@ -1100,6 +1220,42 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
+    // AdvSIMD shift left long by immediate: SSHLL/USHLL (and SSHLL2/USHLL2
+    // share the Q bit, which selects the high half of the source).
+    if (insn & 0xDF00_FC00) == 0x0F00_A400 {
+        let q = (insn >> 30) & 1 != 0;
+        let unsigned = (insn >> 29) & 1 != 0;
+        let imm7 = (insn >> 16) & 0x7F;
+        let src_bits = if imm7 >= 32 {
+            32usize
+        } else if imm7 >= 16 {
+            16
+        } else {
+            8
+        };
+        let shift = imm7 as usize - src_bits;
+        let dst_bits = src_bits * 2;
+        let lanes = 64 / src_bits;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src_off = if q { 64 } else { 0 };
+        let src = cpu.v[rn];
+        let mut out: u128 = 0;
+        let src_mask = (1u128 << src_bits) - 1;
+        for lane in 0..lanes {
+            let elem = (src >> (src_off + lane * src_bits)) & src_mask;
+            let wide: u128 = if unsigned {
+                elem
+            } else {
+                sign_extend_128(elem, src_bits) as u128
+            };
+            let value = (wide << shift) & ((1u128 << dst_bits) - 1);
+            out |= value << (lane * dst_bits);
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
     // SIMD shift right by immediate (SSHR/USHR and the accumulating
     // SSRA/USRA), vector and scalar forms: e.g. USHR D30, D27, #8 =
     // 0x7f78077e (the scalar form glibc's memset uses), USHR V30.4S,
@@ -1108,12 +1264,12 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
     // (2*esize - shift); immh's highest set bit picks the element size.
     // immh == 0 is not a shift at all: the same mask space holds MOVI
     // (handled below), so an immh of 0 must fall through, not return.
-    if (insn & 0x8F07_0C00) == 0x0F00_0400 && (insn >> 19) & 0xF != 0 {
+    if (insn & 0x8F80_FC00) == 0x0F00_0400 && (insn >> 19) & 0xF != 0 {
         let q = (insn >> 30) & 1 != 0;
         let unsigned = (insn >> 29) & 1 != 0;
         let scalar = (insn >> 28) & 1 != 0;
         let immh = (insn >> 19) & 0xF;
-        let immb = (insn >> 13) & 0x7;
+        let imm7 = (insn >> 16) & 0x7F;
         let accumulate = (insn >> 12) & 1 != 0;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
@@ -1126,7 +1282,6 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         } else {
             8
         };
-        let imm7 = (immh << 3) | immb;
         let shift = 2 * esize - imm7;
         let src = cpu.v[rn];
         let lanes = if scalar {
@@ -2436,6 +2591,96 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         });
     }
 
+    // LSE atomics used by OpenSSL and glibc once compiled with +lse:
+    // CAS/CASA/CASAL/CASL and LDADD/SWP/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/
+    // LDUMAX/LDUMIN (plus byte/half variants).
+    if (insn & 0x3FA0_7C00) == 0x08A0_7C00 {
+        // CAS Rs, Rt, [Rn]
+        let size = (insn >> 30) & 3;
+        let rs = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rt = (insn & 31) as usize;
+        let addr = cpu.rx_sp(rn as u32);
+        let old = match size {
+            0 => mem.read_u8(addr).map(|v| v as u64),
+            1 => mem.read_u16(addr).map(|v| v as u64),
+            2 => mem.read_u32(addr).map(|v| v as u64),
+            _ => mem.read_u64(addr),
+        };
+        match old {
+            Ok(oldv) => {
+                let mask = if size == 3 { u64::MAX } else { (1u64 << ((1 << size) * 8)) - 1 };
+                let cur = if rs == 31 { 0 } else { cpu.x[rs] } & mask;
+                if oldv & mask == cur {
+                    let newv = if rt == 31 { 0 } else { cpu.x[rt] } & mask;
+                    let wr = match size {
+                        0 => mem.write_u8(addr, newv as u8),
+                        1 => mem.write_u16(addr, newv as u16),
+                        2 => mem.write_u32(addr, newv as u32),
+                        _ => mem.write_u64(addr, newv),
+                    };
+                    if let Err(e) = wr {
+                        return Some(Step::Fault(e));
+                    }
+                }
+                if rs != 31 {
+                    cpu.x[rs] = oldv & mask;
+                }
+                return Some(Step::Continue);
+            }
+            Err(e) => return Some(Step::Fault(e)),
+        }
+    }
+    if (insn & 0x3F20_0000) == 0x3820_0000 {
+        let size = (insn >> 30) & 3;
+        let opc = (insn >> 12) & 0xF;
+        let rs_idx = ((insn >> 16) & 31) as usize;
+        let rn = (insn >> 5) & 31;
+        let rt = (insn & 31) as usize;
+        let addr = cpu.rx_sp(rn);
+        let old = match size {
+            0 => mem.read_u8(addr).map(|v| v as u64),
+            1 => mem.read_u16(addr).map(|v| v as u64),
+            2 => mem.read_u32(addr).map(|v| v as u64),
+            _ => mem.read_u64(addr),
+        };
+        let oldv = match old {
+            Ok(v) => v,
+            Err(e) => return Some(Step::Fault(e)),
+        };
+        let bits = (1u32 << size) * 8;
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let operand = if rs_idx == 31 { 0 } else { cpu.x[rs_idx] } & mask;
+        let sext = |v: u64| -> i64 {
+            if bits == 64 { v as i64 } else { ((v << (64 - bits)) as i64) >> (64 - bits) }
+        };
+        let newv = match opc {
+            0 => oldv.wrapping_add(operand),
+            1 => oldv & !operand,
+            2 => oldv ^ operand,
+            3 => oldv | operand,
+            4 => if sext(oldv) >= sext(operand) { oldv } else { operand },
+            5 => if sext(oldv) <= sext(operand) { oldv } else { operand },
+            6 => if oldv >= operand { oldv } else { operand },
+            7 => if oldv <= operand { oldv } else { operand },
+            8 => operand, // SWP
+            _ => oldv,
+        } & mask;
+        let wr = match size {
+            0 => mem.write_u8(addr, newv as u8),
+            1 => mem.write_u16(addr, newv as u16),
+            2 => mem.write_u32(addr, newv as u32),
+            _ => mem.write_u64(addr, newv),
+        };
+        if let Err(e) = wr {
+            return Some(Step::Fault(e));
+        }
+        if rt != 31 {
+            cpu.x[rt] = if size == 3 { oldv } else { oldv & mask };
+        }
+        return Some(Step::Continue);
+    }
+
     // Load/Store acquire/release (LDAR/STLR/LDAXR/STLXR - single-thread semantics)
     if (insn & 0x3F00_0000) == 0x0800_0000 {
         let size = (insn >> 30) & 3;
@@ -2469,6 +2714,5 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             Err(e) => Step::Fault(e),
         });
     }
-
     None
 }
