@@ -15,14 +15,19 @@ pub const ENOTDIR: i64 = -20;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
 
+pub struct Pipe {
+    pub buf: VecDeque<u8>,
+    pub writers: usize,
+}
+
 pub enum Fd {
     Stdin,
     Stdout,
     Stderr,
     File(File),
     /// A pipe end: both ends share one queue (Rc so fork keeps sharing).
-    PipeRead(Rc<RefCell<VecDeque<u8>>>),
-    PipeWrite(Rc<RefCell<VecDeque<u8>>>),
+    PipeRead(Rc<RefCell<Pipe>>),
+    PipeWrite(Rc<RefCell<Pipe>>),
     /// A directory opened for reading: getdents64 walks it from `cursor`,
     /// the index of the next entry in the virtual list (".", "..", then
     /// the host entries by name) — the cookie d_off hands back is that
@@ -102,7 +107,10 @@ impl Vfs {
                 Fd::Stdout => Fd::Stdout,
                 Fd::Stderr => Fd::Stderr,
                 Fd::PipeRead(q) => Fd::PipeRead(Rc::clone(q)),
-                Fd::PipeWrite(q) => Fd::PipeWrite(Rc::clone(q)),
+                Fd::PipeWrite(q) => {
+                    q.borrow_mut().writers += 1;
+                    Fd::PipeWrite(Rc::clone(q))
+                }
             };
             fds.insert(fd, cloned);
         }
@@ -195,10 +203,14 @@ impl Vfs {
     }
 
     pub fn close(&mut self, fd: i32) -> i64 {
-        if self.fds.remove(&fd).is_some() {
-            0
-        } else {
-            EBADF
+        match self.fds.remove(&fd) {
+            Some(Fd::PipeWrite(q)) => {
+                let mut q = q.borrow_mut();
+                q.writers = q.writers.saturating_sub(1);
+                0
+            }
+            Some(_) => 0,
+            None => EBADF,
         }
     }
 
@@ -207,8 +219,8 @@ impl Vfs {
             Fd::Stdin => Ok(self.tty.read(len)),
             Fd::PipeRead(q) => {
                 let mut q = q.borrow_mut();
-                let n = q.len().min(len);
-                Ok(q.drain(..n).collect())
+                let n = q.buf.len().min(len);
+                Ok(q.buf.drain(..n).collect())
             }
             Fd::PipeWrite(_) => Err(EBADF),
             Fd::File(f) => {
@@ -253,7 +265,7 @@ impl Vfs {
                 data.len() as i64
             }
             Some(Fd::PipeWrite(q)) => {
-                q.borrow_mut().extend(data);
+                q.borrow_mut().buf.extend(data);
                 data.len() as i64
             }
             Some(Fd::PipeRead(_)) => EBADF,
@@ -425,6 +437,31 @@ impl Vfs {
         }
     }
 
+    /// Close every fd (a process exit closes its ends of shared pipes).
+    pub fn close_all_fds(&mut self) {
+        let fds = std::mem::take(&mut self.fds);
+        for (_, entry) in fds {
+            if let Fd::PipeWrite(q) = entry {
+                let mut q = q.borrow_mut();
+                q.writers = q.writers.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn has_fd(&self, fd: i32) -> bool {
+        self.fds.contains_key(&fd)
+    }
+
+    pub fn read_would_block(&self, fd: i32) -> bool {
+        match self.fds.get(&fd) {
+            Some(Fd::PipeRead(q)) => {
+                let q = q.borrow();
+                q.buf.is_empty() && q.writers > 0
+            }
+            _ => false,
+        }
+    }
+
     pub fn next_free_fd(&self) -> i32 {
         let mut fd = 3;
         while self.fds.contains_key(&fd) {
@@ -435,7 +472,10 @@ impl Vfs {
 
     /// pipe2(2): returns the two new fds (read, write).
     pub fn pipe(&mut self) -> (i32, i32) {
-        let q = Rc::new(RefCell::new(VecDeque::new()));
+        let q = Rc::new(RefCell::new(Pipe {
+            buf: VecDeque::new(),
+            writers: 1,
+        }));
         let rd = self.next_fd;
         let wr = rd + 1;
         self.next_fd += 2;
@@ -459,7 +499,10 @@ impl Vfs {
             Some(Fd::Stdout) => Fd::Stdout,
             Some(Fd::Stderr) => Fd::Stderr,
             Some(Fd::PipeRead(q)) => Fd::PipeRead(Rc::clone(q)),
-            Some(Fd::PipeWrite(q)) => Fd::PipeWrite(Rc::clone(q)),
+            Some(Fd::PipeWrite(q)) => {
+                q.borrow_mut().writers += 1;
+                Fd::PipeWrite(Rc::clone(q))
+            }
             None => return EBADF,
         };
         self.fds.insert(newfd, entry);
@@ -475,5 +518,11 @@ impl Vfs {
 
     pub fn is_stdin(&self, fd: i32) -> bool {
         matches!(self.fds.get(&fd), Some(Fd::Stdin))
+    }
+}
+
+impl Drop for Vfs {
+    fn drop(&mut self) {
+        self.close_all_fds();
     }
 }

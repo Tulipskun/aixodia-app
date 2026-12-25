@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use crate::cpu::{Cpu, Step};
 use crate::elf::{build_stack, load_elf64, ElfError};
 use crate::memory::GuestMemory;
-use crate::syscall::{dispatch, SigState, SysOutcome};
+use crate::syscall::{dispatch, SigState, SysOutcome, WOULD_BLOCK};
 use crate::tty::SIGCHLD;
 use crate::vfs::Vfs;
 
@@ -23,6 +23,7 @@ const SYS_EXECVE: u64 = 221;
 const SYS_WAIT4: u64 = 260;
 
 const ECHILD: i64 = -10;
+const WAIT_BLOCK: i64 = i64::MIN + 1;
 const ENOENT: i64 = -2;
 const ENOEXEC: i64 = -8;
 
@@ -42,10 +43,6 @@ pub struct Proc {
     pub children: Vec<Proc>,
     /// Encoded wait status once exited (exit code << 8, or killing signal).
     pub wait_status: Option<i32>,
-    /// Set when a blocking wait4 suspended in `do_wait4`: the run loop
-    /// rewinds to the wait4 svc and ends the slice instead of returning
-    /// a fake pid 0 the guest would spin on.
-    wait_suspended: bool,
 }
 
 impl Proc {
@@ -59,7 +56,6 @@ impl Proc {
             pending_signals: VecDeque::new(),
             children: Vec::new(),
             wait_status: None,
-            wait_suspended: false,
         }
     }
 
@@ -142,6 +138,9 @@ impl Proc {
     fn do_clone(&mut self) -> i64 {
         let flags = self.cpu.rx(0);
         let child_stack = self.cpu.rx(1);
+        if std::env::var_os("AIXODIA_TRACE").is_some() {
+            eprintln!("[clone] pid={} flags={:#x} stack={:#x} pc={:#x}", self.pid, flags, child_stack, self.cpu.pc);
+        }
         let mut child_cpu = self.cpu.clone();
         child_cpu.wx(0, 0, true);
         if child_stack != 0 {
@@ -164,7 +163,6 @@ impl Proc {
             pending_signals: VecDeque::new(),
             children: Vec::new(),
             wait_status: None,
-            wait_suspended: false,
         };
         self.children.push(child);
         pid as i64
@@ -198,6 +196,9 @@ impl Proc {
         let argv = self.read_strv(argv_ptr);
         let envp = self.read_strv(envp_ptr);
         let host = self.vfs.resolve(&path);
+        if std::env::var_os("AIXODIA_TRACE").is_some() {
+            eprintln!("[execve] pid={} path={} argv={:?}", self.pid, path, argv);
+        }
         let data = match std::fs::read(&host) {
             Ok(d) => d,
             Err(_) => return ENOENT,
@@ -246,68 +247,51 @@ impl Proc {
         let Some(idx) = idx else {
             return ECHILD;
         };
+        // WNOHANG and non-ready children both report 0 without reaping.
         if options & 1 != 0 && self.children[idx].wait_status.is_none() {
-            return 0; // WNOHANG: child exists but has not been run to exit
-        }
-        let mut child = self.children.remove(idx);
-        // One terminal serves parent and child alike: input fed to the
-        // parent between slices has to reach the child, and termios or
-        // line input the child consumed has to come back. Sync it both
-        // ways around the child's slice, as a real shared tty would.
-        child.vfs.tty = self.vfs.tty.clone();
-        let result = child.run(1_000_000);
-        self.vfs.tty = child.vfs.tty.clone();
-        self.vfs
-            .pending_signals
-            .append(&mut child.vfs.pending_signals);
-        if result == RunResult::StepLimit {
-            // The child is still running (computing, or blocked on input):
-            // keep it and suspend the parent at the wait4 svc. The next
-            // slice re-enters here, re-syncs the tty and runs it further;
-            // signals queued meanwhile are delivered by the parent's run
-            // loop before pc reaches the svc again.
-            self.children.insert(idx, child);
-            self.wait_suspended = true;
             return 0;
         }
+        if self.children[idx].wait_status.is_none() {
+            // Cooperative scheduler: let the runtime run the children and
+            // suspend the parent at its wait4 svc.
+            return WAIT_BLOCK;
+        }
+        let child = self.children.remove(idx);
         let status = child.wait_status.unwrap_or(0);
-        // The child's buffered output belongs to the shared terminal. Its
-        // tty was synced back above, unread input included.
         self.vfs.stdout_buf.extend_from_slice(&child.vfs.stdout_buf);
         self.vfs.stderr_buf.extend_from_slice(&child.vfs.stderr_buf);
         self.pending_signals.push_back(SIGCHLD);
+        // wait4's status is an int (4 bytes), not a long: writing 8
+        // overwrote the 4 bytes after the caller's local and smashed
+        // apt's stack canary.
         if status_ptr != 0
-            && self
-                .mem
-                .write_u64(status_ptr, status as u32 as u64)
-                .is_err()
+            && self.mem.write_u32(status_ptr, status as u32).is_err()
         {
             return -14;
         }
         child.pid as i64
     }
 
-    pub fn run(&mut self, max_steps: usize) -> RunResult {
-        let mut recent = [0u64; 16];
+    /// Run this process alone for up to `budget` steps. A blocking syscall
+    /// rewinds pc and returns Slice::Blocked so the runtime can switch to
+    /// another process; Exited/Fault end the whole runtime.
+    fn step_self(&mut self, budget: &mut usize) -> Slice {
+        let mut recent = [0u64; 64];
         let mut idx = 0usize;
-        for step in 0..max_steps {
+        let mut step = 0usize;
+        while *budget > 0 {
+            *budget -= 1;
+            step += 1;
             if let Some(r) = self.deliver_signal() {
-                return r;
+                return Slice::Done(r);
             }
             let cur_pc = self.cpu.pc;
-            recent[idx & 15] = cur_pc;
+            recent[idx & 63] = cur_pc;
             idx += 1;
             match self.cpu.step(&mut self.mem) {
                 Step::Continue => {}
                 Step::Syscall(_) => {
                     let nr = self.cpu.rx(8);
-                    // A read on an empty tty stdin blocks on a real terminal;
-                    // here it must not return 0, which the guest reads as
-                    // EOF and exits on (an interactive shell died on its
-                    // first prompt). Suspend the slice with pc rewound to
-                    // the svc so the read re-executes once input arrives.
-                    // A ^D on an empty line is excepted: eof_pending makes
-                    // that read return 0 exactly once, as a tty does.
                     if nr == SYS_READ
                         && self.cpu.rx(2) > 0
                         && self.vfs.is_stdin(self.cpu.rx(0) as i32)
@@ -315,7 +299,11 @@ impl Proc {
                         && !self.vfs.tty.stdin_eof_pending()
                     {
                         self.cpu.pc = cur_pc;
-                        return RunResult::StepLimit;
+                        return Slice::Blocked;
+                    }
+                    if nr == SYS_READ && self.vfs.read_would_block(self.cpu.rx(0) as i32) {
+                        self.cpu.pc = cur_pc;
+                        return Slice::Blocked;
                     }
                     match nr {
                         SYS_CLONE => {
@@ -327,11 +315,10 @@ impl Proc {
                             self.cpu.wx(0, ret as u64, true);
                         }
                         SYS_WAIT4 => {
-                            self.wait_suspended = false;
                             let ret = self.do_wait4();
-                            if self.wait_suspended {
+                            if ret == WAIT_BLOCK {
                                 self.cpu.pc = cur_pc;
-                                return RunResult::StepLimit;
+                                return Slice::Blocked;
                             }
                             self.cpu.wx(0, ret as u64, true);
                         }
@@ -339,51 +326,151 @@ impl Proc {
                             let res =
                                 dispatch(&self.cpu, &mut self.mem, &mut self.vfs, &mut self.sigs);
                             if let SysOutcome::Continue(ret) = res {
-                                eprintln!(
-                                    "[sys step={step}] nr={nr} a0={:#x} a1={:#x} -> {ret}",
-                                    self.cpu.rx(0),
-                                    self.cpu.rx(1)
-                                );
+                                if ret == WOULD_BLOCK {
+                                    self.cpu.pc = cur_pc;
+                                    return Slice::Blocked;
+                                }
+                                if std::env::var_os("AIXODIA_TRACE").is_some() {
+                                    eprintln!(
+                                        "[sys pid={} step={step}] nr={nr} a0={:#x} a1={:#x} -> {ret}",
+                                        self.pid,
+                                        self.cpu.rx(0),
+                                        self.cpu.rx(1)
+                                    );
+                                }
                                 self.cpu.wx(0, ret as u64, true);
                             } else if let SysOutcome::Exit(code) = res {
                                 self.wait_status = Some(code << 8);
-                                return RunResult::Exited(code);
+                                return Slice::Done(RunResult::Exited(code));
                             }
                         }
                     }
                 }
                 Step::Brk(imm) => {
                     self.wait_status = Some(5);
-                    return RunResult::Fault(format!("brk #{imm} at {:#x}", self.cpu.pc));
+                    if std::env::var_os("AIXODIA_TRACE").is_some() {
+                        let trace: Vec<String> = (0..64)
+                            .map(|i| format!("{:#x}", recent[(idx + i) & 63]))
+                            .collect();
+                        eprintln!("[brk-trace] {}", trace.join(" -> "));
+                    }
+                    return Slice::Done(RunResult::Fault(format!(
+                        "brk #{imm} at {:#x}",
+                        self.cpu.pc
+                    )));
                 }
                 Step::Fault(e) => {
                     self.wait_status = Some(11);
-                    let trace: Vec<String> = (0..16)
-                        .map(|i| format!("{:#x}", recent[(idx + i) & 15]))
+                    if std::env::var_os("AIXODIA_TRACE").is_some() {
+                        let w = self.mem.read_u32(self.cpu.pc.wrapping_sub(4)).unwrap_or(0);
+                        eprintln!(
+                            "[fault] pid={} pc={:#x} prev_insn={:#010x} lr={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={}",
+                            self.pid, self.cpu.pc, w, self.cpu.rx(30), self.cpu.sp,
+                            self.cpu.rx(0), self.cpu.rx(1), self.cpu.rx(2), self.cpu.rx(3), self.cpu.rx(8)
+                        );
+                    }
+                    let trace: Vec<String> = (0..64)
+                        .map(|i| format!("{:#x}", recent[(idx + i) & 63]))
                         .collect();
                     eprintln!("[trace] {}", trace.join(" -> "));
-                    eprintln!(
-                        "[regs] lr={:#x} sp={:#x} x0={:#x} x1={:#x}",
-                        self.cpu.rx(30),
-                        self.cpu.sp,
-                        self.cpu.rx(0),
-                        self.cpu.rx(1)
-                    );
-                    return RunResult::Fault(format!(
+                    return Slice::Done(RunResult::Fault(format!(
                         "mem fault {e:?} at {:#x} (step={step})",
                         self.cpu.pc
-                    ));
+                    )));
                 }
                 Step::Undefined(i, pc) => {
                     self.wait_status = Some(4);
-                    return RunResult::Fault(format!(
+                    return Slice::Done(RunResult::Fault(format!(
                         "undefined {i:#010x} at {pc:#x} (step={step})"
-                    ));
+                    )));
                 }
             }
         }
-        RunResult::StepLimit
+        Slice::Budget
     }
+
+    /// Advance every child (and grandchild) by a slice. Returns whether any
+    /// child made real progress (not merely blocked).
+    fn step_children(&mut self, budget: &mut usize) -> bool {
+        let mut progress = false;
+        for child in self.children.iter_mut() {
+            if child.wait_status.is_some() {
+                // Zombie waiting to be reaped: its fds are already closed.
+                continue;
+            }
+            // One terminal serves parent and child alike.
+            child.vfs.tty = self.vfs.tty.clone();
+            let before = *budget;
+            let outcome = child.step_self(budget);
+            self.vfs.tty = child.vfs.tty.clone();
+            self.vfs
+                .pending_signals
+                .append(&mut child.vfs.pending_signals);
+            let sunk = *budget < before;
+            if std::env::var_os("AIXODIA_TRACE").is_some() {
+                eprintln!(
+                    "[child-slice] pid={} outcome={} pc={:#x} lr={:#x} x8={} sp={:#x} budget_left={}",
+                    child.pid,
+                    match &outcome { Slice::Done(r) => format!("done {r:?}"), Slice::Blocked => "blocked".into(), Slice::Budget => "budget".into() },
+                    child.cpu.pc, child.cpu.rx(30), child.cpu.rx(8), child.cpu.sp, *budget
+                );
+            }
+            match &outcome {
+                Slice::Done(_) => {
+                    child.vfs.close_all_fds();
+                    progress = true;
+                }
+                Slice::Budget => progress = true,
+                Slice::Blocked => {
+                    if sunk {
+                        progress = true;
+                    }
+                }
+            }
+            if child.step_children(budget) {
+                progress = true;
+            }
+            // Stream child output to the parent as it is produced.
+            self.vfs.stdout_buf.extend_from_slice(&child.vfs.stdout_buf);
+            child.vfs.stdout_buf.clear();
+            self.vfs.stderr_buf.extend_from_slice(&child.vfs.stderr_buf);
+            child.vfs.stderr_buf.clear();
+            if *budget == 0 {
+                return progress;
+            }
+        }
+        progress
+    }
+
+    pub fn run(&mut self, max_steps: usize) -> RunResult {
+        let mut budget = max_steps;
+        loop {
+            if budget == 0 {
+                return RunResult::StepLimit;
+            }
+            let outcome = self.step_self(&mut budget);
+            match outcome {
+                Slice::Done(r) => return r,
+                Slice::Blocked | Slice::Budget => {}
+            }
+            let child_progress = self.step_children(&mut budget);
+            if matches!(outcome, Slice::Blocked) && !child_progress {
+                return RunResult::StepLimit;
+            }
+            if budget == 0 {
+                return RunResult::StepLimit;
+            }
+            if matches!(outcome, Slice::Budget) && !child_progress {
+                return RunResult::StepLimit;
+            }
+        }
+    }
+}
+
+enum Slice {
+    Done(RunResult),
+    Blocked,
+    Budget,
 }
 
 pub struct Runtime {

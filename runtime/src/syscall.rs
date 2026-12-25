@@ -19,6 +19,8 @@ pub const SYS_CLOCK_GETTIME: u64 = 113;
 pub const SYS_RT_SIGACTION: u64 = 134;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_PRLIMIT64: u64 = 261;
+pub const SYS_GETRLIMIT: u64 = 163;
+pub const SYS_SETRLIMIT: u64 = 164;
 pub const SYS_RSEQ: u64 = 293;
 pub const SYS_IOCTL: u64 = 29;
 pub const SYS_DUP: u64 = 23;
@@ -54,9 +56,28 @@ pub const SYS_GETRANDOM: u64 = 278;
 pub const SYS_STATX: u64 = 291;
 pub const SYS_FACCESSAT2: u64 = 439;
 
+fn rlimits(resource: i32) -> [u8; 16] {
+    // struct rlimit { rlim_cur: u64, rlim_max: u64 }
+    let (cur, max): (u64, u64) = match resource {
+        7 => (1024, 4096),          // RLIMIT_NOFILE
+        3 => (8 << 20, 8 << 20),    // RLIMIT_STACK
+        0 => (u64::MAX, u64::MAX),  // RLIMIT_CPU
+        8 => (1024, 4096),          // RLIMIT_AS
+        _ => (u64::MAX, u64::MAX),
+    };
+    let mut b = [0u8; 16];
+    b[0..8].copy_from_slice(&cur.to_le_bytes());
+    b[8..16].copy_from_slice(&max.to_le_bytes());
+    b
+}
+
 const ENOSYS: i64 = -38;
 const EFAULT: i64 = -14;
 const ENOTTY: i64 = -25;
+
+/// Returned by a syscall that must wait for data or a child: the process
+/// loop rewinds pc and lets the scheduler run someone else.
+pub const WOULD_BLOCK: i64 = i64::MIN + 2;
 
 pub enum SysOutcome {
     Continue(i64),
@@ -201,7 +222,22 @@ pub fn dispatch(
             Err(_) => EFAULT,
         },
         SYS_FCHDIR => vfs.fchdir(a0 as i32),
-        SYS_FCNTL => 0,
+        SYS_FCNTL => {
+            let fd = a0 as i32;
+            match a1 as i32 {
+                // F_GETFD: 0 only for an open fd. Returning success for
+                // every number made apt's close_fds loop run to 2^20.
+                1 => if vfs.has_fd(fd) { 0 } else { EBADF },
+                2 => if vfs.has_fd(fd) { 0 } else { EBADF },
+                3 | 4 => if vfs.has_fd(fd) { 2 } else { EBADF }, // F_GETFL (O_RDWR)
+                0 => {
+                    // F_DUPFD
+                    let new = vfs.next_free_fd();
+                    vfs.dup3(fd, new)
+                }
+                _ => 0,
+            }
+        }
         // faccessat2 adds a flags argument (AT_EACCESS/AT_SYMLINK_NOFOLLOW)
         // that changes nothing for this single-uid guest.
         SYS_FACCESSAT | SYS_FACCESSAT2 => match mem.read_cstring(a1, 4096) {
@@ -328,7 +364,7 @@ pub fn dispatch(
             } else {
                 let old = sigs.handlers.get(&sig).copied().unwrap_or_default();
                 if a2 != 0 {
-                    let mut buf = [0u8; 40];
+                    let mut buf = [0u8; 32];
                     buf[0..8].copy_from_slice(&old.handler.to_le_bytes());
                     buf[8..16].copy_from_slice(&old.flags.to_le_bytes());
                     buf[16..24].copy_from_slice(&old.restorer.to_le_bytes());
@@ -377,7 +413,30 @@ pub fn dispatch(
             sigs.blocked = new_mask;
             0
         }
-        SYS_PRLIMIT64 | SYS_FUTEX => 0,
+        // Resource limits: apt's close_fds loop reads RLIMIT_NOFILE and
+        // walks every fd below it. Leaving the old_limit buffer untouched
+        // gave it garbage (gigantic) and the loop never ended.
+        SYS_GETRLIMIT => {
+            let vals = rlimits(a0 as i32);
+            if a1 != 0 {
+                let _ = mem.write_bytes(a1, &vals);
+            }
+            0
+        }
+        SYS_SETRLIMIT => 0,
+        SYS_PRLIMIT64 => {
+            if a3 != 0 {
+                let vals = rlimits(a1 as i32);
+                if mem.write_bytes(a3, &vals).is_err() {
+                    return SysOutcome::Continue(EFAULT);
+                }
+            }
+            if a2 != 0 {
+                // Accept new soft/hard values as a no-op; the caller gets 0.
+            }
+            0
+        }
+        SYS_FUTEX => 0,
         SYS_RSEQ => -38,
         SYS_IOCTL => {
             if !vfs.is_tty(a0 as i32) {

@@ -1,6 +1,11 @@
 use crate::cpu::{Cpu, Pstate, Step};
 use crate::memory::GuestMemory;
 
+fn sign_extend_128(v: u128, bits: usize) -> i128 {
+    let shift = 128 - bits;
+    ((v << shift) as i128) >> shift
+}
+
 fn sext(v: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((v << shift) as i64) >> shift
@@ -49,6 +54,14 @@ pub fn decode_bit_masks(n: u32, imms: u32, immr: u32, is64: bool) -> Option<u64>
 }
 
 pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Option<Step> {
+    // Prefetch hints (PRFM/PRFUM) do not change architectural state.
+    if (insn & 0xFFC0_0000) == 0xF980_0000
+        || (insn & 0xFFC0_0000) == 0xF9C0_0000
+        || (insn & 0xFFE0_0C00) == 0xF880_0000
+    {
+        return Some(Step::Continue);
+    }
+
     // DC ZVA, Xt (zero 64-byte cache line matching DCZID_EL0 = 4)
     if (insn & 0xFFFF_FFE0) == 0xD50B_7420 {
         let rt = insn & 31;
@@ -275,6 +288,58 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             Ok(()) => Step::Continue,
             Err(e) => Step::Fault(e),
         });
+    }
+
+    // AdvSIMD narrowing: XTN/XTN2, SQXTN/2, UQXTN/2, SQXTUN/2.
+    // Bases after masking away Q (bit30), size (bits23-22), rn, rd:
+    let narrow = insn & 0xBF3F_FC00;
+    if narrow == 0x0E21_2800
+        || narrow == 0x0E21_4800
+        || narrow == 0x2E21_4800
+        || narrow == 0x2E21_2800
+    {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let dst_bits = 8usize << size; // 8, 16, 32
+        let src_bits = dst_bits * 2; // 16, 32, 64
+        let count = 64 / dst_bits; // narrowed elements from 128-bit source
+        let src = cpu.v[rn];
+        let mut result: u128 = 0;
+        for lane in 0..count {
+            let elem = (src >> (lane * src_bits)) & ((1u128 << src_bits) - 1);
+            let out = match narrow {
+                0x0E21_2800 => elem & ((1u128 << dst_bits) - 1), // XTN
+                0x0E21_4800 => {
+                    // SQXTN: signed src -> signed dst clamp
+                    let v = sign_extend_128(elem, src_bits);
+                    let lo = -(1i128 << (dst_bits - 1));
+                    let hi = (1i128 << (dst_bits - 1)) - 1;
+                    (v.clamp(lo, hi) as u128) & ((1u128 << dst_bits) - 1)
+                }
+                0x2E21_4800 => {
+                    // UQXTN: unsigned src -> unsigned dst clamp
+                    let max = (1u128 << dst_bits) - 1;
+                    elem.min(max)
+                }
+                _ => {
+                    // SQXTUN: signed src -> unsigned dst clamp
+                    let v = sign_extend_128(elem, src_bits);
+                    let max = (1i128 << dst_bits) - 1;
+                    (v.clamp(0, max) as u128) & ((1u128 << dst_bits) - 1)
+                }
+            };
+            let dst_lane = if q { count + lane } else { lane };
+            result |= out << (dst_lane * dst_bits);
+        }
+        if q {
+            let keep = (1u128 << (count * dst_bits)) - 1;
+            cpu.v[rd] = (cpu.v[rd] & keep) | result;
+        } else {
+            cpu.v[rd] = result;
+        }
+        return Some(Step::Continue);
     }
 
     // AdvSIMD three-same ADD/SUB (e.g. ADD V30.2D, V31.2D, V30.2D = 0x4efe87fe)

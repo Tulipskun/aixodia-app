@@ -431,8 +431,9 @@ impl Cpu {
             let rn = (insn >> 5) & 31;
             let rt = insn & 31;
             let addr = self.rx_sp(rn).wrapping_add(imm12 << size);
+            // size=3 with opc=2 in this space is PRFM (prefetch), a hint.
             if opc >= 2 && size == 3 {
-                return Step::Undefined(insn, pc);
+                return Step::Continue;
             }
             let r = if opc == 0 {
                 match size {

@@ -113,6 +113,15 @@ impl GuestMemory {
             existing.prot = prot;
             return;
         }
+        // Keep adjacent mappings in one region: a load or store may span
+        // the boundary (glibc memcpy's 16-byte loads do), and the access
+        // check requires the whole access inside one Region.
+        if let Some((_, prev)) = self.regions.range_mut(..start).next_back() {
+            if prev.end() == start {
+                prev.data.resize(prev.data.len() + len, 0);
+                return;
+            }
+        }
         self.regions.insert(
             start,
             Region {

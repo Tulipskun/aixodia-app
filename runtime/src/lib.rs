@@ -656,6 +656,32 @@ mod tests {
     }
 
     #[test]
+    fn simd_xtn_narrows_and_zero_extends_the_low_half() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        // XTN V26.2S, V27.2D = 0x0ea12b7a: two 64-bit lanes -> two 32-bit.
+        cpu.v[27] = 0x0000_0001_FFFF_FFFFu128 | ((0x0000_0002_0000_0003u128) << 64);
+        mem.write_u32(base, 0x0EA1_2B7A).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        let out = cpu.v[26] as u64;
+        assert_eq!(out & 0xFFFF_FFFF, 0xFFFF_FFFF);
+        assert_eq!(out >> 32, 0x0000_0003);
+        assert_eq!(cpu.v[26] >> 64, 0);
+        // XTN2 V26.2S, V27.2D = 0x4ea12b7a keeps the low half of the dest.
+        cpu.v[26] = 0xAAAA_AAAA_BBBB_BBBBu128;
+        cpu.v[27] = 0x0000_0003_0000_0002u128 << 64 | 0x0000_0007_0000_0001u128;
+        mem.write_u32(base, 0x4EA1_2B7A).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[26] & 0xFFFF_FFFF_FFFF_FFFF, 0xAAAA_AAAA_BBBB_BBBB);
+        assert_eq!((cpu.v[26] >> 64) as u64 & 0xFFFF_FFFF, 1);
+        assert_eq!((cpu.v[26] >> 96) as u64, 2);
+    }
+
+    #[test]
     fn vector_register_conversions_and_rounding_modes() {
         use crate::cpu::Step;
         let mut mem = GuestMemory::new();
