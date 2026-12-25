@@ -58,6 +58,7 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
     if (insn & 0xFFC0_0000) == 0xF980_0000
         || (insn & 0xFFC0_0000) == 0xF9C0_0000
         || (insn & 0xFFE0_0C00) == 0xF880_0000
+        || ((insn & 0xFFE0_FC00) == 0xF8A0_6800)
     {
         return Some(Step::Continue);
     }
@@ -288,6 +289,167 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             Ok(()) => Step::Continue,
             Err(e) => Step::Fault(e),
         });
+    }
+
+    // AdvSIMD REV16 / REV32 / REV64 (reverse elements within each block)
+    let revk = insn & 0xBF3F_FC00;
+    if revk == 0x0E20_0800 || revk == 0x2E20_0800 || revk == 0x0E20_1800 {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 8usize << size;
+        let lanes = if q { 128 / esize } else { 64 / esize };
+        let elem_mask = (1u128 << esize) - 1;
+        let src = cpu.v[rn];
+        let mut out = 0u128;
+        let block_bits: usize = match revk {
+            0x0E20_1800 => 16,
+            0x2E20_0800 => 32,
+            _ => 64,
+        };
+        let per = (block_bits / esize).max(1);
+        for b in 0..(lanes / per).max(1) {
+            for i in 0..per {
+                let src_i = b * per + (per - 1 - i);
+                if src_i < lanes && i < per {
+                    let e = (src >> (src_i * esize)) & elem_mask;
+                    out |= e << ((b * per + i) * esize);
+                }
+            }
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD vector compare: CMGT/CMGE/CMEQ/CMLT/CMLE against #0 and
+    // CMGT/CMHI/CMGE/CMHS/CMEQ register-register.
+    let cmp_imm = insn & 0xBF3F_FC00;
+    if matches!(
+        cmp_imm,
+        0x0E20_8800 | 0x0E20_9800 | 0x2E20_8800 | 0x2E20_9800 | 0x0E20_A800
+    ) {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 8usize << size;
+        let lanes = if q { 128 / esize } else { 64 / esize };
+        let mask = (1u128 << esize) - 1;
+        let src = cpu.v[rn];
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let e = (src >> (lane * esize)) & mask;
+            let s = sign_extend_128(e, esize);
+            let cond = match cmp_imm {
+                0x0E20_8800 => s > 0,
+                0x2E20_8800 => s >= 0,
+                0x0E20_9800 | 0x2E20_9800 => s == 0,
+                _ => s < 0,
+            };
+            if cond {
+                out |= mask << (lane * esize);
+            }
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+    let cmp_reg = insn & 0xBF20_FC00;
+    if matches!(
+        cmp_reg,
+        0x2E20_8C00 | 0x0E20_3400 | 0x0E20_3C00 | 0x2E20_3400 | 0x2E20_3C00
+    ) {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 8usize << size;
+        let lanes = if q { 128 / esize } else { 64 / esize };
+        let mask = (1u128 << esize) - 1;
+        let a = cpu.v[rn];
+        let b = cpu.v[rm];
+        let mut out = 0u128;
+        for lane in 0..lanes {
+            let ea = (a >> (lane * esize)) & mask;
+            let eb = (b >> (lane * esize)) & mask;
+            let cond = if cmp_reg == 0x2E20_8C00 {
+                ea == eb
+            } else if cmp_reg == 0x0E20_3400 || cmp_reg == 0x0E20_3C00 {
+                let sa = sign_extend_128(ea, esize);
+                let sb = sign_extend_128(eb, esize);
+                if cmp_reg == 0x0E20_3400 { sa > sb } else { sa >= sb }
+            } else if cmp_reg == 0x2E20_3400 {
+                ea > eb
+            } else {
+                ea >= eb
+            };
+            if cond {
+                out |= mask << (lane * esize);
+            }
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD across-lane reductions: UMAXV/UMINV/SMAXV/SMINV,
+    // UADDLV/SADDLV, ADDV.
+    let red = insn & 0xBF3F_FC00;
+    if red == 0x2E30_A800
+        || red == 0x2E31_A800
+        || red == 0x0E30_A800
+        || red == 0x0E31_A800
+        || red == 0x2E30_3800
+        || red == 0x0E30_3800
+        || red == 0x0E31_B800
+    {
+        let q = (insn >> 30) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize = 8usize << size;
+        let lanes = if q { 128 / esize } else { 64 / esize };
+        let mask = (1u128 << esize) - 1;
+        let v = cpu.v[rn];
+        let signed = matches!(red, 0x0E30_A800 | 0x0E31_A800 | 0x0E30_3800);
+        let is_min = matches!(red, 0x2E31_A800 | 0x0E31_A800);
+        let is_add = matches!(red, 0x2E30_3800 | 0x0E30_3800 | 0x0E31_B800);
+        let widen = matches!(red, 0x2E30_3800 | 0x0E30_3800);
+        let mut acc: i128 = if is_add {
+            0
+        } else if is_min {
+            i128::MAX
+        } else {
+            i128::MIN
+        };
+        for lane in 0..lanes {
+            let e = (v >> (lane * esize)) & mask;
+            let val: i128 = if signed && !is_add {
+                sign_extend_128(e, esize)
+            } else if signed {
+                if esize == 64 { e as i64 as i128 } else { sign_extend_128(e, esize) }
+            } else {
+                e as i128
+            };
+            if is_add {
+                acc += val;
+            } else if is_min {
+                if val < acc { acc = val; }
+            } else if val > acc {
+                acc = val;
+            }
+        }
+        let out = if is_add {
+            if widen { acc as u128 } else { (acc as u128) & mask }
+        } else if is_min && acc == i128::MAX {
+            0
+        } else if !is_add && !is_min && !signed && acc == i128::MIN {
+            0
+        } else {
+            acc as u128 & mask
+        };
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
     }
 
     // AdvSIMD three-same MUL / MLA / MLS (vector integer multiply).
@@ -2631,7 +2793,7 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             Err(e) => return Some(Step::Fault(e)),
         }
     }
-    if (insn & 0x3F20_0000) == 0x3820_0000 {
+    if (insn & 0x3F20_0C00) == 0x3820_0000 {
         let size = (insn >> 30) & 3;
         let opc = (insn >> 12) & 0xF;
         let rs_idx = ((insn >> 16) & 31) as usize;

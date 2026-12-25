@@ -395,9 +395,6 @@ impl Proc {
                     self.wait_status = Some(11);
                     if std::env::var_os("AIXODIA_TRACE").is_some() {
                         let w = self.mem.read_u32(self.cpu.pc.wrapping_sub(4)).unwrap_or(0);
-                        if let Ok(b) = self.mem.read_bytes(self.cpu.rx(30).saturating_sub(16), 32) {
-                            eprintln!("[fault-lrbytes] {:02x?}", b);
-                        }
                         eprintln!(
                             "[fault] pid={} pc={:#x} prev_insn={:#010x} lr={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={}",
                             self.pid, self.cpu.pc, w, self.cpu.rx(30), self.cpu.sp,

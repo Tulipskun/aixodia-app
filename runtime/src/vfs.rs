@@ -58,6 +58,7 @@ pub struct Vfs {
     fds: BTreeMap<i32, Fd>,
     cloexec: BTreeSet<i32>,
     nonblock: BTreeSet<i32>,
+    tmp_files: BTreeMap<i32, PathBuf>,
     next_fd: i32,
     pub tty: TtyState,
     pub pending_signals: VecDeque<i32>,
@@ -82,6 +83,7 @@ impl Vfs {
             fds,
             cloexec: BTreeSet::new(),
             nonblock: BTreeSet::new(),
+            tmp_files: BTreeMap::new(),
             next_fd: 3,
             tty: TtyState::new(),
             pending_signals: VecDeque::new(),
@@ -139,6 +141,7 @@ impl Vfs {
             fds,
             cloexec: self.cloexec.clone(),
             nonblock: self.nonblock.clone(),
+            tmp_files: self.tmp_files.clone(),
             next_fd: self.next_fd,
             tty: self.tty.clone(),
             pending_signals: VecDeque::new(),
@@ -196,7 +199,51 @@ impl Vfs {
     }
 
     pub fn openat_in(&mut self, dirfd: i32, guest_path: &str, flags: i32) -> i64 {
+        if guest_path == "/proc/self/fd" {
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.fds.insert(
+                fd,
+                Fd::Dir {
+                    host: PathBuf::from("/proc/self/fd"),
+                    cursor: 0,
+                },
+            );
+            return fd as i64;
+        }
+        if let Some(rest) = guest_path.strip_prefix("/proc/self/fd/") {
+            if let Ok(ofd) = rest.parse::<i32>() {
+                let nfd = self.next_free_fd();
+                let r = self.dup3(ofd, nfd);
+                if r >= 0 {
+                    return r;
+                }
+                return -2;
+            }
+        }
         let host = self.resolve_at(dirfd, guest_path);
+        // O_TMPFILE: create an anonymous file in the directory (create+unlink
+        // keeps the open handle valid). apt's temp files use this.
+        if flags & 0x400000 != 0 {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static TMP: AtomicU64 = AtomicU64::new(1);
+            let dir = if host.is_dir() { host.clone() } else { self.root.clone() };
+            for _ in 0..16 {
+                let n = TMP.fetch_add(1, Ordering::Relaxed);
+                let p = dir.join(format!(".aixodia-tmp-{}-{}", std::process::id(), n));
+                if let Ok(f) = OpenOptions::new().read(true).write(true).create_new(true).open(&p) {
+                    let fd = self.next_fd;
+                    self.next_fd += 1;
+                    self.fds.insert(fd, Fd::File(f));
+                    self.tmp_files.insert(fd, p);
+                    if flags & 0x80000 != 0 {
+                        self.cloexec.insert(fd);
+                    }
+                    return fd as i64;
+                }
+            }
+            return -13;
+        }
         let acc = flags & 3;
         let create = (flags & 0o100) != 0;
         let trunc = (flags & 0o1000) != 0;
@@ -229,6 +276,9 @@ impl Vfs {
     pub fn close(&mut self, fd: i32) -> i64 {
         self.cloexec.remove(&fd);
         self.nonblock.remove(&fd);
+        if let Some(p) = self.tmp_files.remove(&fd) {
+            let _ = std::fs::remove_file(p);
+        }
         match self.fds.remove(&fd) {
             Some(Fd::PipeWrite(q)) => {
                 let mut q = q.borrow_mut();
@@ -528,6 +578,82 @@ impl Vfs {
         }
     }
 
+    pub fn ftruncate(&mut self, fd: i32, len: i64) -> i64 {
+        if len < 0 {
+            return EINVAL;
+        }
+        match self.fds.get_mut(&fd) {
+            Some(Fd::File(f)) => match f.set_len(len as u64) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Some(_) => EINVAL,
+            None => EBADF,
+        }
+    }
+
+    pub fn unlinkat(&mut self, dirfd: i32, guest_path: &str, flags: i32) -> i64 {
+        let host = self.resolve_at(dirfd, guest_path);
+        if flags & 0x200 != 0 {
+            if std::fs::remove_dir(&host).is_ok() { 0 } else { -2 }
+        } else if std::fs::remove_file(&host).is_ok() {
+            0
+        } else if std::fs::remove_dir(&host).is_ok() {
+            0
+        } else {
+            -2
+        }
+    }
+
+    pub fn linkat(
+        &mut self,
+        olddir: i32,
+        old: &str,
+        newdir: i32,
+        new: &str,
+        flags: i32,
+    ) -> i64 {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+        if let Some(rest) = old.strip_prefix("/proc/self/fd/") {
+            if let Ok(fd) = rest.parse::<i32>() {
+                if let Some(src) = self.tmp_files.remove(&fd) {
+                    let new_host = self.resolve_at(newdir, new);
+                    let r = std::fs::rename(&src, &new_host);
+                    return if r.is_ok() { 0 } else { -1 };
+                }
+            }
+        }
+        extern "C" {
+            fn linkat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: i32) -> i32;
+        }
+        let new_host = self.resolve_at(newdir, new);
+        let Ok(c_new) = CString::new(new_host.to_string_lossy().as_bytes()) else { return EINVAL };
+        if flags & 0x1000 != 0 && old.is_empty() {
+            if let Some(src) = self.tmp_files.remove(&olddir) {
+                let r = std::fs::rename(&src, &new_host);
+                return if r.is_ok() { 0 } else { -1 };
+            }
+            let old_fd = match self.fds.get(&olddir) {
+                Some(Fd::File(f)) => f.as_raw_fd(),
+                _ => return EBADF,
+            };
+            let empty = CString::new("").unwrap();
+            let r = unsafe { linkat(old_fd, empty.as_ptr(), -100, c_new.as_ptr(), 0x1000) };
+            return if r == 0 { 0 } else { -1 };
+        }
+        let old_host = self.resolve_at(olddir, old);
+        let Ok(c_old) = CString::new(old_host.to_string_lossy().as_bytes()) else { return EINVAL };
+        let r = unsafe { linkat(-100, c_old.as_ptr(), -100, c_new.as_ptr(), flags & !0x1000) };
+        if r == 0 { 0 } else { -2 }
+    }
+
+    pub fn renameat(&mut self, olddir: i32, old: &str, newdir: i32, new: &str) -> i64 {
+        let oh = self.resolve_at(olddir, old);
+        let nh = self.resolve_at(newdir, new);
+        if std::fs::rename(&oh, &nh).is_ok() { 0 } else { -2 }
+    }
+
     pub fn open_socket(&mut self, domain: i32, kind: i32) -> i64 {
         let udp = if kind == 2 && (domain == 2 || domain == 10) {
             let bind_addr = if domain == 10 { "[::]:0" } else { "0.0.0.0:0" };
@@ -683,6 +809,14 @@ impl Vfs {
             0
         } else {
             EBADF
+        }
+    }
+
+    pub fn get_file_fd(&self, fd: i32) -> Option<i32> {
+        use std::os::unix::io::AsRawFd;
+        match self.fds.get(&fd) {
+            Some(Fd::File(f)) => Some(f.as_raw_fd()),
+            _ => None,
         }
     }
 

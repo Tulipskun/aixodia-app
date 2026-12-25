@@ -27,6 +27,17 @@ pub const SYS_IOCTL: u64 = 29;
 pub const SYS_DUP: u64 = 23;
 pub const SYS_DUP3: u64 = 24;
 pub const SYS_PIPE2: u64 = 59;
+pub const SYS_MKDIRAT: u64 = 34;
+pub const SYS_UNLINKAT: u64 = 35;
+pub const SYS_LINKAT: u64 = 37;
+pub const SYS_RENAMEAT: u64 = 38;
+pub const SYS_RENAMEAT2: u64 = 276;
+pub const SYS_FTRUNCATE: u64 = 46;
+pub const SYS_TRUNCATE: u64 = 45;
+pub const SYS_FCHMOD: u64 = 52;
+pub const SYS_FCHMODAT: u64 = 53;
+pub const SYS_FCHOWNAT: u64 = 54;
+pub const SYS_FCHOWN: u64 = 55;
 pub const SYS_PSELECT6: u64 = 72;
 pub const SYS_PPOLL: u64 = 73;
 pub const SYS_OPENAT: u64 = 56;
@@ -305,7 +316,7 @@ pub fn dispatch(
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
                 if std::env::var_os("AIXODIA_TRACE").is_some() {
-                    eprintln!("[openat] dirfd={} path={:?}", a0 as i64, path);
+                    eprintln!("[openat] dirfd={} flags={:#x} path={:?}", a0 as i64, a2, path);
                 }
                 vfs.openat_in(a0 as i32, &path, a2 as i32)
             }
@@ -344,10 +355,7 @@ pub fn dispatch(
                         revents |= 0x4;
                     }
                 }
-                if std::env::var_os("AIXODIA_TRACE").is_some() {
-                    eprintln!("[ppoll] fd={fd} events={events:#x} revents={revents:#x}");
-                }
-                if revents != 0 {
+                    if revents != 0 {
                     let _ = mem.write_bytes(p + 6, &revents.to_le_bytes());
                     ready += 1;
                     any = true;
@@ -533,7 +541,9 @@ pub fn dispatch(
         SYS_CONNECT => {
             let fd = a0 as i32;
             match read_sockaddr(mem, a1, a2) {
-                Some(addr) => vfs.socket_connect(fd, addr),
+                Some(addr) => {
+                    vfs.socket_connect(fd, addr)
+                }
                 None => -97,
             }
         }
@@ -590,6 +600,58 @@ pub fn dispatch(
         }
         SYS_SHUTDOWN => vfs.socket_shutdown(a0 as i32),
         SYS_ACCEPT | SYS_ACCEPT4 => -11,
+        SYS_MKDIRAT => match mem.read_cstring(a1, 4096) {
+            Ok(b) => {
+                let p = String::from_utf8_lossy(&b);
+                let host = vfs.resolve_at(a0 as i32, &p);
+                if std::fs::create_dir_all(&host).is_ok() { 0 } else { -2 }
+            }
+            Err(_) => EFAULT,
+        },
+        SYS_UNLINKAT => match mem.read_cstring(a1, 4096) {
+            Ok(b) => vfs.unlinkat(a0 as i32, &String::from_utf8_lossy(&b), a2 as i32),
+            Err(_) => EFAULT,
+        },
+        SYS_LINKAT => {
+            let old = mem.read_cstring(a1, 4096).unwrap_or_default();
+            let new = mem.read_cstring(a3, 4096).unwrap_or_default();
+            let r = vfs.linkat(
+                a0 as i32,
+                &String::from_utf8_lossy(&old),
+                a2 as i32,
+                &String::from_utf8_lossy(&new),
+                a4 as i32,
+            );
+            r
+        }
+        SYS_RENAMEAT | SYS_RENAMEAT2 => {
+            let old = mem.read_cstring(a1, 4096).ok();
+            let new = mem.read_cstring(a3, 4096).ok();
+            let r = match (old, new) {
+                (Some(o), Some(n)) => {
+                    vfs.renameat(
+                        a0 as i32,
+                        &String::from_utf8_lossy(&o),
+                        a2 as i32,
+                        &String::from_utf8_lossy(&n),
+                    )
+                }
+                _ => EFAULT,
+            };
+            r
+        }
+        SYS_FTRUNCATE => vfs.ftruncate(a0 as i32, a1 as i64),
+        SYS_TRUNCATE => match mem.read_cstring(a0, 4096) {
+            Ok(b) => {
+                let host = vfs.resolve_at(-100, &String::from_utf8_lossy(&b));
+                match std::fs::OpenOptions::new().write(true).open(&host) {
+                    Ok(f) => if f.set_len(a1).is_ok() { 0 } else { -1 },
+                    Err(_) => -2,
+                }
+            }
+            Err(_) => EFAULT,
+        },
+        SYS_FCHMOD | SYS_FCHMODAT | SYS_FCHOWN | SYS_FCHOWNAT => 0,
         SYS_PIPE2 => {
             let (rd, wr) = vfs.pipe();
             if a1 & 0x80000 != 0 {
@@ -695,6 +757,25 @@ pub fn dispatch(
                     let n = exe.len().min(a3 as usize);
                     let _ = mem.write_bytes(a2, &exe[..n]);
                     n as i64
+                } else if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
+                    if let Ok(gfd) = rest.parse::<i32>() {
+                        use std::os::unix::io::AsRawFd;
+                        let link = match vfs.get_file_fd(gfd) {
+                            Some(hfd) => std::fs::read_link(format!("/proc/self/fd/{hfd}"))
+                                .map(|p| p.to_string_lossy().into_owned().into_bytes())
+                                .unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        if link.is_empty() {
+                            -22
+                        } else {
+                            let n = link.len().min(a3 as usize);
+                            let _ = mem.write_bytes(a2, &link[..n]);
+                            n as i64
+                        }
+                    } else {
+                        -22
+                    }
                 } else {
                     -22
                 }

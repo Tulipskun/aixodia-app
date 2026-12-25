@@ -165,7 +165,8 @@ impl Cpu {
             if link {
                 self.x[30] = self.pc;
             }
-            self.pc = pc.wrapping_add(off as u64);
+            let target = pc.wrapping_add(off as u64);
+            self.pc = target;
             return Step::Continue;
         }
         // BR / BLR / RET
@@ -275,6 +276,49 @@ impl Cpu {
                 self.wx(rd, res, is64);
             } else {
                 self.wx_sp(rd, res, is64);
+            }
+            return Step::Continue;
+        }
+        // ADC / ADCS / SBC / SBCS (add/subtract with carry)
+        let adc_op = insn & 0x7FE0_FC00;
+        if adc_op == 0x1A00_0000
+            || adc_op == 0x3A00_0000
+            || adc_op == 0x5A00_0000
+            || adc_op == 0x7A00_0000
+        {
+            let is64 = (insn >> 31) != 0;
+            let sub = (insn >> 30) & 1 != 0;
+            let set_flags = (insn >> 29) & 1 != 0;
+            let rm = (insn >> 16) & 31;
+            let rn = (insn >> 5) & 31;
+            let rd = insn & 31;
+            let a = if is64 { self.rx(rn) } else { self.rx(rn) as u32 as u64 };
+            let b = if is64 { self.rx(rm) } else { self.rx(rm) as u32 as u64 };
+            let carry_in = self.pstate.c as u64;
+            if is64 {
+                let rhs = if sub { !b } else { b };
+                let (r1, c1) = a.overflowing_add(rhs);
+                let (res, c2) = r1.overflowing_add(carry_in);
+                if set_flags {
+                    let n = (res as i64) < 0;
+                    let z = res == 0;
+                    let v = ((a ^ res) & (rhs ^ res)) >> 63 != 0;
+                    self.pstate = Pstate { n, z, c: c1 || c2, v };
+                }
+                self.wx(rd, res, true);
+            } else {
+                let a = a as u32;
+                let b = b as u32;
+                let rhs = if sub { !b } else { b };
+                let (r1, c1) = a.overflowing_add(rhs);
+                let (res, c2) = r1.overflowing_add(carry_in as u32);
+                if set_flags {
+                    let n = (res as i32) < 0;
+                    let z = res == 0;
+                    let v = ((a ^ res) & (rhs ^ res)) >> 31 != 0;
+                    self.pstate = Pstate { n, z, c: c1 || c2, v };
+                }
+                self.wx(rd, res as u64, false);
             }
             return Step::Continue;
         }
