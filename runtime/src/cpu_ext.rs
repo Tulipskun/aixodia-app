@@ -357,7 +357,7 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
     let cmp_reg = insn & 0xBF20_FC00;
     if matches!(
         cmp_reg,
-        0x2E20_8C00 | 0x0E20_3400 | 0x0E20_3C00 | 0x2E20_3400 | 0x2E20_3C00
+        0x2E20_8C00 | 0x0E20_8C00 | 0x0E20_3400 | 0x0E20_3C00 | 0x2E20_3400 | 0x2E20_3C00
     ) {
         let q = (insn >> 30) & 1 != 0;
         let size = (insn >> 22) & 3;
@@ -375,6 +375,8 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             let eb = (b >> (lane * esize)) & mask;
             let cond = if cmp_reg == 0x2E20_8C00 {
                 ea == eb
+            } else if cmp_reg == 0x0E20_8C00 {
+                (ea & eb) != 0
             } else if cmp_reg == 0x0E20_3400 || cmp_reg == 0x0E20_3C00 {
                 let sa = sign_extend_128(ea, esize);
                 let sb = sign_extend_128(eb, esize);
@@ -2079,11 +2081,12 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
                 } else {
                     sext(av) + sext(bv)
                 };
-                ((t + (1i128 << (se - 1))) >> se) as u128
+                let shift = se - de;
+                ((t + (1i128 << (shift - 1))) >> shift) as u128
             } else if sub {
-                av.wrapping_sub(bv)
+                (av.wrapping_sub(bv)) >> (se - de)
             } else {
-                av.wrapping_add(bv)
+                (av.wrapping_add(bv)) >> (se - de)
             };
             res |= (lane & dmask) << (i * de);
         }
