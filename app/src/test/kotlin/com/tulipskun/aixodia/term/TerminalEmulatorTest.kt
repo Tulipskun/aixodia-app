@@ -349,6 +349,22 @@ class TerminalEmulatorTest {
     }
 
     @Test
+    fun plainPromptsDoNotAccumulateIntoTheFullScreenGuess() {
+        val (term, _) = emulator()
+        // Three ordinary shell prompts, each parking the cursor once. They must
+        // not add up to a TUI, or a drag at the prompt sends mouse bytes to bash.
+        repeat(8) {
+            term.send("\u001b[2;1Hroot@eta:~# ")
+            term.send("\r\n")
+        }
+        assertFalse(term.fullScreenDetected)
+        // With ordinary history above the prompt, a drag pans locally again
+        // instead of sending SGR wheel reports into the shell.
+        term.send("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix")
+        assertTrue(term.pansLocalHistory())
+    }
+
+    @Test
     fun modesSurviveAReattach() {
         // What a fresh emulator gets when the engine replays the tail of a
         // session that started long ago.

@@ -171,6 +171,11 @@ class TerminalEmulator(
     }
 
     private fun lineFeed() {
+        // A full-screen program positions the cursor repeatedly within one frame;
+        // a shell prompt parks it once per command, with a newline in between.
+        // Without clearing the count on a newline, three ordinary prompts added
+        // up to "full screen" and a later drag sent SGR wheel reports into bash.
+        absoluteCsiCount = 0
         index()
     }
 
