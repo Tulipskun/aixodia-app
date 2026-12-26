@@ -625,7 +625,13 @@ impl Vfs {
             }
         }
         extern "C" {
-            fn linkat(olddirfd: i32, oldpath: *const i8, newdirfd: i32, newpath: *const i8, flags: i32) -> i32;
+            fn linkat(
+                olddirfd: i32,
+                oldpath: *const std::os::raw::c_char,
+                newdirfd: i32,
+                newpath: *const std::os::raw::c_char,
+                flags: i32,
+            ) -> i32;
         }
         let new_host = self.resolve_at(newdir, new);
         let Ok(c_new) = CString::new(new_host.to_string_lossy().as_bytes()) else { return EINVAL };
