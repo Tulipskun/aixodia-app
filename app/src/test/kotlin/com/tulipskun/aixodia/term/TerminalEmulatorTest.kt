@@ -430,6 +430,16 @@ class TerminalEmulatorTest {
     }
 
     @Test
+    fun findsTextInScrollbackAndTheLivePage() {
+        val (term, _) = emulator(cols = 20, rows = 3)
+        term.send("alpha\r\nbeta\r\ngamma\r\nALPHA\r\nomega")
+        val matches = term.findMatches("alpha")
+        assertEquals(2, matches.size)
+        assertEquals(0, matches[0].row)
+        assertEquals(3, matches[1].row)
+    }
+
+    @Test
     fun resetClearsEverything() {
         val (term, out) = emulator()
         term.send("junk\u001b[?1000h\u001b[31m")

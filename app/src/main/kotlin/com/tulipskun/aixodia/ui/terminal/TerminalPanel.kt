@@ -52,6 +52,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Close
@@ -652,6 +653,10 @@ fun TerminalWindow(
                     val header = ComposeView(ctx).apply {
                         setContent {
                             MaterialTheme {
+                                var searchOpen by remember { mutableStateOf(false) }
+                                var query by remember { mutableStateOf("") }
+                                var found by remember { mutableStateOf(0) }
+                                var current by remember { mutableStateOf(0) }
                                 Column(Modifier.fillMaxWidth().background(InkRaised)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth().height(46.dp).padding(horizontal = 4.dp),
@@ -665,11 +670,35 @@ fun TerminalWindow(
                                         val idx = sessions.value.indexOf(activeSessionId)
                                         val title = if (idx >= 0) "Shell ${idx + 1}" else "Terminal"
                                         Text(title, color = InkText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { terminalView.value?.clearSearch(); found = 0; current = 0 } }) {
+                                            Icon(Icons.Default.Search, contentDescription = "Search", tint = InkText)
+                                        }
                                         IconButton(onClick = { socket.newSession() }) {
                                             Icon(Icons.Default.Add, contentDescription = "New shell", tint = InkText)
                                         }
                                         IconButton(onClick = { currentOnLeave() }) {
                                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Leave terminal", tint = InkText)
+                                        }
+                                    }
+                                    if (searchOpen) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            OutlinedTextField(
+                                                value = query,
+                                                onValueChange = {
+                                                    query = it
+                                                    found = terminalView.value?.search(it) ?: 0
+                                                    current = if (found > 0) 1 else 0
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                                singleLine = true,
+                                                placeholder = { Text("Search output", fontSize = 13.sp) },
+                                            )
+                                            Text("$current/$found", color = InkText, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 6.dp))
+                                            TextButton(onClick = { current = terminalView.value?.stepSearch(false) ?: 0 }) { Text("Prev") }
+                                            TextButton(onClick = { current = terminalView.value?.stepSearch(true) ?: 0 }) { Text("Next") }
                                         }
                                     }
                                     HorizontalDivider(color = InkLine, thickness = 0.5.dp)

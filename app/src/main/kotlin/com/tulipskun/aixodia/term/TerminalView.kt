@@ -701,6 +701,44 @@ class TerminalView @JvmOverloads constructor(
         invalidate()
     }
 
+    // ---- search -----------------------------------------------------------
+
+    private var searchMatches: List<TerminalEmulator.Match> = emptyList()
+    private var searchIndex = -1
+
+    /** Searches the page and jumps to the first match; returns match count. */
+    fun search(query: String): Int {
+        val em = emulator ?: return 0
+        searchMatches = em.findMatches(query)
+        searchIndex = if (searchMatches.isEmpty()) -1 else 0
+        searchMatches.getOrNull(searchIndex)?.let { revealMatch(it) }
+        return searchMatches.size
+    }
+
+    /** Moves to the next or previous match; returns the current match number. */
+    fun stepSearch(forward: Boolean): Int {
+        if (searchMatches.isEmpty()) return 0
+        searchIndex = (searchIndex + if (forward) 1 else -1 + searchMatches.size) % searchMatches.size
+        revealMatch(searchMatches[searchIndex])
+        return searchIndex + 1
+    }
+
+    fun clearSearch() {
+        searchMatches = emptyList()
+        searchIndex = -1
+    }
+
+    private fun revealMatch(match: TerminalEmulator.Match) {
+        val em = emulator ?: return
+        val center = match.row - pageRows() / 2
+        val history = em.buffer.scrollback.size
+        scroller.forceFinished(true)
+        scrollTopPx = ((history - center) * cellHeight).coerceAtLeast(0f)
+        clearAnchor()
+        clampScroll()
+        invalidate()
+    }
+
     /** Back onto the live screen, with the history count re-anchored to it. */
     private fun resetScroll() {
         scroller.forceFinished(true)

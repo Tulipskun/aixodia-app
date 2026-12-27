@@ -717,6 +717,25 @@ class TerminalEmulator(
         !mouseReporting() && !alternateScreen && !fullScreenDetected && cursorVisible &&
             buffer.scrollback.isNotEmpty()
 
+    /** A text match in the scrollback plus live page, row counted from the top. */
+    data class Match(val row: Int, val col: Int)
+
+    /** Finds every occurrence of [query] in the page, case-insensitively. */
+    fun findMatches(query: String): List<Match> {
+        if (query.isEmpty()) return emptyList()
+        val page = buffer.scrollback + buffer.lines
+        val matches = ArrayList<Match>()
+        page.forEachIndexed { row, line ->
+            val text = line.text()
+            var at = text.indexOf(query, ignoreCase = true)
+            while (at >= 0) {
+                matches += Match(row, at)
+                at = text.indexOf(query, at + query.length.coerceAtLeast(1), ignoreCase = true)
+            }
+        }
+        return matches
+    }
+
     /** The modes to restore if this session is reattached (see [TerminalModes]). */
     fun snapshotModes(): TerminalModes = TerminalModes(
         mouseTracking = mouseTracking,
