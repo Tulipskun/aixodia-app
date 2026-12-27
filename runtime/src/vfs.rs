@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -690,6 +690,30 @@ impl Vfs {
             }),
         );
         fd as i64
+    }
+
+    pub fn socket_domain(&self, fd: i32) -> Option<i32> {
+        match self.fds.get(&fd) {
+            Some(Fd::Socket(s)) => Some(s.domain),
+            _ => None,
+        }
+    }
+
+    /// IPv6 sockets on Linux report IPv4 peers as ::ffff:a.b.c.d. glibc's
+    /// getaddrinfo asserts the returned sockaddr is either the socket family or
+    /// an IPv4-mapped IPv6 address; returning AF_INET here crashed apt.
+    pub fn source_for_domain(&self, fd: i32, addr: SocketAddr) -> SocketAddr {
+        if self.socket_domain(fd) == Some(10) {
+            if let SocketAddr::V4(v4) = addr {
+                return SocketAddr::V6(SocketAddrV6::new(
+                    v4.ip().to_ipv6_mapped(),
+                    v4.port(),
+                    0,
+                    0,
+                ));
+            }
+        }
+        addr
     }
 
     pub fn socket_connect(&mut self, fd: i32, addr: SocketAddr) -> i64 {

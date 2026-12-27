@@ -19,7 +19,11 @@ fn main() {
         &["TERM=xterm-256color", "HOME=/root", "PATH=/usr/bin:/bin"],
     )
     .expect("load_elf");
-    let res = rt.run(2_000_000);
+    let steps = std::env::var("AIXODIA_STEPS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2_000_000);
+    let res = rt.run(steps);
     if !rt.proc.vfs.stdout_buf.is_empty() {
         print!("{}", String::from_utf8_lossy(&rt.proc.vfs.stdout_buf));
     }

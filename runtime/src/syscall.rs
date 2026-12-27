@@ -191,12 +191,12 @@ fn read_sockaddr(mem: &GuestMemory, ptr: u64, len: u64) -> Option<SocketAddr> {
         let port = u16::from_be_bytes([b[0], b[1]]);
         let mut oct = [0u8; 16];
         oct.copy_from_slice(&b[6..22]);
-        Some(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::from(oct),
-            port,
-            0,
-            0,
-        )))
+        let ip = Ipv6Addr::from(oct);
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            Some(SocketAddr::V4(SocketAddrV4::new(v4, port)))
+        } else {
+            Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
+        }
     } else {
         None
     }
@@ -506,6 +506,7 @@ pub fn dispatch(
                             let name_len_ptr = m + 8;
                             if name_ptr != 0 {
                                 let cap = mem.read_u32(name_len_ptr).unwrap_or(16) as u64;
+                                let addr = vfs.source_for_domain(fd, addr);
                                 write_sockaddr(mem, name_ptr, name_len_ptr, addr, cap);
                             }
                         }
@@ -580,6 +581,7 @@ pub fn dispatch(
                     }
                     if let Some(addr) = src {
                         let cap = if a5 != 0 { mem.read_u32(a5).unwrap_or(16) as u64 } else { 16 };
+                        let addr = vfs.source_for_domain(fd, addr);
                         write_sockaddr(mem, a4, a5, addr, cap);
                     }
                     data.len() as i64
