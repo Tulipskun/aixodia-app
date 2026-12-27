@@ -736,6 +736,19 @@ class TerminalEmulator(
         return matches
     }
 
+    /** Rows that look like a shell prompt, oldest to newest. */
+    fun findPrompts(): List<Match> {
+        val page = buffer.scrollback + buffer.lines
+        val prompts = ArrayList<Match>()
+        page.forEachIndexed { row, line ->
+            val text = line.text().trimEnd()
+            if (text.isNotEmpty() && text.last() in "$#%>") {
+                prompts += Match(row, text.length - 1)
+            }
+        }
+        return prompts
+    }
+
     /** The modes to restore if this session is reattached (see [TerminalModes]). */
     fun snapshotModes(): TerminalModes = TerminalModes(
         mouseTracking = mouseTracking,

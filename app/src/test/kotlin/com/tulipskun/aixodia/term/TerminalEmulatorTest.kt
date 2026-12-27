@@ -440,6 +440,16 @@ class TerminalEmulatorTest {
     }
 
     @Test
+    fun findsShellPromptsAcrossThePage() {
+        val (term, _) = emulator(cols = 20, rows = 4)
+        term.send("root@eta:~# \r\nls\r\nroot@eta:~# ")
+        val prompts = term.findPrompts()
+        assertEquals(2, prompts.size)
+        assertEquals(0, prompts[0].row)
+        assertEquals(2, prompts[1].row)
+    }
+
+    @Test
     fun resetClearsEverything() {
         val (term, out) = emulator()
         term.send("junk\u001b[?1000h\u001b[31m")

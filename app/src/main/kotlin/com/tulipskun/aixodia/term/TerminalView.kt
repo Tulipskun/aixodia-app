@@ -716,6 +716,7 @@ class TerminalView @JvmOverloads constructor(
 
     private var searchMatches: List<TerminalEmulator.Match> = emptyList()
     private var searchIndex = -1
+    private var promptIndex = -1
 
     /** Searches the page and jumps to the first match; returns match count. */
     fun search(query: String): Int {
@@ -738,6 +739,22 @@ class TerminalView @JvmOverloads constructor(
         searchMatches = emptyList()
         searchIndex = -1
     }
+
+    /** Jumps to the next/previous shell prompt; returns the 1-based position. */
+    fun jumpPrompt(forward: Boolean): Int {
+        val em = emulator ?: return 0
+        val prompts = em.findPrompts()
+        if (prompts.isEmpty()) return 0
+        promptIndex = if (promptIndex < 0) {
+            if (forward) prompts.lastIndex else 0
+        } else {
+            (promptIndex + if (forward) 1 else probesCount(prompts.size)) % prompts.size
+        }
+        revealMatch(prompts[promptIndex])
+        return promptIndex + 1
+    }
+
+    private fun probesCount(size: Int): Int = if (size <= 1) 0 else size - 1
 
     /** A URL under a tap on a plain shell screen, if there is one. */
     private fun urlAt(x: Float, y: Float): String? {

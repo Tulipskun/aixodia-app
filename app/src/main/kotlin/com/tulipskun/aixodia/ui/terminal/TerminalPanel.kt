@@ -703,6 +703,8 @@ fun TerminalWindow(
                                             Text("$current/$found", color = InkText, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 6.dp))
                                             TextButton(onClick = { current = terminalView.value?.stepSearch(false) ?: 0 }) { Text("Prev") }
                                             TextButton(onClick = { current = terminalView.value?.stepSearch(true) ?: 0 }) { Text("Next") }
+                                            TextButton(onClick = { terminalView.value?.jumpPrompt(false) }) { Text("Prompt ↑") }
+                                            TextButton(onClick = { terminalView.value?.jumpPrompt(true) }) { Text("Prompt ↓") }
                                         }
                                     }
                                     HorizontalDivider(color = InkLine, thickness = 0.5.dp)
