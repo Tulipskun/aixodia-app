@@ -1729,6 +1729,16 @@ private fun TerminalComposer(
     var boxWasHere by remember { mutableStateOf(false) }
     val delScope = rememberCoroutineScope()
     var holdJob by remember { mutableStateOf<Job?>(null) }
+    var pendingMultiLine by remember { mutableStateOf<String?>(null) }
+
+    fun deliver(text: String) {
+        socket.send((text.replace('\n', '\r') + "\r").toByteArray())
+        onSend()
+        onFieldChange(TextFieldValue(""))
+    }
+    fun requestSend(text: String) {
+        if (text.contains('\n')) pendingMultiLine = text else deliver(text)
+    }
 
     // The keyboard's Backspace, when there is nothing in this box to delete.
     // Focus is here, so the raw key would otherwise only ever edit the field;
@@ -1818,9 +1828,9 @@ private fun TerminalComposer(
                 if (enterAtEnd) {
                     // CR, not LF: this is the same byte the terminal's Enter
                     // sends, so an empty line submits exactly like a real one.
-                    socket.send((old.text.replace('\n', '\r') + "\r").toByteArray())
-                    onSend()
-                    onFieldChange(TextFieldValue(""))
+                    // A multi-line command is confirmed first so pasting a block
+                    // never runs a list of commands by accident.
+                    requestSend(old.text)
                 } else {
                     onFieldChange(next)
                 }
@@ -1868,19 +1878,27 @@ private fun TerminalComposer(
             maxLines = 3,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
             keyboardActions = KeyboardActions(
-                onSend = {
-                    socket.send((field.text.replace('\n', '\r') + "\r").toByteArray())
-                    onSend()
-                    onFieldChange(TextFieldValue(""))
-                },
-                onDone = {
-                    socket.send((field.text.replace('\n', '\r') + "\r").toByteArray())
-                    onSend()
-                    onFieldChange(TextFieldValue(""))
-                },
+                onSend = { requestSend(field.text) },
+                onDone = { requestSend(field.text) },
             ),
         )
         }
+    }
+    pendingMultiLine?.let { text ->
+        AlertDialog(
+            onDismissRequest = { pendingMultiLine = null },
+            title = { Text("Run multi-line command?") },
+            text = { Text("${text.lines().size} lines will be sent to the shell.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingMultiLine = null
+                    deliver(text)
+                }) { Text("Send") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMultiLine = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 

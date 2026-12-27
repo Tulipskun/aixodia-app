@@ -14,7 +14,8 @@ root. There is no chat or AI-agent screen in the app.
   Shells live in tmux (`aix-<id>`) when tmux is available, so an engine restart
   can reattach. Output is replayed from a 4 MiB ring preceded by a reset and
   the saved terminal modes. A header search finds output across scrollback and
-  the live page, and tapping a URL in plain shell output opens it.
+  the live page, tapping a URL in plain shell output opens it, multi-line
+  commands ask for confirmation before sending, and text size is adjustable.
 - **Screen** — remote desktop frames over the engine's `/screen` channel with
   touch/pointer input, keyboard bar, and reconnect handling.
 - **Files** — browse, view, and upload files on the selected engine.
