@@ -203,14 +203,6 @@ impl Proc {
         let host = self.vfs.resolve(&path);
         if std::env::var_os("AIXODIA_TRACE").is_some() {
             eprintln!("[execve] pid={} path={} argv={:?}", self.pid, path, argv);
-            if path.contains("sqv") {
-                for a in argv.iter().skip(1) {
-                    if a.starts_with("/tmp/") {
-                        let hp = self.vfs.resolve(a);
-                        eprintln!("[execve-sqv] {} size={:?}", a, std::fs::metadata(&hp).map(|m| m.len()));
-                    }
-                }
-            }
         }
         let data = match std::fs::read(&host) {
             Ok(d) => d,
