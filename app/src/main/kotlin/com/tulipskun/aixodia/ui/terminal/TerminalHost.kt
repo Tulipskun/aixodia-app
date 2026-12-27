@@ -85,6 +85,7 @@ fun TerminalHost(
     )
     val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
     val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle(initialValue = 13f)
+    val terminalCursorStyle by settings.terminalCursorStyleFlow.collectAsStateWithLifecycle(initialValue = 0)
     val keyboardHeightPx by settings.keyboardHeightFlow.collectAsStateWithLifecycle(initialValue = 0)
     val scope = rememberCoroutineScope()
     TerminalWindow(
@@ -94,6 +95,7 @@ fun TerminalHost(
         haptics = haptics,
         debugMode = debugMode,
         terminalFontSize = terminalFontSize,
+        terminalCursorStyle = terminalCursorStyle,
         keyboardHeightPx = keyboardHeightPx,
         onKeyboardHeightSettled = { px -> scope.launch { settings.saveKeyboardHeight(px) } },
     )

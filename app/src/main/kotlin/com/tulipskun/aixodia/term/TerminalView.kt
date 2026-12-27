@@ -155,6 +155,8 @@ class TerminalView @JvmOverloads constructor(
     private var glyphRun = CharArray(256)
 
     var fontSizeSp = 13f
+    /** -1 follows the guest's DECSCUSR; 0 block, 1 underline, 2 bar. */
+    var forcedCursorStyle = -1
         set(value) {
             if (field == value) return
             field = value
@@ -987,7 +989,8 @@ class TerminalView @JvmOverloads constructor(
         val row = buffer.lines[buffer.cursorRow]
         val wide = row.width.getOrElse(buffer.cursorCol) { 1 }.toInt().coerceAtLeast(1)
         cursorPaint.color = TerminalColors.DEFAULT_CURSOR
-        when (em.cursorStyle) {
+        val style = if (forcedCursorStyle >= 0) forcedCursorStyle else em.cursorStyle
+        when (style) {
             3, 4 -> { // underline
                 val y = top + cellHeight - 2f
                 canvas.drawRect(x, y, x + cellWidth * wide, y + 2f, cursorPaint)

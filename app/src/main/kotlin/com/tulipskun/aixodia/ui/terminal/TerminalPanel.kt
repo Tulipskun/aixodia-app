@@ -319,6 +319,7 @@ fun TerminalWindow(
     haptics: HapticStrength = HapticStrength.LIGHT,
     debugMode: Boolean = false,
     terminalFontSize: Float = 13f,
+    terminalCursorStyle: Int = 0,
     keyboardHeightPx: Int = 0,
     onKeyboardHeightSettled: (Int) -> Unit = {},
 ) {
@@ -347,6 +348,7 @@ fun TerminalWindow(
     LaunchedEffect(haptics) { terminalView.value?.hapticStrength = haptics }
     LaunchedEffect(keyboardHeightPx) { terminalView.value?.cachedKeyboardHeightPx = keyboardHeightPx }
     LaunchedEffect(terminalFontSize) { terminalView.value?.setFontSize(terminalFontSize) }
+    LaunchedEffect(terminalCursorStyle) { terminalView.value?.forcedCursorStyle = terminalCursorStyle }
     val ctrlOn = remember { mutableStateOf(false) }
     val altOn = remember { mutableStateOf(false) }
     val shiftOn = remember { mutableStateOf(false) }
@@ -724,6 +726,7 @@ fun TerminalWindow(
                         setBackgroundColor(Ink.toArgb())
                         hapticStrength = haptics
                         fontSizeSp = terminalFontSize.coerceIn(10f, 24f)
+                        forcedCursorStyle = terminalCursorStyle
                         cachedKeyboardHeightPx = keyboardHeightPx
                         this.onKeyboardHeightSettled = { px -> keyboardSettledNow(px) }
                         setEmulator(ui.active ?: placeholder)

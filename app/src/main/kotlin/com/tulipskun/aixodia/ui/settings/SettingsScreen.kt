@@ -237,6 +237,18 @@ fun SettingsScreen(
                         ) { Text("Larger") }
                     }
                 }
+                val terminalCursorStyle by settings.terminalCursorStyleFlow.collectAsStateWithLifecycle(initialValue = 0)
+                SectionCard("Terminal cursor", "Shape of the terminal cursor.") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((style, label) in listOf(0 to "Block", 1 to "Underline", 2 to "Bar")) {
+                            FilterChip(
+                                selected = terminalCursorStyle == style,
+                                onClick = { scope.launch { settings.saveTerminalCursorStyle(style) } },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                }
                 val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
                 SectionCard(
                     "Debug",

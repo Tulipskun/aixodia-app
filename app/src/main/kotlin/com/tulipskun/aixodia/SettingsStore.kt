@@ -157,6 +157,7 @@ class SettingsStore(private val ctx: Context) {
     // absent reads back as the light default.
     private val hapticStrength = stringPreferencesKey("haptic_strength")
     private val terminalFontSize = intPreferencesKey("terminal_font_size")
+    private val terminalCursorStyle = intPreferencesKey("terminal_cursor_style")
 
     /** The footer format for a provider, falling back to the shared default. */
     fun tokenFieldsFlow(provider: String) = ctx.ds.data.map { prefs ->
@@ -238,6 +239,15 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun saveTerminalFontSize(sizeSp: Int) {
         ctx.ds.edit { it[terminalFontSize] = sizeSp.coerceIn(10, 24) }
+    }
+
+    /** 0 block, 1 underline, 2 bar. */
+    val terminalCursorStyleFlow: Flow<Int> = ctx.ds.data.map {
+        (it[terminalCursorStyle] ?: 0).coerceIn(0, 2)
+    }
+
+    suspend fun saveTerminalCursorStyle(style: Int) {
+        ctx.ds.edit { it[terminalCursorStyle] = style.coerceIn(0, 2) }
     }
 
     /** "jpeg" or "h264"; null leaves the engine's own default alone. */
