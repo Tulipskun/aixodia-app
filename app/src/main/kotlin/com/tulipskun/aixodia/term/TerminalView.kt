@@ -728,6 +728,19 @@ class TerminalView @JvmOverloads constructor(
         searchIndex = -1
     }
 
+    /** A URL under a tap on a plain shell screen, if there is one. */
+    private fun urlAt(x: Float, y: Float): String? {
+        val em = emulator ?: return null
+        val buffer = em.buffer
+        if (buffer.lines.isEmpty() || cellHeight <= 0f || cellWidth <= 0f) return null
+        val rowIndex = ((y - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
+        val col = (x / cellWidth).toInt().coerceAtLeast(0)
+        val text = buffer.lines[rowIndex].text()
+        val urls = Regex("https?://[^\\s]+").findAll(text)
+        return urls.firstOrNull { it.range.first <= col && col <= it.range.last }?.value
+            ?.trimEnd('.', ',', ')', ']', '}', ';', ':')
+    }
+
     private fun revealMatch(match: TerminalEmulator.Match) {
         val em = emulator ?: return
         val center = match.row - pageRows() / 2
@@ -1492,6 +1505,19 @@ class TerminalView @JvmOverloads constructor(
                     return true
                 }
                 val quick = event.eventTime - downTime < 200
+                if (!dragging && quick && !em.mouseReporting() && !em.alternateScreen) {
+                    urlAt(event.x, event.y)?.let { url ->
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(url),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                        return true
+                    }
+                }
                 // A tap is a click. A drag has already gone out as wheel
                 // notches, so it must not also fire a click. On the alternate
                 // screen with no mouse mode the program deliberately did not ask
