@@ -961,7 +961,18 @@ pub fn dispatch(
             0
         }
         SYS_FUTEX => 0,
-        SYS_RSEQ => -38,
+        // aarch64 numbers used by glibc startup and apt/sq: registration of
+        // rseq/robust-list and sigaltstack are advisory in this runtime.
+        99 | 132 | 167 => 0,
+        SYS_RSEQ => 0,
+        43 | 44 => {
+            // statfs/fstatfs: report a generic filesystem so tools that probe
+            // free space do not abort with ENOSYS.
+            if a1 != 0 {
+                let _ = mem.write_bytes(a1, &[0u8; 120]);
+            }
+            0
+        }
         SYS_IOCTL => {
             if !vfs.is_tty(a0 as i32) {
                 ENOTTY
