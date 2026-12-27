@@ -156,6 +156,7 @@ class SettingsStore(private val ctx: Context) {
     // name. Kept here beside the other screen choices; unrecognised or
     // absent reads back as the light default.
     private val hapticStrength = stringPreferencesKey("haptic_strength")
+    private val terminalFontSize = intPreferencesKey("terminal_font_size")
 
     /** The footer format for a provider, falling back to the shared default. */
     fun tokenFieldsFlow(provider: String) = ctx.ds.data.map { prefs ->
@@ -228,6 +229,15 @@ class SettingsStore(private val ctx: Context) {
 
     suspend fun saveHapticStrength(value: HapticStrength) {
         ctx.ds.edit { it[hapticStrength] = value.name }
+    }
+
+    /** Terminal cell text size in sp; 13 until the reader picks another. */
+    val terminalFontSizeFlow: Flow<Float> = ctx.ds.data.map {
+        (it[terminalFontSize] ?: 13).coerceIn(10, 24).toFloat()
+    }
+
+    suspend fun saveTerminalFontSize(sizeSp: Int) {
+        ctx.ds.edit { it[terminalFontSize] = sizeSp.coerceIn(10, 24) }
     }
 
     /** "jpeg" or "h264"; null leaves the engine's own default alone. */

@@ -65,6 +65,7 @@ fun LocalTerminalScreen(
         initialValue = HapticStrength.LIGHT,
     )
     val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
+    val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle(initialValue = 13f)
     val keyboardHeightPx by settings.keyboardHeightFlow.collectAsStateWithLifecycle(initialValue = 0)
     val scope = rememberCoroutineScope()
     TerminalWindow(
@@ -73,6 +74,7 @@ fun LocalTerminalScreen(
         onLeave = onBack,
         haptics = haptics,
         debugMode = debugMode,
+        terminalFontSize = terminalFontSize,
         keyboardHeightPx = keyboardHeightPx,
         onKeyboardHeightSettled = { px -> scope.launch { settings.saveKeyboardHeight(px) } },
     )

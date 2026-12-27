@@ -701,6 +701,15 @@ class TerminalView @JvmOverloads constructor(
         invalidate()
     }
 
+    /** Changes the cell size live without rebuilding the view. */
+    fun setFontSize(sizeSp: Float) {
+        val clamped = sizeSp.coerceIn(10f, 24f)
+        if (fontSizeSp == clamped) return
+        fontSizeSp = clamped
+        updateMetrics()
+        invalidate()
+    }
+
     // ---- search -----------------------------------------------------------
 
     private var searchMatches: List<TerminalEmulator.Match> = emptyList()

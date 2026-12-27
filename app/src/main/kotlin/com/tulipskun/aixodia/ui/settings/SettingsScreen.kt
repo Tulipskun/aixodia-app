@@ -220,6 +220,23 @@ fun SettingsScreen(
                         }
                     }
                 }
+                val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle(initialValue = 13f)
+                SectionCard(
+                    "Terminal text size",
+                    "Cell size for both the engine terminal and the local terminal.",
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { scope.launch { settings.saveTerminalFontSize(terminalFontSize.toInt() - 1) } },
+                            enabled = terminalFontSize > 10f,
+                        ) { Text("Smaller") }
+                        Text("${terminalFontSize.toInt()} sp", style = MaterialTheme.typography.bodyMedium)
+                        TextButton(
+                            onClick = { scope.launch { settings.saveTerminalFontSize(terminalFontSize.toInt() + 1) } },
+                            enabled = terminalFontSize < 24f,
+                        ) { Text("Larger") }
+                    }
+                }
                 val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
                 SectionCard(
                     "Debug",
