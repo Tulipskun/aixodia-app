@@ -58,6 +58,7 @@ private const val ANCHOR_RETRY_MS = 1_500L
 
 private const val MENU_COPY = 1
 private const val MENU_SELECT_ALL = 2
+private const val MENU_SELECT_LINE = 3
 
 private const val HANDLE_NONE = 0
 private const val HANDLE_START = 1
@@ -1273,6 +1274,28 @@ class TerminalView @JvmOverloads constructor(
         selectionMode?.invalidateContentRect()
     }
 
+    private fun selectLine() {
+        val em = emulator ?: return
+        val buffer = em.buffer
+        if (buffer.lines.isEmpty()) return
+        val row = if (selecting) selStartRow else {
+            ((lastTouchY - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
+        }
+        val line = buffer.lines[row]
+        val from = TerminalSelection.firstTextCol(line)
+        val to = TerminalSelection.lastTextCol(line)
+        if (from < 0 || to < 0) return
+        setSelecting(true)
+        selectingDrag = false
+        selectingHandle = HANDLE_NONE
+        selStartRow = row
+        selStartCol = from
+        selEndRow = row
+        selEndCol = to
+        invalidate()
+        selectionMode?.invalidateContentRect()
+    }
+
     private fun firstTextPosition(buffer: TerminalBuffer): IntArray? {
         for (r in buffer.lines.indices) {
             val col = TerminalSelection.firstTextCol(buffer.lines[r])
@@ -1339,6 +1362,12 @@ class TerminalView @JvmOverloads constructor(
                     Menu.NONE,
                     context.getString(R.string.terminal_select_all),
                 )
+                menu.add(
+                    Menu.NONE,
+                    MENU_SELECT_LINE,
+                    Menu.NONE,
+                    context.getString(R.string.terminal_select_line),
+                )
                 return true
             }
 
@@ -1352,6 +1381,11 @@ class TerminalView @JvmOverloads constructor(
 
                 MENU_SELECT_ALL -> {
                     selectAll()
+                    true
+                }
+
+                MENU_SELECT_LINE -> {
+                    selectLine()
                     true
                 }
 

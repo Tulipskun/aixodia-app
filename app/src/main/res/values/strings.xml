@@ -62,6 +62,7 @@
     <string name="terminal_failed">Terminal error: %1$s</string>
     <string name="terminal_copy">Copy</string>
     <string name="terminal_select_all">Select all</string>
+    <string name="terminal_select_line">Select line</string>
 
     <!-- Goals card and compact marker. -->
     <!-- The system reminder the engine puts at the head of a request. -->
