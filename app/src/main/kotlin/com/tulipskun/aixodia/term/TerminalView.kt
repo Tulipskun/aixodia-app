@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.RectF
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -59,6 +61,7 @@ private const val ANCHOR_RETRY_MS = 1_500L
 private const val MENU_COPY = 1
 private const val MENU_SELECT_ALL = 2
 private const val MENU_SELECT_LINE = 3
+private const val MENU_PASTE = 4
 
 private const val HANDLE_NONE = 0
 private const val HANDLE_START = 1
@@ -235,6 +238,22 @@ class TerminalView @JvmOverloads constructor(
     // holds it. An update rewrites the end of it, and the only way to rewrite a
     // line that is not ours is to take back the characters it no longer has.
     private var composing = ""
+
+    // Cursor/SGR blink phase, flipped by a timer while the view is attached.
+    private var blinkOn = true
+    private val blinkTick = object : Runnable {
+        override fun run() {
+            blinkOn = !blinkOn
+            contentVersion++
+            invalidate()
+            postDelayed(this, 530L)
+        }
+    }
+
+    // Decoded inline images, keyed by image id and the version they were
+    // decoded from; a retransmit bumps the version and the bitmap follows.
+    private val imageBitmaps = HashMap<Int, Pair<Int, Bitmap>>()
+    private val imagePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     // A drag chooses one axis at the first touch slop and keeps it until the
     // finger lifts. A vertical scroll must never become a drawer swipe midway.
     private var dragAxisLocked = false
@@ -242,6 +261,14 @@ class TerminalView @JvmOverloads constructor(
     // A press that landed on a live selection is dismissing it, not asking for
     // the keyboard: reading and copying text must not summon the IME.
     private var pressDismissedSelection = false
+
+    // A drag the program asked to hear about as mouse motion (1002/1003):
+    // press went out when the drag locked, motion follows cell changes,
+    // release ends it. Without this a drag was always a wheel, so vim
+    // visual-drag and tmux border-drag could never happen.
+    private var mouseDragActive = false
+    private var mouseDragCol = -1
+    private var mouseDragRow = -1
 
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
     private val minFlingVelocity = android.view.ViewConfiguration.get(context).scaledMinimumFlingVelocity
@@ -320,9 +347,28 @@ class TerminalView @JvmOverloads constructor(
         if (this.emulator !== emulator) clearSelection()
         contentVersion++
         this.emulator = emulator
+        emulator.setCellPixels(cellWidth.toInt(), cellHeight.toInt())
         resetScroll()
         resizeToView()
         invalidate()
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        val em = emulator ?: return
+        // DECSET 1004: vim/tmux dim or save on focus-out when told.
+        if (em.focusTracking) {
+            inputSink?.invoke(
+                (if (gainFocus) "\u001b[I" else "\u001b[O").toByteArray(Charsets.US_ASCII),
+            )
+        }
+        invalidate()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        removeCallbacks(blinkTick)
+        postDelayed(blinkTick, 530L)
     }
 
     fun emulator(): TerminalEmulator? = emulator
@@ -421,8 +467,14 @@ class TerminalView @JvmOverloads constructor(
             if (cellHeight != oldCellHeight) invalidate()
             return
         }
+        em.setCellPixels(cellWidth.toInt(), cellHeight.toInt())
         em.resize(cols, rows)
         onResize?.invoke(cols, rows)
+        if (em.inBandResize) {
+            inputSink?.invoke(
+                "\u001b[48;$rows;$cols;${height};${width}t".toByteArray(Charsets.US_ASCII),
+            )
+        }
         if (topRowBefore != null) {
             scrollTopPx = ((em.buffer.scrollback.size - topRowBefore) * cellHeight).coerceAtLeast(0f)
         }
@@ -538,6 +590,16 @@ class TerminalView @JvmOverloads constructor(
 
     /** The text the IME settled on, in place of the one it was showing. */
     fun commitComposed(text: String) {
+        // A multi-line commit is a paste, whatever door it came through.
+        // Into a bracketed-paste program it must arrive bracketed, or each
+        // line executes / autoindents on its own.
+        val em = emulator
+        if (composing.isEmpty() && em != null && em.bracketedPaste &&
+            ('\n' in text || '\r' in text)
+        ) {
+            pasteText(text)
+            return
+        }
         val edit = if (text.isNotEmpty() && text[0].code < 0x20) {
             // A control submits or moves; it does not replace the syllable the
             // reader was offered, which is already sitting on the line.
@@ -710,6 +772,11 @@ class TerminalView @JvmOverloads constructor(
         if (fontSizeSp == clamped) return
         fontSizeSp = clamped
         updateMetrics()
+        // The grid is a function of the cell size: without re-fitting, a
+        // larger font clipped and a smaller one underfilled until some
+        // unrelated layout change happened to resize.
+        resizeToView()
+        contentVersion++
         invalidate()
     }
 
@@ -717,14 +784,18 @@ class TerminalView @JvmOverloads constructor(
 
     private var searchMatches: List<TerminalEmulator.Match> = emptyList()
     private var searchIndex = -1
+    private var searchQuery = ""
     private var promptIndex = -1
 
     /** Searches the page and jumps to the first match; returns match count. */
     fun search(query: String): Int {
         val em = emulator ?: return 0
+        searchQuery = query
         searchMatches = em.findMatches(query)
         searchIndex = if (searchMatches.isEmpty()) -1 else 0
         searchMatches.getOrNull(searchIndex)?.let { revealMatch(it) }
+        contentVersion++
+        invalidate()
         return searchMatches.size
     }
 
@@ -733,12 +804,17 @@ class TerminalView @JvmOverloads constructor(
         if (searchMatches.isEmpty()) return 0
         searchIndex = (searchIndex + if (forward) 1 else -1 + searchMatches.size) % searchMatches.size
         revealMatch(searchMatches[searchIndex])
+        contentVersion++
+        invalidate()
         return searchIndex + 1
     }
 
     fun clearSearch() {
         searchMatches = emptyList()
         searchIndex = -1
+        searchQuery = ""
+        contentVersion++
+        invalidate()
     }
 
     /** Jumps to the next/previous shell prompt; returns the 1-based position. */
@@ -757,17 +833,54 @@ class TerminalView @JvmOverloads constructor(
 
     private fun probesCount(size: Int): Int = if (size <= 1) 0 else size - 1
 
-    /** A URL under a tap on a plain shell screen, if there is one. */
+    /**
+     * The page row under a y coordinate, counting from the top of the
+     * history. Drawing puts live row v at v*cellHeight+pan and history row
+     * i at (i-history)*cellHeight+pan, so the document index is
+     * history + (y-pan)/cellHeight — the formula selection, links and
+     * search all share.
+     */
+    private fun pageRowAt(y: Float): Int {
+        val em = emulator ?: return 0
+        if (cellHeight <= 0f) return 0
+        val history = em.buffer.scrollback.size
+        val index = history + kotlin.math.floor((y - scrollTopPx) / cellHeight).toInt()
+        return index.coerceIn(0, maxOf(0, pageRows() - 1))
+    }
+
+    /** The top edge of a page row, in view pixels. */
+    private fun pageRowTop(pageRow: Int): Float {
+        val history = emulator?.buffer?.scrollback?.size ?: 0
+        return (pageRow - history) * cellHeight + scrollTopPx
+    }
+
+    /** A link under a tap: an OSC 8 target first, then a bare URL in text. */
     private fun urlAt(x: Float, y: Float): String? {
         val em = emulator ?: return null
-        val buffer = em.buffer
-        if (buffer.lines.isEmpty() || cellHeight <= 0f || cellWidth <= 0f) return null
-        val rowIndex = ((y - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
-        val col = (x / cellWidth).toInt().coerceAtLeast(0)
-        val text = buffer.lines[rowIndex].text()
+        if (cellHeight <= 0f || cellWidth <= 0f) return null
+        val row = pageRow(pageRowAt(y)) ?: return null
+        val col = (x / cellWidth).toInt().coerceIn(0, maxOf(0, row.columns - 1))
+        row.linkAt(col)?.let { return it }
+        // Build the row text with a column map, so wide and combining
+        // glyphs before the URL do not shift the hit test off it.
+        val text = StringBuilder()
+        val colOfChar = ArrayList<Int>()
+        var c = 0
+        while (c <= row.lastWritten && c < row.columns) {
+            val cp = row.chars[c]
+            if (cp != 0) {
+                val glyph = String(Character.toChars(cp)) + (row.combiningAt(c) ?: "")
+                text.append(glyph)
+                repeat(glyph.length) { colOfChar += c }
+            }
+            c += maxOf(1, row.width[c].toInt())
+        }
         val urls = Regex("https?://[^\\s]+").findAll(text)
-        return urls.firstOrNull { it.range.first <= col && col <= it.range.last }?.value
-            ?.trimEnd('.', ',', ')', ']', '}', ';', ':')
+        return urls.firstOrNull { match ->
+            val from = colOfChar.getOrNull(match.range.first) ?: return@firstOrNull false
+            val to = colOfChar.getOrNull(match.range.last) ?: return@firstOrNull false
+            col in from..to
+        }?.value?.trimEnd('.', ',', ')', ']', '}', ';', ':')
     }
 
     private fun revealMatch(match: TerminalEmulator.Match) {
@@ -808,7 +921,7 @@ class TerminalView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         val em = emulator ?: return
-        canvas.drawColor(TerminalColors.DEFAULT_BG)
+        canvas.drawColor(if (em.reverseVideo) em.dynamicFg else em.dynamicBg)
         val buffer = em.buffer
         val pan = scrollTopPx
         val cache = gridCache
@@ -824,7 +937,7 @@ class TerminalView @JvmOverloads constructor(
                 fresh?.recycle()
                 fresh = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             }
-            fresh!!.eraseColor(TerminalColors.DEFAULT_BG)
+            fresh!!.eraseColor(if (em.reverseVideo) em.dynamicFg else em.dynamicBg)
             drawGrid(Canvas(fresh), buffer, pan)
             gridCache = fresh
             cacheVersion = contentVersion
@@ -836,13 +949,20 @@ class TerminalView @JvmOverloads constructor(
 
         if (selecting) drawSelection(canvas, buffer)
 
-        if (em.cursorVisible && hasFocus()) {
+        val cursorBlinks = em.cursorBlink &&
+            (em.cursorStyle == 0 || em.cursorStyle == 1 || em.cursorStyle == 3 || em.cursorStyle == 5)
+        if (em.cursorVisible && hasFocus() && scrollTopPx <= 0f &&
+            (!cursorBlinks || blinkOn)
+        ) {
             drawCursor(canvas, em, buffer, buffer.cursorRow * cellHeight + pan)
         }
     }
 
     /** The history above the page and the live screen, painted into one bitmap. */
     private fun drawGrid(canvas: Canvas, buffer: TerminalBuffer, pan: Float) {
+        // Images with a negative z-index sit under the text; the rest go
+        // over it, the way the protocol layers them.
+        drawPlacements(canvas, buffer, pan, underText = true)
         // The page is the history the normal buffer keeps, with the live screen
         // under it. At rest the screen starts at the top of the view; pulling the
         // page down slides the newest history rows in above it.
@@ -861,6 +981,114 @@ class TerminalView @JvmOverloads constructor(
             if (top >= height) break
             drawRow(canvas, buffer.lines[v], top, v)
         }
+        drawPlacements(canvas, buffer, pan, underText = false)
+        drawSearchHighlights(canvas, buffer, pan)
+    }
+
+    private fun drawSearchHighlights(canvas: Canvas, buffer: TerminalBuffer, pan: Float) {
+        if (searchMatches.isEmpty() || searchQuery.isEmpty()) return
+        val history = buffer.scrollback.size
+        searchMatches.forEachIndexed { index, match ->
+            val top = (match.row - history) * cellHeight + pan
+            if (top + cellHeight < 0f || top > height) return@forEachIndexed
+            bgPaint.color = if (index == searchIndex) 0x88F6C66B.toInt() else 0x554A90D9
+            canvas.drawRect(
+                match.col * cellWidth,
+                top,
+                (match.col + searchQuery.length) * cellWidth,
+                top + cellHeight,
+                bgPaint,
+            )
+        }
+    }
+
+    /**
+     * Inline images anchored to buffer rows. A placement whose row has left
+     * the page (trimmed history, a reset) is pruned rather than drawn at a
+     * guessed position.
+     */
+    private fun drawPlacements(
+        canvas: Canvas,
+        buffer: TerminalBuffer,
+        pan: Float,
+        underText: Boolean,
+    ) {
+        val em = emulator ?: return
+        if (em.graphics.placements.isEmpty()) return
+        val history = buffer.scrollback
+        val liveRows = HashSet<TerminalRow>(history.size + buffer.lines.size)
+        liveRows.addAll(history)
+        liveRows.addAll(buffer.lines)
+        em.graphics.prune(liveRows)
+        val placements = em.graphics.placements
+            .filter { it.alternate == em.alternateScreen && (it.z < 0) == underText }
+            .sortedBy { it.z }
+        for (placement in placements) {
+            val historyIndex = history.indexOfFirst { it === placement.row }
+            val top = if (historyIndex >= 0) {
+                (historyIndex - history.size) * cellHeight + pan
+            } else {
+                val liveIndex = buffer.lines.indexOfFirst { it === placement.row }
+                if (liveIndex < 0) continue
+                liveIndex * cellHeight + pan
+            }
+            val destHeight = placement.rows * cellHeight
+            if (top + destHeight < 0f || top > height) continue
+            val bitmap = bitmapFor(em, placement.imageId) ?: continue
+            val src = Rect(
+                placement.srcX.coerceIn(0, bitmap.width),
+                placement.srcY.coerceIn(0, bitmap.height),
+                if (placement.srcWidth > 0) {
+                    (placement.srcX + placement.srcWidth).coerceAtMost(bitmap.width)
+                } else {
+                    bitmap.width
+                },
+                if (placement.srcHeight > 0) {
+                    (placement.srcY + placement.srcHeight).coerceAtMost(bitmap.height)
+                } else {
+                    bitmap.height
+                },
+            )
+            if (src.width() <= 0 || src.height() <= 0) continue
+            val left = placement.col * cellWidth + placement.xOffsetPx
+            val dest = RectF(
+                left,
+                top + placement.yOffsetPx,
+                left + placement.cols * cellWidth,
+                top + placement.yOffsetPx + destHeight,
+            )
+            canvas.drawBitmap(bitmap, src, dest, imagePaint)
+        }
+    }
+
+    private fun bitmapFor(em: TerminalEmulator, imageId: Int): Bitmap? {
+        val image = em.graphics.images[imageId] ?: return null
+        imageBitmaps[imageId]?.let { (version, bitmap) ->
+            if (version == image.version) return bitmap
+            bitmap.recycle()
+        }
+        val bitmap = when (image.format) {
+            100 -> BitmapFactory.decodeByteArray(image.data, 0, image.data.size)
+            32, 24 -> {
+                val pixels = IntArray(image.pixelWidth * image.pixelHeight)
+                val bytesPerPixel = if (image.format == 32) 4 else 3
+                for (i in pixels.indices) {
+                    val at = i * bytesPerPixel
+                    if (at + bytesPerPixel > image.data.size) break
+                    val r = image.data[at].toInt() and 0xFF
+                    val g = image.data[at + 1].toInt() and 0xFF
+                    val b = image.data[at + 2].toInt() and 0xFF
+                    val a = if (bytesPerPixel == 4) image.data[at + 3].toInt() and 0xFF else 0xFF
+                    pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                Bitmap.createBitmap(
+                    pixels, image.pixelWidth, image.pixelHeight, Bitmap.Config.ARGB_8888,
+                )
+            }
+            else -> null
+        } ?: return null
+        imageBitmaps[imageId] = image.version to bitmap
+        return bitmap
     }
 
     private fun drawRow(canvas: Canvas, row: TerminalRow, top: Float, contentIndex: Int) {
@@ -895,7 +1123,10 @@ class TerminalView @JvmOverloads constructor(
         while (col < count) {
             val cp = row.chars[col]
             val attr = row.flags[col].toInt()
-            if (cp != 0 && cp != TerminalRow.SPACE && attr and TerminalAttr.INVISIBLE == 0) {
+            val blinkHidden = attr and TerminalAttr.BLINK != 0 && !blinkOn
+            if (cp != 0 && cp != TerminalRow.SPACE && attr and TerminalAttr.INVISIBLE == 0 &&
+                !blinkHidden
+            ) {
                 val cellFg = if (attr and TerminalAttr.INVERSE != 0) row.bg[col] else row.fg[col]
                 val cellBg = if (attr and TerminalAttr.INVERSE != 0) row.fg[col] else row.bg[col]
                 if (attr and TerminalAttr.INVERSE != 0 && cellBg != TerminalColors.DEFAULT_BG) {
@@ -942,8 +1173,22 @@ class TerminalView @JvmOverloads constructor(
                         canvas.drawText(text, x, y, p)
                     }
                 }
-                if (attr and TerminalAttr.UNDERLINE != 0) drawUnderline(canvas, x, top, row.width[col], color)
+                val underlineColor = row.underlineColor[col].takeIf { it != 0 } ?: color
+                if (row.underlineStyle[col].toInt() != 0) {
+                    drawUnderline(
+                        canvas, x, top, row.width[col], underlineColor,
+                        row.underlineStyle[col].toInt(),
+                    )
+                } else if (row.linkAt(col) != null) {
+                    // A hyperlink the program marked is underlined like one,
+                    // dotted so it does not read as SGR underline.
+                    drawUnderline(canvas, x, top, row.width[col], color, style = 4)
+                }
                 if (attr and TerminalAttr.STRIKE != 0) drawStrike(canvas, x, top, row.width[col], color)
+                if (row.extraFlags[col].toInt() and TerminalAttr.OVERLINE != 0) {
+                    bgPaint.color = color
+                    canvas.drawRect(x, top + 1f, x + cellWidth * row.width[col], top + 2.5f, bgPaint)
+                }
             } else {
                 flushRun()
             }
@@ -990,10 +1235,51 @@ class TerminalView @JvmOverloads constructor(
         return (a shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    private fun drawUnderline(canvas: Canvas, x: Float, top: Float, cells: Byte, color: Int) {
+    /** SGR 4:x styles: 1 single, 2 double, 3 curly, 4 dotted, 5 dashed. */
+    private fun drawUnderline(
+        canvas: Canvas,
+        x: Float,
+        top: Float,
+        cells: Byte,
+        color: Int,
+        style: Int = 1,
+    ) {
         bgPaint.color = color
+        val width = cellWidth * cells
         val y = top + cellHeight - 2f
-        canvas.drawRect(x, y, x + cellWidth * cells, y + 1.5f, bgPaint)
+        when (style) {
+            2 -> {
+                canvas.drawRect(x, y - 2.5f, x + width, y - 1f, bgPaint)
+                canvas.drawRect(x, y, x + width, y + 1.5f, bgPaint)
+            }
+            3 -> {
+                // Curly: a sine approximated by short segments, the shape
+                // spell-checkers and LSP diagnostics are recognised by.
+                val step = 2f
+                var at = 0f
+                while (at < width) {
+                    val phase = ((at / step).toInt() % 2 == 0)
+                    val yy = if (phase) y - 1.5f else y + 0.5f
+                    canvas.drawRect(x + at, yy, x + minOf(width, at + step), yy + 1.5f, bgPaint)
+                    at += step
+                }
+            }
+            4 -> {
+                var at = 0f
+                while (at < width) {
+                    canvas.drawRect(x + at, y, x + minOf(width, at + 2f), y + 1.5f, bgPaint)
+                    at += 4f
+                }
+            }
+            5 -> {
+                var at = 0f
+                while (at < width) {
+                    canvas.drawRect(x + at, y, x + minOf(width, at + cellWidth * 0.6f), y + 1.5f, bgPaint)
+                    at += cellWidth
+                }
+            }
+            else -> canvas.drawRect(x, y, x + width, y + 1.5f, bgPaint)
+        }
     }
 
     private fun drawStrike(canvas: Canvas, x: Float, top: Float, cells: Byte, color: Int) {
@@ -1006,21 +1292,32 @@ class TerminalView @JvmOverloads constructor(
         val x = buffer.cursorCol * cellWidth
         val row = buffer.lines[buffer.cursorRow]
         val wide = row.width.getOrElse(buffer.cursorCol) { 1 }.toInt().coerceAtLeast(1)
-        cursorPaint.color = TerminalColors.DEFAULT_CURSOR
-        val style = if (forcedCursorStyle >= 0) forcedCursorStyle else em.cursorStyle
-        when (style) {
-            3, 4 -> { // underline
+        cursorPaint.color = em.dynamicCursor
+        // The setting speaks 0 block / 1 underline / 2 bar; DECSCUSR speaks
+        // 0-2 block, 3-4 underline, 5-6 bar. They were fed through one
+        // mapping, so the setting's underline and bar both drew a block.
+        val shape = if (forcedCursorStyle >= 0) {
+            forcedCursorStyle
+        } else {
+            when (em.cursorStyle) {
+                3, 4 -> 1
+                5, 6 -> 2
+                else -> 0
+            }
+        }
+        when (shape) {
+            1 -> { // underline
                 val y = top + cellHeight - 2f
                 canvas.drawRect(x, y, x + cellWidth * wide, y + 2f, cursorPaint)
             }
-            5, 6 -> { // bar
+            2 -> { // bar
                 canvas.drawRect(x, top, x + 2f, top + cellHeight, cursorPaint)
             }
             else -> { // block: draw behind, then the glyph in the background colour
                 canvas.drawRect(x, top, x + cellWidth * wide, top + cellHeight, cursorPaint)
                 val cp = row.chars.getOrElse(buffer.cursorCol) { 0 }
                 if (cp != 0 && cp != TerminalRow.SPACE) {
-                    paint.color = TerminalColors.DEFAULT_BG
+                    paint.color = em.dynamicBg
                     val text = String(Character.toChars(cp)) + (row.combiningAt(buffer.cursorCol) ?: "")
                     canvas.drawText(text, x, top + baseline, paint)
                 }
@@ -1046,12 +1343,14 @@ class TerminalView @JvmOverloads constructor(
      * copied line look like it included the empty right half of the screen.
      */
     private fun drawSelection(canvas: Canvas, buffer: TerminalBuffer) {
-        val count = buffer.lines.size
+        // Selection rows are page rows (history + live screen), so a
+        // selection made while scrolled back draws where it was made.
+        val count = buffer.scrollback.size + buffer.lines.size
         if (count == 0) return
         val first = selStartRow.coerceIn(0, count - 1)
         val last = selEndRow.coerceIn(0, count - 1)
         for (r in first..last) {
-            val row = buffer.lines[r]
+            val row = pageRow(r) ?: continue
             if (row.columns == 0) continue
             val rawFrom = if (r == first) selStartCol else 0
             val rawTo = if (r == last) selEndCol else row.columns - 1
@@ -1061,9 +1360,9 @@ class TerminalView @JvmOverloads constructor(
             if (textEnd < from || to < from) continue
             canvas.drawRect(
                 from * cellWidth,
-                r * cellHeight + scrollTopPx,
+                pageRowTop(r),
                 (minOf(to, textEnd) + 1) * cellWidth,
-                (r + 1) * cellHeight + scrollTopPx,
+                pageRowTop(r) + cellHeight,
                 selectionPaint,
             )
         }
@@ -1072,15 +1371,15 @@ class TerminalView @JvmOverloads constructor(
 
     /** Start and end handle centres, followed by the two selection boundaries. */
     private fun handleGeometry(buffer: TerminalBuffer): FloatArray {
-        val count = buffer.lines.size
+        val count = buffer.scrollback.size + buffer.lines.size
         val first = selStartRow.coerceIn(0, count - 1)
         val last = selEndRow.coerceIn(0, count - 1)
         val minX = handleRadius
         val maxX = (width - handleRadius).coerceAtLeast(minX)
         val startX = (selStartCol * cellWidth - handleRadius * 0.45f).coerceIn(minX, maxX)
         val endX = ((selEndCol + 1) * cellWidth + handleRadius * 0.45f).coerceIn(minX, maxX)
-        val startY = first * cellHeight + scrollTopPx
-        val endY = (last + 1) * cellHeight + scrollTopPx
+        val startY = pageRowTop(first)
+        val endY = pageRowTop(last) + cellHeight
         val startCentreY = if (startY - handleRadius - handleGap >= 0f) {
             startY - handleRadius - handleGap
         } else {
@@ -1095,7 +1394,7 @@ class TerminalView @JvmOverloads constructor(
     }
 
     private fun drawSelectionHandles(canvas: Canvas, buffer: TerminalBuffer) {
-        if (buffer.lines.isEmpty()) return
+        if (pageRows() == 0) return
         val g = handleGeometry(buffer)
         // A short stem joins each round grip to the exact start or end cell.
         canvas.drawLine(g[0], g[4], g[0], g[1], handleStrokePaint)
@@ -1109,7 +1408,7 @@ class TerminalView @JvmOverloads constructor(
     /** Which selection handle, if any, is under the finger. */
     private fun selectionHandleAt(x: Float, y: Float): Int {
         val em = emulator ?: return HANDLE_NONE
-        if (em.buffer.lines.isEmpty()) return HANDLE_NONE
+        if (pageRows() == 0) return HANDLE_NONE
         val g = handleGeometry(em.buffer)
         val dsx = x - g[0]
         val dsy = y - g[1]
@@ -1137,9 +1436,9 @@ class TerminalView @JvmOverloads constructor(
     private fun beginSelection(x: Float, y: Float) {
         val em = emulator ?: return
         val buffer = em.buffer
-        if (buffer.lines.isEmpty() || cellWidth <= 0f || cellHeight <= 0f) return
-        val row = ((y - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
-        val line = buffer.lines[row]
+        if (pageRows() == 0 || cellWidth <= 0f || cellHeight <= 0f) return
+        val row = pageRowAt(y)
+        val line = pageRow(row) ?: return
         if (line.columns == 0) return
         var col = (x / cellWidth).toInt().coerceIn(0, line.columns - 1)
         if (!line.hasGlyph(col)) {
@@ -1195,9 +1494,9 @@ class TerminalView @JvmOverloads constructor(
     private fun extendSelection(x: Float, y: Float) {
         val em = emulator ?: return
         val buffer = em.buffer
-        if (buffer.lines.isEmpty() || cellWidth <= 0f || cellHeight <= 0f) return
-        val row = ((y - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
-        val line = buffer.lines[row]
+        if (pageRows() == 0 || cellWidth <= 0f || cellHeight <= 0f) return
+        val row = pageRowAt(y)
+        val line = pageRow(row) ?: return
         if (line.columns == 0) return
         val col = (x / cellWidth).toInt().coerceIn(0, line.columns - 1)
         var changed = false
@@ -1221,9 +1520,9 @@ class TerminalView @JvmOverloads constructor(
     private fun moveSelectionHandle(x: Float, y: Float) {
         val em = emulator ?: return
         val buffer = em.buffer
-        if (buffer.lines.isEmpty() || cellWidth <= 0f || cellHeight <= 0f) return
-        val row = ((y - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
-        val line = buffer.lines[row]
+        if (pageRows() == 0 || cellWidth <= 0f || cellHeight <= 0f) return
+        val row = pageRowAt(y)
+        val line = pageRow(row) ?: return
         if (line.columns == 0) return
         val col = (x / cellWidth).toInt().coerceIn(0, line.columns - 1)
         when (selectingHandle) {
@@ -1277,11 +1576,9 @@ class TerminalView @JvmOverloads constructor(
     private fun selectLine() {
         val em = emulator ?: return
         val buffer = em.buffer
-        if (buffer.lines.isEmpty()) return
-        val row = if (selecting) selStartRow else {
-            ((lastTouchY - scrollTopPx) / cellHeight).toInt().coerceIn(0, buffer.lines.size - 1)
-        }
-        val line = buffer.lines[row]
+        if (pageRows() == 0) return
+        val row = if (selecting) selStartRow else pageRowAt(lastTouchY)
+        val line = pageRow(row) ?: return
         val from = TerminalSelection.firstTextCol(line)
         val to = TerminalSelection.lastTextCol(line)
         if (from < 0 || to < 0) return
@@ -1297,16 +1594,18 @@ class TerminalView @JvmOverloads constructor(
     }
 
     private fun firstTextPosition(buffer: TerminalBuffer): IntArray? {
-        for (r in buffer.lines.indices) {
-            val col = TerminalSelection.firstTextCol(buffer.lines[r])
+        for (r in 0 until pageRows()) {
+            val row = pageRow(r) ?: continue
+            val col = TerminalSelection.firstTextCol(row)
             if (col >= 0) return intArrayOf(r, col)
         }
         return null
     }
 
     private fun lastTextPosition(buffer: TerminalBuffer): IntArray? {
-        for (r in buffer.lines.indices.reversed()) {
-            val col = TerminalSelection.lastTextCol(buffer.lines[r])
+        for (r in pageRows() - 1 downTo 0) {
+            val row = pageRow(r) ?: continue
+            val col = TerminalSelection.lastTextCol(row)
             if (col >= 0) return intArrayOf(r, col)
         }
         return null
@@ -1325,12 +1624,37 @@ class TerminalView @JvmOverloads constructor(
     private fun selectedText(): String {
         val em = emulator ?: return ""
         return TerminalSelection.text(
-            em.buffer,
+            em.buffer.scrollback + em.buffer.lines,
             selStartRow,
             selStartCol,
             selEndRow,
             selEndCol,
         )
+    }
+
+    /**
+     * Pastes the clipboard into the program. When the program asked for
+     * bracketed paste (vim, Codex, readline), the text is wrapped so it
+     * lands as one paste instead of a burst of keystrokes that executes
+     * line by line; the end marker inside the text is stripped so a paste
+     * cannot break out of its own brackets.
+     */
+    fun pasteFromClipboard() {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
+        pasteText(text)
+    }
+
+    fun pasteText(text: String) {
+        if (text.isEmpty()) return
+        val em = emulator
+        if (em != null && em.bracketedPaste) {
+            val safe = text.replace("\u001b[201~", "")
+            sendText("\u001b[200~$safe\u001b[201~")
+        } else {
+            sendText(text.replace("\r\n", "\r").replace('\n', '\r'))
+        }
     }
 
     private fun copySelection() {
@@ -1368,6 +1692,7 @@ class TerminalView @JvmOverloads constructor(
                     Menu.NONE,
                     context.getString(R.string.terminal_select_line),
                 )
+                menu.add(Menu.NONE, MENU_PASTE, Menu.NONE, "Paste")
                 return true
             }
 
@@ -1386,6 +1711,12 @@ class TerminalView @JvmOverloads constructor(
 
                 MENU_SELECT_LINE -> {
                     selectLine()
+                    true
+                }
+
+                MENU_PASTE -> {
+                    clearSelection()
+                    pasteFromClipboard()
                     true
                 }
 
@@ -1416,9 +1747,9 @@ class TerminalView @JvmOverloads constructor(
                 }
                 outRect.set(
                     left.toInt(),
-                    (first * cellHeight + scrollTopPx).toInt(),
+                    pageRowTop(first).toInt(),
                     right.toInt(),
-                    ((last + 1) * cellHeight + scrollTopPx).toInt(),
+                    (pageRowTop(last) + cellHeight).toInt(),
                 )
             }
         }, ActionMode.TYPE_FLOATING)
@@ -1529,6 +1860,25 @@ class TerminalView @JvmOverloads constructor(
                 // A locked vertical drag belongs to the terminal: an ancestor
                 // that also watches drags (the drawer) must not take over.
                 if (verticalDrag) parent?.requestDisallowInterceptTouchEvent(true)
+                if (em.mouseTracking >= 3 && dragAxisLocked) {
+                    val col = (event.x / cellWidth).toInt().coerceIn(0, em.columns - 1)
+                    val row = (event.y / cellHeight).toInt().coerceIn(0, em.rows - 1)
+                    if (!mouseDragActive) {
+                        mouseDragActive = true
+                        mouseDragCol = (downX / cellWidth).toInt().coerceIn(0, em.columns - 1)
+                        mouseDragRow = (downY / cellHeight).toInt().coerceIn(0, em.rows - 1)
+                        em.mouseReport(0, mouseDragCol, mouseDragRow, release = false, mods = latchMods())
+                            ?.let { inputSink?.invoke(it) }
+                    }
+                    if (col != mouseDragCol || row != mouseDragRow) {
+                        mouseDragCol = col
+                        mouseDragRow = row
+                        // Button 32 is "left button held, moving".
+                        em.mouseReport(32, col, row, release = false, mods = latchMods())
+                            ?.let { inputSink?.invoke(it) }
+                    }
+                    return true
+                }
                 if (wheelMode && verticalDrag) {
                     wheelAccum += dy
                     dispatchWheel(em, event)
@@ -1567,8 +1917,16 @@ class TerminalView @JvmOverloads constructor(
                     selectingDrag = false
                     return true
                 }
+                if (mouseDragActive) {
+                    mouseDragActive = false
+                    val col = (event.x / cellWidth).toInt().coerceIn(0, em.columns - 1)
+                    val row = (event.y / cellHeight).toInt().coerceIn(0, em.rows - 1)
+                    em.mouseReport(0, col, row, release = true, mods = latchMods())
+                        ?.let { inputSink?.invoke(it) }
+                    return true
+                }
                 val quick = event.eventTime - downTime < 200
-                if (!dragging && quick && !em.mouseReporting() && !em.alternateScreen) {
+                if (!dragging && quick && !em.mouseReporting()) {
                     urlAt(event.x, event.y)?.let { url ->
                         runCatching {
                             context.startActivity(
@@ -1602,6 +1960,11 @@ class TerminalView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
+                if (mouseDragActive) {
+                    mouseDragActive = false
+                    em.mouseReport(0, mouseDragCol, mouseDragRow, release = true, mods = latchMods())
+                        ?.let { inputSink?.invoke(it) }
+                }
                 if (selecting) {
                     selectingHandle = HANDLE_NONE
                     selectingDrag = false
@@ -1713,7 +2076,9 @@ class TerminalView @JvmOverloads constructor(
      * made the pane's history a mode a keystroke could get stuck in.
      */
     private fun wheelBytes(em: TerminalEmulator, button: Int, col: Int, row: Int): ByteArray? {
-        if (em.mouseReporting()) return em.mouseReport(button, col, row, release = false)
+        if (em.mouseReporting()) {
+            return em.mouseReport(button, col, row, release = false, mods = latchMods())
+        }
         // A TUI that owns the screen wants the wheel even when it never asked for
         // mouse tracking: pi and opencode both answer an SGR wheel report without
         // enabling a mouse mode, and it moves them a line or two instead of a
@@ -1729,7 +2094,7 @@ class TerminalView @JvmOverloads constructor(
     private fun sendMouse(em: TerminalEmulator, event: MotionEvent, button: Int, release: Boolean) {
         val col = (event.x / cellWidth).toInt().coerceIn(0, em.columns - 1)
         val row = (event.y / cellHeight).toInt().coerceIn(0, em.rows - 1)
-        val report = em.mouseReport(button, col, row, release)
+        val report = em.mouseReport(button, col, row, release, mods = latchMods())
             ?: if (em.fullScreenDetected) em.sgrReport(button, col, row, release) else null
         report?.let { inputSink?.invoke(it) }
     }
@@ -1821,20 +2186,30 @@ class TerminalView @JvmOverloads constructor(
             alt = event.isAltPressed || latchedAlt,
             shift = event.isShiftPressed || latchedShift,
         )
+        val kittyFlags = em?.kittyKeyboardFlags ?: 0
+        fun kittyOr(codePoint: Int, legacy: () -> String): String =
+            TerminalKeys.kitty(codePoint, mods, kittyFlags) ?: legacy()
         var handled = true
         when (event.keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER ->
-                sendText(TerminalKeys.enter(mods))
-            KeyEvent.KEYCODE_DEL -> sendText(TerminalKeys.backspace(mods))
+                sendText(kittyOr('\r'.code) { TerminalKeys.enter(mods) })
+            KeyEvent.KEYCODE_DEL ->
+                sendText(kittyOr(0x7F) { TerminalKeys.backspace(mods) })
             KeyEvent.KEYCODE_FORWARD_DEL -> sendText(TerminalKeys.tilde(3, mods))
-            KeyEvent.KEYCODE_TAB -> sendText(TerminalKeys.tab(mods))
-            KeyEvent.KEYCODE_ESCAPE -> sendText(TerminalKeys.escape(mods))
+            KeyEvent.KEYCODE_TAB ->
+                sendText(kittyOr('\t'.code) { TerminalKeys.tab(mods) })
+            KeyEvent.KEYCODE_ESCAPE ->
+                sendText(kittyOr(0x1B) { TerminalKeys.escape(mods) })
+            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 ->
+                sendText(TerminalKeys.functionKey(event.keyCode - KeyEvent.KEYCODE_F1 + 1, mods))
             KeyEvent.KEYCODE_DPAD_UP -> sendBytes(em?.cursorKey('A', mods) ?: TerminalKeys.cursor('A', mods, false).toByteArray(Charsets.US_ASCII))
             KeyEvent.KEYCODE_DPAD_DOWN -> sendBytes(em?.cursorKey('B', mods) ?: TerminalKeys.cursor('B', mods, false).toByteArray(Charsets.US_ASCII))
             KeyEvent.KEYCODE_DPAD_RIGHT -> sendBytes(em?.cursorKey('C', mods) ?: TerminalKeys.cursor('C', mods, false).toByteArray(Charsets.US_ASCII))
             KeyEvent.KEYCODE_DPAD_LEFT -> sendBytes(em?.cursorKey('D', mods) ?: TerminalKeys.cursor('D', mods, false).toByteArray(Charsets.US_ASCII))
-            KeyEvent.KEYCODE_MOVE_HOME -> sendText(TerminalKeys.home(mods))
-            KeyEvent.KEYCODE_MOVE_END -> sendText(TerminalKeys.end(mods))
+            KeyEvent.KEYCODE_MOVE_HOME ->
+                sendText(TerminalKeys.home(mods, em?.applicationCursorKeys ?: false))
+            KeyEvent.KEYCODE_MOVE_END ->
+                sendText(TerminalKeys.end(mods, em?.applicationCursorKeys ?: false))
             KeyEvent.KEYCODE_PAGE_UP -> sendText(TerminalKeys.tilde(5, mods))
             KeyEvent.KEYCODE_PAGE_DOWN -> sendText(TerminalKeys.tilde(6, mods))
             KeyEvent.KEYCODE_INSERT -> sendText(TerminalKeys.tilde(2, mods))
@@ -1857,7 +2232,12 @@ class TerminalView @JvmOverloads constructor(
                 return false
             })
         }
-        sendText(TerminalKeys.typed(String(Character.toChars(cp)), mods))
+        val kitty = TerminalKeys.kitty(cp, mods, kittyFlags)
+        if (kitty != null) {
+            sendText(kitty)
+        } else {
+            sendText(TerminalKeys.typed(String(Character.toChars(cp)), mods))
+        }
         consumeLatch()
         return true
     }
@@ -1924,6 +2304,7 @@ class TerminalView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        removeCallbacks(blinkTick)
         removeCallbacks(pendingResize)
         removeCallbacks(longPress)
         removeCallbacks(restoreKeyboard)

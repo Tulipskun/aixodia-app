@@ -224,22 +224,40 @@ class TerminalUiState(private val socket: TerminalBackend) {
 
 
 
-    private val output = object : TerminalOutput {
-        // Anything an emulator owes the shell — a device-status reply, a mouse
-        // report — goes back down the tab that is on screen.
+    /** OSC titles and working directories, by tab id. */
+    val titles = mutableMapOf<String, String>()
+    val cwds = mutableMapOf<String, String>()
+
+    /** Told when a tab's OSC title changes, so the chrome can show it. */
+    var onTitle: ((id: String, title: String) -> Unit)? = null
+
+    /**
+     * One output per tab. Replies an emulator owes its shell — a DSR, a DA,
+     * a graphics OK — must go down that tab's wire, not whichever tab
+     * happens to be on screen; a background tab answering a query into the
+     * foreground shell typed garbage at its prompt.
+     */
+    private fun outputFor(id: String): TerminalOutput = object : TerminalOutput {
         override fun write(bytes: ByteArray) {
-            socket.send(bytes)
+            if (id.isBlank() || id == socket.activeSessionId.value) {
+                socket.send(bytes)
+            } else {
+                // The backend contract sends to the active tab only; a
+                // background tab's reply waits rather than landing in the
+                // wrong shell. Its program re-asks or times out.
+            }
         }
 
         override fun onScreenChanged() {
-            // write() runs on the main thread (the panel switches there before
-            // feeding an emulator), so invalidating directly saves a message-loop
-            // hop on every batch of output. While the window is hidden there is
-            // no view to invalidate; the retained grid is updated anyway.
             view?.onContentChanged()
         }
 
-        override fun onTitleChanged(title: String) = Unit
+        override fun onTitleChanged(title: String) {
+            if (id.isNotBlank()) {
+                titles[id] = title
+                onTitle?.invoke(id, title)
+            }
+        }
 
         override fun onClipboard(text: String) {
             val ctx = view?.context ?: return
@@ -247,16 +265,39 @@ class TerminalUiState(private val socket: TerminalBackend) {
                 ?: return
             cm.setPrimaryClip(ClipData.newPlainText("terminal", text))
         }
+
+        override fun onClipboardQuery(selection: String): String? {
+            // Only while the window is up: a hidden terminal's program does
+            // not get to read the clipboard unseen.
+            val ctx = view?.context ?: return null
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return null
+            val clip = cm.primaryClip ?: return null
+            if (clip.itemCount == 0) return null
+            return clip.getItemAt(0).coerceToText(ctx)?.toString()
+        }
+
+        override fun onCwdChanged(path: String) {
+            if (id.isNotBlank()) cwds[id] = path
+        }
+
+        override fun onNotification(title: String, body: String) {
+            val ctx = view?.context ?: return
+            val text = listOf(title, body).filter { it.isNotBlank() }.joinToString(": ")
+            if (text.isNotBlank()) {
+                android.widget.Toast.makeText(ctx, text, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     /** A placeholder size until the view is measured and reports the real one. */
-    val placeholder = TerminalEmulator(80, 24, output)
+    val placeholder = TerminalEmulator(80, 24, outputFor(""))
 
     fun emulatorFor(id: String): TerminalEmulator = emulators.getOrPut(id) {
         if (id.isBlank()) {
             placeholder
         } else {
-            TerminalEmulator(80, 24, output).also { em ->
+            TerminalEmulator(80, 24, outputFor(id)).also { em ->
                 // Reattaching to a session that is already running: put its
                 // modes back before the engine's replay lands, so a full-screen
                 // program keeps its alternate screen and a swipe stays a wheel.
@@ -266,16 +307,23 @@ class TerminalUiState(private val socket: TerminalBackend) {
         }
     }
 
+    private val pumpJobs = mutableMapOf<String, Job>()
+
     /**
-     * Drains every tab's bytes into its grid. This belongs to the screen rather
-     * than the visible window: while the user is in the chat the shells keep
-     * printing, and their grids must keep up so returning shows the live screen
-     * instead of replaying an unbounded backlog. Each tab has its own pump, so a
-     * busy background tab cannot add latency to the one on screen.
+     * Drains every tab's bytes into its grid, one job per tab, started once
+     * and kept across session-list changes. Restarting every pump whenever
+     * the list changed put two collectors on one output channel, and a
+     * channel hands each byte to exactly one of them — output split between
+     * a dying collector and its replacement.
      */
-    suspend fun pump(sessions: List<String>) = coroutineScope {
-        sessions.forEach { id ->
-            launch {
+    fun ensurePumps(sessions: List<String>, scope: CoroutineScope) {
+        val gone = pumpJobs.keys - sessions.toSet()
+        for (id in gone) {
+            pumpJobs.remove(id)?.cancel()
+        }
+        for (id in sessions) {
+            if (pumpJobs[id]?.isActive == true) continue
+            pumpJobs[id] = scope.launch {
                 var output = socket.outputFor(id)
                 // A tab is listed from the saved state before its link starts.
                 // Wait for the link rather than silently dropping its replay.
@@ -332,6 +380,15 @@ fun TerminalWindow(
     // the same snapshot instead of each subscribing for itself.
     val sessions = socket.sessions.collectAsStateWithLifecycle()
     val pids = socket.sessionPids.collectAsStateWithLifecycle()
+    // OSC 0/2 titles, fed by the emulators; the backend's own titles (the
+    // engine's) win when it has one.
+    val oscTitles = remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    DisposableEffect(ui) {
+        ui.onTitle = { id, title -> oscTitles.value = oscTitles.value + (id to title) }
+        onDispose { ui.onTitle = null }
+    }
+    val activeTitle = sessionTitles[activeSessionId]?.takeIf { it.isNotBlank() }
+        ?: oscTitles.value[activeSessionId].orEmpty()
     val context = LocalContext.current
 
     var ready by remember { mutableStateOf<TermEvent.Ready?>(null) }
@@ -590,7 +647,7 @@ fun TerminalWindow(
                     activeSessionId = activeSessionId,
                     status = status,
                     state = state,
-                    title = sessionTitles[activeSessionId].orEmpty(),
+                    title = activeTitle,
                     onRestart = {
                         drawerScope.launch { drawerState.close() }
                         restart()
@@ -672,7 +729,9 @@ fun TerminalWindow(
                                         Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor(state)))
                                         Spacer(Modifier.width(8.dp))
                                         val idx = sessions.value.indexOf(activeSessionId)
-                                        val title = if (idx >= 0) "Shell ${idx + 1}" else "Terminal"
+                                        val title = activeTitle.ifBlank {
+                                            if (idx >= 0) "Shell ${idx + 1}" else "Terminal"
+                                        }
                                         Text(title, color = InkText, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                         IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { terminalView.value?.clearSearch(); found = 0; current = 0 } }) {
                                             Icon(Icons.Default.Search, contentDescription = "Search", tint = InkText)

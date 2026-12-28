@@ -97,7 +97,7 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeRunElf(
         &[
             "TERM=xterm-256color",
             "HOME=/root",
-            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         ],
     ) {
         g.proc

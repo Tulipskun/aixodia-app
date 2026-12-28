@@ -50,6 +50,9 @@ object TerminalAttr {
     const val INVERSE = 32
     const val INVISIBLE = 64
     const val STRIKE = 128
+
+    /** Overline (SGR 53) lives in the row's extra-flags byte, bit 0. */
+    const val OVERLINE = 1
 }
 
 /**
@@ -69,4 +72,18 @@ interface TerminalOutput {
 
     /** OSC 52 asked to put text on the system clipboard. */
     fun onClipboard(text: String) {}
+
+    /**
+     * OSC 52 asked what is on the clipboard (`52;c;?`). Return the text to
+     * answer with, or null to stay silent — a program must not be able to
+     * read the clipboard of a terminal whose owner never agreed to it, so
+     * the default is silence.
+     */
+    fun onClipboardQuery(selection: String): String? = null
+
+    /** OSC 7 reported the shell's working directory. */
+    fun onCwdChanged(path: String) {}
+
+    /** OSC 9 / 777 / 99 asked for a desktop notification. */
+    fun onNotification(title: String, body: String) {}
 }

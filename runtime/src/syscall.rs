@@ -57,6 +57,8 @@ pub const SYS_RECVFROM: u64 = 207;
 pub const SYS_SETSOCKOPT: u64 = 208;
 pub const SYS_GETSOCKOPT: u64 = 209;
 pub const SYS_SHUTDOWN: u64 = 210;
+pub const SYS_SENDMSG: u64 = 211;
+pub const SYS_RECVMSG: u64 = 212;
 pub const SYS_ACCEPT4: u64 = 242;
 pub const SYS_RECVMMSG: u64 = 243;
 pub const SYS_SENDMMSG: u64 = 269;
@@ -67,14 +69,14 @@ pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
 pub const SYS_KILL: u64 = 129;
-pub const SYS_GETPGRP: u64 = 154;
+pub const SYS_SETPGID: u64 = 154;
 pub const SYS_GETPGID: u64 = 155;
 pub const SYS_UNAME: u64 = 160;
 pub const SYS_GETPID: u64 = 172;
 pub const SYS_GETUID: u64 = 174;
 pub const SYS_SETUID: u64 = 146;
 pub const SYS_SETGID: u64 = 144;
-pub const SYS_SETEUID: u64 = 147;
+// 147 is setresuid on aarch64 (seteuid is a glibc wrapper).
 pub const SYS_SETREUID: u64 = 145;
 pub const SYS_SETREGID: u64 = 143;
 pub const SYS_GETRESUID: u64 = 148;
@@ -114,6 +116,7 @@ fn rlimits(resource: i32) -> [u8; 16] {
 }
 
 const ENOSYS: i64 = -38;
+const EPERM: i64 = -1;
 const EFAULT: i64 = -14;
 const ENOTTY: i64 = -25;
 
@@ -134,14 +137,209 @@ pub struct SigAction {
     pub mask: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SigState {
     pub handlers: BTreeMap<i32, SigAction>,
     pub blocked: u64,
+    /// Credentials as kuid/kgid (initial user namespace ids);
+    /// getuid() maps them through the process's user namespace.
     pub uid: u32,
     pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
     pub gid: u32,
     pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub groups: Vec<u32>,
+    pub cap_eff: u64,
+    pub cap_prm: u64,
+    pub cap_inh: u64,
+    pub cap_bnd: u64,
+    pub cap_amb: u64,
+    pub no_new_privs: bool,
+    pub dumpable: bool,
+    pub pdeathsig: i32,
+    pub keep_caps: bool,
+    pub securebits: u64,
+    pub comm_name: String,
+    /// In-flight ppoll/pselect finite timeout: (call key, deadline).
+    /// The process loop rewinds and retries a WOULD_BLOCK poll, so
+    /// the deadline must survive across retries or a finite timeout
+    /// would never expire and the guest would hang forever.
+    pub poll_wait: Option<(u64, std::time::Instant)>,
+    /// Blocked mask saved while a ppoll/pselect sigmask is
+    /// installed for the duration of the wait, restored on return.
+    pub poll_saved_mask: Option<u64>,
+    /// A handler ran during the poll wait: return -EINTR.
+    pub poll_interrupted: bool,
+    /// sigaltstack: (base, size) of this thread's alternate
+    /// signal stack, and whether a handler is running on it.
+    /// Go installs every handler with SA_ONSTACK and a per-thread
+    /// gsignal stack; delivering SIGURG on the goroutine stack
+    /// instead left its preemption handler unable to return and
+    /// the main goroutine parked forever.
+    pub altstack: Option<(u64, u64)>,
+    pub on_altstack: bool,
+    /// In-flight futex WAIT deadline: (addr, expected, deadline).
+    /// Retries re-enter dispatch with the same args, so the
+    /// deadline must persist or a timed wait never expires.
+    /// Go's note sleep parks threads in timed futex waits; with
+    /// the timeout ignored every thread stayed blocked and
+    /// `go build` deadlocked at ~3% CPU.
+    pub futex_wait: Option<(u64, u32, u64, std::time::Instant)>,
+}
+
+impl Default for SigState {
+    fn default() -> Self {
+        Self {
+            handlers: BTreeMap::new(),
+            blocked: 0,
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            fsgid: 0,
+            groups: Vec::new(),
+            cap_eff: crate::namespace::CAP_FULL,
+            cap_prm: crate::namespace::CAP_FULL,
+            cap_inh: 0,
+            cap_bnd: crate::namespace::CAP_FULL,
+            cap_amb: 0,
+            no_new_privs: false,
+            dumpable: true,
+            pdeathsig: 0,
+            keep_caps: false,
+            securebits: 0,
+            comm_name: String::new(),
+            poll_wait: None,
+            poll_saved_mask: None,
+            poll_interrupted: false,
+            altstack: None,
+            on_altstack: false,
+            futex_wait: None,
+        }
+    }
+}
+
+impl SigState {
+    /// Credentials/handlers a fork/clone child inherits.
+    pub fn fork_clone(&self) -> SigState {
+        SigState {
+            handlers: self.handlers.clone(),
+            blocked: self.blocked,
+            uid: self.uid,
+            euid: self.euid,
+            suid: self.suid,
+            fsuid: self.fsuid,
+            gid: self.gid,
+            egid: self.egid,
+            sgid: self.sgid,
+            fsgid: self.fsgid,
+            groups: self.groups.clone(),
+            cap_eff: self.cap_eff,
+            cap_prm: self.cap_prm,
+            cap_inh: self.cap_inh,
+            cap_bnd: self.cap_bnd,
+            cap_amb: self.cap_amb,
+            no_new_privs: self.no_new_privs,
+            dumpable: self.dumpable,
+            pdeathsig: 0,
+            keep_caps: self.keep_caps,
+            securebits: self.securebits,
+            comm_name: self.comm_name.clone(),
+            poll_wait: None,
+            poll_saved_mask: None,
+            poll_interrupted: false,
+            altstack: self.altstack,
+            on_altstack: false,
+            futex_wait: None,
+        }
+    }
+    pub fn has_cap(&self, cap: u32) -> bool {
+        self.cap_eff & (1u64 << cap) != 0
+    }
+    /// Entering a new user namespace (unshare/clone/setns) grants
+    /// the full capability set inside it; ambient is cleared.
+    /// setuid away from namespace-root drops permitted/effective
+    /// capabilities unless PR_SET_KEEPCAPS is set.
+    pub fn caps_after_setuid(&mut self, inside_euid: u32) {
+        if inside_euid != 0 && !self.keep_caps {
+            self.cap_eff = 0;
+            self.cap_prm = 0;
+            self.cap_amb = 0;
+        }
+    }
+    pub fn enter_user_ns(&mut self) {
+        self.cap_eff = crate::namespace::CAP_FULL;
+        self.cap_prm = crate::namespace::CAP_FULL;
+        self.cap_amb = 0;
+    }
+    /// Decide a not-ready poll: block, or return 0 on timeout expiry.
+    pub fn poll_block(&mut self, key: u64, timeout: Option<std::time::Duration>) -> i64 {
+        match timeout {
+            None => {
+                // Record the in-flight wait anyway so a handler
+                // delivered during it can turn the retry into
+                // -EINTR instead of re-blocking forever.
+                if !matches!(self.poll_wait, Some((k, _)) if k == key) {
+                    self.poll_wait = Some((
+                        key,
+                        std::time::Instant::now()
+                            + std::time::Duration::from_secs(86_400),
+                    ));
+                }
+                WOULD_BLOCK
+            }
+            Some(d) if d.is_zero() => {
+                self.poll_wait = None;
+                0
+            }
+            Some(d) => match self.poll_wait {
+                Some((k, deadline)) if k == key => {
+                    if std::time::Instant::now() >= deadline {
+                        self.poll_wait = None;
+                        0
+                    } else {
+                        WOULD_BLOCK
+                    }
+                }
+                _ => {
+                    self.poll_wait = Some((key, std::time::Instant::now() + d));
+                    WOULD_BLOCK
+                }
+            },
+        }
+    }
+
+    /// Install a ppoll/pselect sigmask for the wait's duration,
+    /// saving the caller's mask once (retries see it already saved).
+    pub fn poll_install_mask(&mut self, mask: Option<u64>) {
+        if let Some(mask) = mask {
+            if self.poll_saved_mask.is_none() {
+                self.poll_saved_mask = Some(self.blocked);
+                self.blocked = mask;
+            }
+        }
+    }
+
+    /// Finish a poll wait: restore the saved mask, clear state.
+    /// Returns Some(-EINTR) if a handler ran during the wait.
+    pub fn poll_finish(&mut self) -> Option<i64> {
+        self.poll_wait = None;
+        if let Some(saved) = self.poll_saved_mask.take() {
+            self.blocked = saved;
+        }
+        if self.poll_interrupted {
+            self.poll_interrupted = false;
+            Some(-4)
+        } else {
+            None
+        }
+    }
 }
 
 impl SigState {
@@ -154,6 +352,9 @@ impl SigState {
     /// Kernel sigaction is preserved across exec only for SIG_IGN.
     pub fn on_exec(&mut self) {
         self.handlers.retain(|_, a| a.handler == 1);
+        self.altstack = None;
+        self.on_altstack = false;
+        self.futex_wait = None;
     }
 }
 
@@ -202,6 +403,30 @@ fn read_sockaddr(mem: &GuestMemory, ptr: u64, len: u64) -> Option<SocketAddr> {
     }
 }
 
+fn read_unix_path(mem: &GuestMemory, ptr: u64, len: u64) -> Option<String> {
+    if ptr == 0 || len < 3 {
+        return None;
+    }
+    let fam = mem.read_u16(ptr).ok()?;
+    if fam != 1 {
+        return None;
+    }
+    // sockaddr_un: family u16, then sun_path[108]. Abstract
+    // sockets start with a NUL byte; map them under /tmp/.abstract
+    // so the pathname registry can hold them too.
+    let raw = mem.read_bytes(ptr + 2, (len - 2).min(108) as usize).ok()?;
+    if raw.first() == Some(&0) {
+        let name: Vec<u8> = raw[1..].iter().copied().take_while(|&b| b != 0).collect();
+        return Some(format!("/tmp/.abstract/{}", String::from_utf8_lossy(&name)));
+    }
+    let name: Vec<u8> = raw.iter().copied().take_while(|&b| b != 0).collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&name).into_owned())
+    }
+}
+
 fn write_sockaddr(mem: &mut GuestMemory, ptr: u64, len_ptr: u64, addr: SocketAddr, cap: u64) -> i64 {
     let (bytes, plen): (Vec<u8>, u64) = match addr {
         SocketAddr::V4(v4) => {
@@ -227,11 +452,40 @@ fn write_sockaddr(mem: &mut GuestMemory, ptr: u64, len_ptr: u64, addr: SocketAdd
     0
 }
 
+/// `pid`/`tid` are the caller's ids in its own pid namespace.
 pub fn dispatch(
     cpu: &Cpu,
     mem: &mut GuestMemory,
     vfs: &mut Vfs,
     sigs: &mut SigState,
+    pid: i32,
+    tid: i32,
+) -> SysOutcome {
+    // Directory-listing cache invalidation: any guest mutation
+    // that can change a directory's entries drops the cached
+    // listings (validated by mtime as a second line of defence
+    // for changes from other processes/host).
+    let nr0 = cpu.rx(8);
+    let mutates_dir = matches!(nr0, 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 276)
+        || (nr0 == SYS_OPENAT && cpu.rx(2) & (0o100 | 0o1000) != 0);
+    // Per-syscall wall-time accounting lives in runtime.rs
+    // (SYSCALL_PROFILE, printed by aixodia-run under
+    // AIXODIA_PROFILE); this wrapper only invalidates the
+    // directory-listing cache after mutating calls.
+    let out = dispatch_inner(cpu, mem, vfs, sigs, pid, tid);
+    if mutates_dir {
+        vfs.clear_dir_cache();
+    }
+    out
+}
+
+fn dispatch_inner(
+    cpu: &Cpu,
+    mem: &mut GuestMemory,
+    vfs: &mut Vfs,
+    sigs: &mut SigState,
+    pid: i32,
+    tid: i32,
 ) -> SysOutcome {
     let nr = cpu.rx(8);
     let a0 = cpu.rx(0);
@@ -273,6 +527,7 @@ pub fn dispatch(
                 Err(_) => EFAULT,
                 }
             }
+            Err(-11) if !vfs.is_nonblock(a0 as i32) => WOULD_BLOCK,
             Err(e) => e,
         },
         SYS_WRITE if vfs.is_socket(a0 as i32) => {
@@ -289,7 +544,14 @@ pub fn dispatch(
             }
         }
         SYS_WRITE => match mem.read_bytes(a1, a2 as usize) {
-            Ok(data) => vfs.write(a0 as i32, &data),
+            Ok(data) => {
+                let w = vfs.write(a0 as i32, &data);
+                if w == -11 && !vfs.is_nonblock(a0 as i32) {
+                    WOULD_BLOCK
+                } else {
+                    w
+                }
+            }
             Err(_) => EFAULT,
         },
         SYS_WRITEV => {
@@ -303,14 +565,128 @@ pub fn dispatch(
                     Ok(data) => {
                         let w = vfs.write(a0 as i32, &data);
                         if w < 0 {
-                            return SysOutcome::Continue(w);
+                            // Partial writev reports the bytes
+                            // already written, not the error.
+                            if total > 0 {
+                                break;
+                            }
+                            return SysOutcome::Continue(if w == -11 && !vfs.is_nonblock(a0 as i32) {
+                                WOULD_BLOCK
+                            } else {
+                                w
+                            });
                         }
                         total += w;
+                        if (w as u64) < len {
+                            break;
+                        }
                     }
                     Err(_) => return SysOutcome::Continue(EFAULT),
                 }
             }
             total
+        }
+        // mknodat / symlinkat / utimensat: dpkg and tar stamp and
+        // link every file they unpack; ENOSYS failed the unpack.
+        33 => match mem.read_cstring(a1, 4096) {
+            Ok(b) => vfs.mknodat(a0 as i32, &String::from_utf8_lossy(&b), a2 as u32),
+            Err(_) => EFAULT,
+        },
+        36 => match (mem.read_cstring(a0, 4096), mem.read_cstring(a2, 4096)) {
+            (Ok(t), Ok(l)) => vfs.symlinkat(
+                &String::from_utf8_lossy(&t),
+                a1 as i32,
+                &String::from_utf8_lossy(&l),
+            ),
+            _ => EFAULT,
+        },
+        88 => {
+            let path = if a1 == 0 {
+                None
+            } else {
+                match mem.read_cstring(a1, 4096) {
+                    Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                    Err(_) => return SysOutcome::Continue(EFAULT),
+                }
+            };
+            let times = if a2 == 0 {
+                None
+            } else {
+                let rd = |off: u64| mem.read_u64(a2 + off).unwrap_or(0) as i64;
+                Some([(rd(0), rd(8)), (rd(16), rd(24))])
+            };
+            vfs.utimensat(a0 as i32, path.as_deref(), times, a3 as i32)
+        }
+        // readv / pread64 / pwrite64 / sendfile
+        65 => {
+            let mut total = 0i64;
+            for i in 0..a2 {
+                let iov = a1 + i * 16;
+                let (Ok(base), Ok(len)) = (mem.read_u64(iov), mem.read_u64(iov + 8)) else {
+                    return SysOutcome::Continue(EFAULT);
+                };
+                if len == 0 {
+                    continue;
+                }
+                match vfs.read(a0 as i32, len as usize) {
+                    Ok(data) => {
+                        if mem.write_bytes(base, &data).is_err() {
+                            return SysOutcome::Continue(EFAULT);
+                        }
+                        total += data.len() as i64;
+                        if (data.len() as u64) < len {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if total > 0 {
+                            break;
+                        }
+                        return SysOutcome::Continue(e);
+                    }
+                }
+            }
+            total
+        }
+        67 => match vfs.read_at(a0 as i32, a3, a2 as usize) {
+            Ok(data) => match mem.write_bytes(a1, &data) {
+                Ok(()) => data.len() as i64,
+                Err(_) => EFAULT,
+            },
+            Err(e) => e,
+        },
+        68 => match mem.read_bytes(a1, a2 as usize) {
+            Ok(data) => vfs.write_at(a0 as i32, a3, &data),
+            Err(_) => EFAULT,
+        },
+        71 => {
+            // sendfile(out, in, offset_ptr, count)
+            let count = a3 as usize;
+            let data = if a2 != 0 {
+                let off = mem.read_u64(a2).unwrap_or(0);
+                match vfs.read_at(a1 as i32, off, count) {
+                    Ok(d) => {
+                        let _ = mem.write_u64(a2, off + d.len() as u64);
+                        d
+                    }
+                    Err(e) => return SysOutcome::Continue(e),
+                }
+            } else {
+                match vfs.read(a1 as i32, count) {
+                    Ok(d) => d,
+                    Err(e) => return SysOutcome::Continue(e),
+                }
+            };
+            if data.is_empty() {
+                0
+            } else if vfs.is_socket(a0 as i32) {
+                match vfs.socket_send(a0 as i32, &data, None) {
+                    Ok(n) => n as i64,
+                    Err(e) => e,
+                }
+            } else {
+                vfs.write(a0 as i32, &data)
+            }
         }
         SYS_OPENAT => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
@@ -322,6 +698,27 @@ pub fn dispatch(
             }
             Err(_) => EFAULT,
         },
+        // openat2(dirfd, path, how, size): how = {flags, mode,
+        // resolve}. bwrap uses it for mkdir-parents; resolve
+        // restrictions are accepted (our rootfs is already a
+        // jail) but unknown how fields are EINVAL.
+        437 => {
+            if a3 < 24 {
+                EINVAL
+            } else {
+                match (
+                    mem.read_cstring(a1, 4096),
+                    mem.read_u64(a2),
+                    mem.read_u64(a2 + 8),
+                ) {
+                    (Ok(bytes), Ok(flags), Ok(_mode)) => {
+                        let path = String::from_utf8_lossy(&bytes);
+                        vfs.openat_in(a0 as i32, &path, flags as i32)
+                    }
+                    _ => EFAULT,
+                }
+            }
+        }
         SYS_PPOLL => {
             let nfds = a1 as usize;
             let mut ready = 0i64;
@@ -337,22 +734,24 @@ pub fn dispatch(
                 let fd = i32::from_le_bytes(fdb.try_into().unwrap());
                 let events = u16::from_le_bytes([evb[0], evb[1]]);
                 let mut revents = 0u16;
-                let readable = vfs.fd_readable(fd);
-                let writable = vfs.fd_writable(fd);
-                match readable {
+                match vfs.fd_ready_mask(fd) {
                     None => revents |= 0x20, // POLLNVAL
-                    Some(r) => {
-                        if events & 0x1 != 0 && r {
+                    Some(mask) => {
+                        if events & 0x1 != 0 && mask & crate::vfs::EPOLLIN != 0 {
                             revents |= 0x1;
                         }
-                        if vfs.fd_hangup(fd) {
+                        if events & 0x4 != 0 && mask & crate::vfs::EPOLLOUT != 0 {
+                            revents |= 0x4;
+                        }
+                        if mask & crate::vfs::EPOLLERR != 0 {
+                            revents |= 0x8;
+                        }
+                        if mask & crate::vfs::EPOLLHUP != 0 {
                             revents |= 0x10;
                         }
-                    }
-                }
-                if let Some(w) = writable {
-                    if events & 0x4 != 0 && w {
-                        revents |= 0x4;
+                        if events & 0x2000 != 0 && mask & crate::vfs::EPOLLRDHUP != 0 {
+                            revents |= 0x2000;
+                        }
                     }
                 }
                     if revents != 0 {
@@ -361,26 +760,48 @@ pub fn dispatch(
                     any = true;
                 }
             }
-            if any {
+            if sigs.poll_interrupted {
+                sigs.poll_finish().unwrap()
+            } else if any {
+                sigs.poll_finish();
                 ready
             } else {
-                // timeout pointer: null = infinite, zero = non-blocking.
-                let mut block = true;
-                if a2 != 0 {
-                    if let Ok(t) = mem.read_bytes(a2, 16) {
-                        let sec = i64::from_le_bytes(t[0..8].try_into().unwrap());
-                        let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap());
-                        if sec == 0 && nsec == 0 {
-                            block = false;
-                        }
+                // timeout pointer: null = infinite, zero =
+                // non-blocking, finite = expires (the old code
+                // blocked forever on any nonzero timeout).
+                let timeout = if a2 == 0 {
+                    None
+                } else if let Ok(t) = mem.read_bytes(a2, 16) {
+                    let sec = i64::from_le_bytes(t[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap());
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        sigs.poll_finish();
+                        return SysOutcome::Continue(EINVAL);
                     }
+                    Some(std::time::Duration::new(sec as u64, nsec as u32))
+                } else {
+                    sigs.poll_finish();
+                    return SysOutcome::Continue(EFAULT);
+                };
+                // ppoll sigmask (a3, size a4) is installed
+                // atomically for the wait and restored on return.
+                let mask = if a3 != 0 && a4 == 8 {
+                    mem.read_u64(a3).ok()
+                } else {
+                    None
+                };
+                sigs.poll_install_mask(mask);
+                let key = nr ^ a0.rotate_left(17) ^ a1.rotate_left(33)
+                    ^ timeout.map(|d| d.as_nanos() as u64).unwrap_or(u64::MAX);
+                let ret = sigs.poll_block(key, timeout);
+                if ret != WOULD_BLOCK {
+                    sigs.poll_finish();
                 }
-                if block { WOULD_BLOCK } else { 0 }
+                ret
             }
         }
         SYS_PSELECT6 => {
             let nfds = a0 as usize;
-            let mut blocks: Vec<(u64, u8, bool)> = Vec::new(); // (ptr, bit, write)
             let mut ready = 0i64;
             let check = |bits: &mut Vec<u8>, ptr: u64, write: bool, vfs: &Vfs| -> i64 {
                 let mut cnt = 0;
@@ -418,7 +839,10 @@ pub fn dispatch(
             };
             ready += check(&mut rfds, a1, false, vfs);
             ready += check(&mut wfds, a2, true, vfs);
-            if ready > 0 {
+            if sigs.poll_interrupted {
+                sigs.poll_finish().unwrap()
+            } else if ready > 0 {
+                sigs.poll_finish();
                 if a1 != 0 {
                     let _ = mem.write_bytes(a1, &rfds);
                 }
@@ -427,17 +851,38 @@ pub fn dispatch(
                 }
                 ready
             } else {
-                let mut block = true;
-                if a4 != 0 {
-                    if let Ok(t) = mem.read_bytes(a4, 16) {
-                        let sec = i64::from_le_bytes(t[0..8].try_into().unwrap());
-                        let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap());
-                        if sec == 0 && nsec == 0 {
-                            block = false;
-                        }
+                let timeout = if a4 == 0 {
+                    None
+                } else if let Ok(t) = mem.read_bytes(a4, 16) {
+                    let sec = i64::from_le_bytes(t[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap());
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        sigs.poll_finish();
+                        return SysOutcome::Continue(EINVAL);
                     }
+                    Some(std::time::Duration::new(sec as u64, nsec as u32))
+                } else {
+                    sigs.poll_finish();
+                    return SysOutcome::Continue(EFAULT);
+                };
+                // pselect6 sigmask arg points at {sigset_t*, size_t}.
+                let mask = if a5 != 0 {
+                    match (mem.read_u64(a5), mem.read_u64(a5 + 8)) {
+                        (Ok(ptr), Ok(8)) if ptr != 0 => mem.read_u64(ptr).ok(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                sigs.poll_install_mask(mask);
+                let key = nr ^ a0.rotate_left(13) ^ a1.rotate_left(29)
+                    ^ a2.rotate_left(43)
+                    ^ timeout.map(|d| d.as_nanos() as u64).unwrap_or(u64::MAX);
+                let ret = sigs.poll_block(key, timeout);
+                if ret != WOULD_BLOCK {
+                    sigs.poll_finish();
                 }
-                if block { WOULD_BLOCK } else { 0 }
+                ret
             }
         }
         SYS_SENDMMSG => {
@@ -487,7 +932,18 @@ pub fn dispatch(
                 let max_len: usize = (0..iov_len.min(8))
                     .map(|j| mem.read_u64(iov_ptr + (j as u64) * 16 + 8).unwrap_or(0) as usize)
                     .sum();
-                match vfs.socket_recv(fd, max_len, true) {
+                // MSG_PEEK|MSG_TRUNC with a zero-length iov is how
+            // libmnl sizes its buffer: report the full message
+            // length without consuming it.
+            let peeked = if a2 & 0x2 != 0 {
+                vfs.netlink_peek(fd).map(|d| (d, None))
+            } else {
+                None
+            };
+            match peeked
+                .map(Ok)
+                .unwrap_or_else(|| vfs.socket_recv(fd, max_len, true))
+            {
                     Ok((data, src)) => {
                         let mut at = 0usize;
                         for j in 0..iov_len.min(8) {
@@ -538,31 +994,117 @@ pub fn dispatch(
             }
             fd
         }
-        SYS_SOCKETPAIR => -38,
-        SYS_CONNECT => {
-            let fd = a0 as i32;
-            match read_sockaddr(mem, a1, a2) {
-                Some(addr) => {
-                    vfs.socket_connect(fd, addr)
+        SYS_SOCKETPAIR => {
+            // socketpair(domain, type, protocol, sv[2])
+            let kind = (a1 as i32) & 0xf;
+            if a0 != 1 {
+                -97 // EAFNOSUPPORT: only AF_UNIX pairs exist here
+            } else if kind != 1 && kind != 5 {
+                // SOCK_STREAM and SOCK_SEQPACKET: Rust std's
+                // process spawn reports exec errors over a
+                // SEQPACKET socketpair; refusing it (EPROTONO-
+                // SUPPORT) made every rustc linker spawn fail
+                // before clone. Message boundaries are not
+                // modelled; the pair is a byte stream, which
+                // serves the single-message error protocol.
+                -93 // EPROTONOSUPPORT
+            } else if a2 != 0 {
+                -93
+            } else {
+                let mut flags = 0i32;
+                if a1 & 0x800 != 0 {
+                    flags |= 0x800;
                 }
-                None => -97,
+                if a1 & 0x80000 != 0 {
+                    flags |= 0x80000;
+                }
+                let (x, y) = vfs.socketpair(flags);
+                let ok = mem.write_bytes(a3, &x.to_le_bytes()).is_ok()
+                    && mem.write_bytes(a3 + 4, &y.to_le_bytes()).is_ok();
+                if ok { 0 } else { EFAULT }
             }
         }
-        SYS_BIND | SYS_LISTEN => 0,
-        SYS_GETSOCKNAME | SYS_GETPEERNAME => {
-            if a1 != 0 && a2 != 0 {
-                let addr = if vfs.socket_domain(a0 as i32) == Some(10) {
-                    "[::]:0".parse().unwrap()
-                } else {
-                    "0.0.0.0:0".parse().unwrap()
-                };
-                let cap = if a2 != 0 { mem.read_u32(a2).unwrap_or(16) as u64 } else { 16 };
-                write_sockaddr(mem, a1, a2, addr, cap.max(16));
+        SYS_CONNECT => {
+            let fd = a0 as i32;
+            if vfs.socket_is_unix(fd) {
+                match read_unix_path(mem, a1, a2) {
+                    Some(path) => vfs.unix_connect(fd, &path),
+                    None => EINVAL,
+                }
+            } else {
+                match read_sockaddr(mem, a1, a2) {
+                    Some(addr) => vfs.socket_connect(fd, addr),
+                    None => -97,
+                }
             }
-            0
+        }
+        SYS_BIND => {
+            let fd = a0 as i32;
+            if vfs.socket_domain(fd) == Some(16) {
+                // sockaddr_nl { u16 family; u16 pad; u32 port; u32 groups }
+                let port = mem.read_u32(a1 + 4).unwrap_or(0);
+                vfs.netlink_bind(fd, port)
+            } else if vfs.socket_is_unix(fd) {
+                match read_unix_path(mem, a1, a2) {
+                    Some(path) => vfs.unix_bind(fd, &path),
+                    None => EINVAL,
+                }
+            } else {
+                match read_sockaddr(mem, a1, a2) {
+                    Some(addr) => vfs.socket_bind(fd, addr),
+                    None => EINVAL,
+                }
+            }
+        }
+        SYS_LISTEN => {
+            let fd = a0 as i32;
+            if vfs.socket_is_unix(fd) {
+                vfs.unix_listen(fd)
+            } else {
+                vfs.socket_listen(fd)
+            }
+        }
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+            if vfs.socket_domain(a0 as i32) == Some(16) {
+                // sockaddr_nl answer for netlink sockets.
+                let port = vfs.netlink_port(a0 as i32).unwrap_or(0);
+                let mut buf = [0u8; 12];
+                buf[0..2].copy_from_slice(&16u16.to_le_bytes());
+                buf[4..8].copy_from_slice(&port.to_le_bytes());
+                let _ = mem.write_bytes(a1, &buf);
+                if a2 != 0 {
+                    let _ = mem.write_u32(a2, 12);
+                }
+                0
+            } else if a1 != 0 && a2 != 0 {
+                let found = if nr == SYS_GETSOCKNAME {
+                    vfs.socket_local_addr(a0 as i32)
+                } else {
+                    vfs.socket_peer_addr(a0 as i32)
+                };
+                let addr = found.unwrap_or_else(|| {
+                    if vfs.socket_domain(a0 as i32) == Some(10) {
+                        "[::]:0".parse().unwrap()
+                    } else {
+                        "0.0.0.0:0".parse().unwrap()
+                    }
+                });
+                let addr = vfs.source_for_domain(a0 as i32, addr);
+                let cap = mem.read_u32(a2).unwrap_or(16) as u64;
+                write_sockaddr(mem, a1, a2, addr, cap.max(16));
+                0
+            } else {
+                0
+            }
         }
         SYS_SENDTO => {
             let fd = a0 as i32;
+            if vfs.is_stream_pair(fd) {
+                match mem.read_bytes(a1, a2 as usize) {
+                    Ok(data) => vfs.write(fd, &data),
+                    Err(_) => EFAULT,
+                }
+            } else {
             let data = match mem.read_bytes(a1, a2 as usize) {
                 Ok(d) => d,
                 Err(_) => return SysOutcome::Continue(EFAULT),
@@ -575,9 +1117,20 @@ pub fn dispatch(
                 }
                 Err(e) => e,
             }
+            }
         }
         SYS_RECVFROM => {
             let fd = a0 as i32;
+            if vfs.is_stream_pair(fd) {
+                match vfs.read(fd, a2 as usize) {
+                    Ok(data) => match mem.write_bytes(a1, &data) {
+                        Ok(()) => data.len() as i64,
+                        Err(_) => EFAULT,
+                    },
+                    Err(-11) if !vfs.is_nonblock(fd) => WOULD_BLOCK,
+                    Err(e) => e,
+                }
+            } else {
             let want_addr = a4 != 0;
             match vfs.socket_recv(fd, a2 as usize, want_addr) {
                 Ok((data, src)) => {
@@ -596,22 +1149,168 @@ pub fn dispatch(
                 }
                 Err(e) => e,
             }
-        }
-        SYS_SETSOCKOPT => 0,
-        SYS_GETSOCKOPT => {
-            if a3 != 0 && a4 != 0 {
-                let _ = mem.write_bytes(a3, &0u32.to_le_bytes());
             }
-            let _ = a0; let _ = a1; let _ = a2;
-            0
         }
-        SYS_SHUTDOWN => vfs.socket_shutdown(a0 as i32),
-        SYS_ACCEPT | SYS_ACCEPT4 => -11,
+        SYS_SENDMSG => {
+            // struct msghdr: name, namelen, iov, iovlen, control,
+            // controllen, flags. glibc's resolver and apt's http
+            // method send through here; without it they got ENOSYS.
+            let fd = a0 as i32;
+            let name_ptr = mem.read_u64(a1).unwrap_or(0);
+            let name_len = mem.read_u32(a1 + 8).unwrap_or(0) as u64;
+            let iov_ptr = mem.read_u64(a1 + 16).unwrap_or(0);
+            let iov_len = mem.read_u64(a1 + 24).unwrap_or(0) as usize;
+            let mut data = Vec::new();
+            for j in 0..iov_len.min(64) {
+                let base = mem.read_u64(iov_ptr + (j as u64) * 16).unwrap_or(0);
+                let len = mem.read_u64(iov_ptr + (j as u64) * 16 + 8).unwrap_or(0) as usize;
+                if let Ok(b) = mem.read_bytes(base, len) {
+                    data.extend_from_slice(&b);
+                }
+            }
+            let addr = read_sockaddr(mem, name_ptr, name_len);
+            match vfs.socket_send(fd, &data, addr) {
+                Ok(n) => n as i64,
+                Err(-11) => {
+                    if vfs.is_nonblock(fd) || a2 & 0x40 != 0 { -11 } else { WOULD_BLOCK }
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_RECVMSG => {
+            let fd = a0 as i32;
+            let iov_ptr = mem.read_u64(a1 + 16).unwrap_or(0);
+            let iov_len = mem.read_u64(a1 + 24).unwrap_or(0) as usize;
+            let max_len: usize = (0..iov_len.min(64))
+                .map(|j| mem.read_u64(iov_ptr + (j as u64) * 16 + 8).unwrap_or(0) as usize)
+                .sum();
+            // MSG_PEEK|MSG_TRUNC with a zero-length iov is how
+            // libmnl sizes its buffer: report the full message
+            // length without consuming it.
+            let peeked = if a2 & 0x2 != 0 {
+                vfs.netlink_peek(fd).map(|d| (d, None))
+            } else {
+                None
+            };
+            match peeked
+                .map(Ok)
+                .unwrap_or_else(|| vfs.socket_recv(fd, max_len, true))
+            {
+                Ok((data, src)) => {
+                    let mut at = 0usize;
+                    for j in 0..iov_len.min(64) {
+                        if at >= data.len() {
+                            break;
+                        }
+                        let base = mem.read_u64(iov_ptr + (j as u64) * 16).unwrap_or(0);
+                        let len = mem.read_u64(iov_ptr + (j as u64) * 16 + 8).unwrap_or(0) as usize;
+                        let n = len.min(data.len() - at);
+                        let _ = mem.write_bytes(base, &data[at..at + n]);
+                        at += n;
+                    }
+                    if let Some(addr) = src {
+                        let name_ptr = mem.read_u64(a1).unwrap_or(0);
+                        if name_ptr != 0 {
+                            let cap = mem.read_u32(a1 + 8).unwrap_or(16) as u64;
+                            let addr = vfs.source_for_domain(fd, addr);
+                            write_sockaddr(mem, name_ptr, a1 + 8, addr, cap);
+                        }
+                    }
+                    let _ = mem.write_u32(a1 + 48, 0); // msg_flags
+                    if a2 & 0x20 != 0 {
+                        data.len() as i64 // MSG_TRUNC: full length
+                    } else {
+                        at as i64
+                    }
+                }
+                Err(-11) => {
+                    if vfs.is_nonblock(fd) || a2 & 0x40 != 0 { -11 } else { WOULD_BLOCK }
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_SETSOCKOPT => {
+            if vfs.has_fd(a0 as i32) { 0 } else { EBADF }
+        }
+        SYS_GETSOCKOPT => {
+            // SO_ERROR (level 1, opt 4) must read 0 after a
+            // completed non-blocking connect or libuv fails the
+            // connection; SO_TYPE (opt 3) reports the socket kind.
+            if !vfs.has_fd(a0 as i32) {
+                EBADF
+            } else {
+                let val: u32 = if a1 == 1 && a2 == 3 {
+                    1 // SOCK_STREAM
+                } else {
+                    0
+                };
+                if a3 != 0 && a4 != 0 {
+                    let cap = mem.read_u32(a4).unwrap_or(4).min(4);
+                    let _ = mem.write_bytes(a3, &val.to_le_bytes()[..cap as usize]);
+                    let _ = mem.write_u32(a4, 4);
+                }
+                0
+            }
+        }
+        SYS_SHUTDOWN => {
+            if vfs.is_stream_pair(a0 as i32) {
+                vfs.stream_shutdown(a0 as i32, a1 as i32)
+            } else {
+                vfs.socket_shutdown(a0 as i32)
+            }
+        }
+        SYS_ACCEPT | SYS_ACCEPT4 => {
+            let fd = a0 as i32;
+            let mut flags = 0i32;
+            if nr == SYS_ACCEPT4 {
+                if a3 & 0x800 != 0 {
+                    flags |= 0x800;
+                }
+                if a3 & 0x80000 != 0 {
+                    flags |= 0x80000;
+                }
+            }
+            if vfs.is_unix_listener(fd) {
+                let r = vfs.unix_accept(fd, flags);
+                if r == -11 && !vfs.is_nonblock(fd) {
+                    WOULD_BLOCK
+                } else {
+                    r
+                }
+            } else {
+                match vfs.socket_accept(fd, flags) {
+                    Ok((new_fd, peer)) => {
+                        if a1 != 0 && a2 != 0 {
+                            if let Some(peer) = peer {
+                                let cap = mem.read_u32(a2).unwrap_or(16) as u64;
+                                write_sockaddr(mem, a1, a2, peer, cap);
+                            }
+                        }
+                        new_fd as i64
+                    }
+                    Err(-11) if !vfs.is_nonblock(fd) => WOULD_BLOCK,
+                    Err(e) => e,
+                }
+            }
+        }
         SYS_MKDIRAT => match mem.read_cstring(a1, 4096) {
             Ok(b) => {
                 let p = String::from_utf8_lossy(&b);
-                let host = vfs.resolve_at(a0 as i32, &p);
-                if std::fs::create_dir_all(&host).is_ok() { 0 } else { -2 }
+                let abs = vfs.guest_abs(a0 as i32, &p);
+                if let Some(r) = vfs.virtual_mkdir(&abs) {
+                    r
+                } else {
+                    let host = vfs.resolve_at(a0 as i32, &p);
+                    // mkdirat is not mkdir -p: EEXIST must surface.
+                    // create_dir_all reported success for dpkg's stale
+                    // tmp.ci, so it extracted the next package's
+                    // control files over the previous package's and
+                    // ran the wrong preinst.
+                    match std::fs::create_dir(&host) {
+                        Ok(()) => 0,
+                        Err(e) => -(e.raw_os_error().unwrap_or(2) as i64),
+                    }
+                }
             }
             Err(_) => EFAULT,
         },
@@ -629,6 +1328,16 @@ pub fn dispatch(
                 &String::from_utf8_lossy(&new),
                 a4 as i32,
             );
+            if std::env::var_os("AIXODIA_TRACE").is_some() {
+                eprintln!(
+                    "[linkat] olddir={} old={:?} newdir={} new={:?} flags={:#x} -> {r}",
+                    a0 as i32,
+                    String::from_utf8_lossy(&old),
+                    a2 as i32,
+                    String::from_utf8_lossy(&new),
+                    a4 as i32
+                );
+            }
             r
         }
         SYS_RENAMEAT | SYS_RENAMEAT2 => {
@@ -650,10 +1359,14 @@ pub fn dispatch(
         SYS_FTRUNCATE => vfs.ftruncate(a0 as i32, a1 as i64),
         SYS_TRUNCATE => match mem.read_cstring(a0, 4096) {
             Ok(b) => {
+                if vfs.is_virtual_path(-100, &String::from_utf8_lossy(&b)) {
+                    -30 // EROFS
+                } else {
                 let host = vfs.resolve_at(-100, &String::from_utf8_lossy(&b));
                 match std::fs::OpenOptions::new().write(true).open(&host) {
                     Ok(f) => if f.set_len(a1).is_ok() { 0 } else { -1 },
                     Err(_) => -2,
+                }
                 }
             }
             Err(_) => EFAULT,
@@ -735,12 +1448,49 @@ pub fn dispatch(
                         EBADF
                     }
                 }
-                0 => {
-                    // F_DUPFD
-                    let new = vfs.next_free_fd();
-                    vfs.dup3(fd, new)
+                0 | 1030 => {
+                    // F_DUPFD / F_DUPFD_CLOEXEC: lowest free fd at
+                    // or above the argument. Returning 0 for the
+                    // CLOEXEC form made rm -rf use fd 0 as its
+                    // directory fd and delete nothing.
+                    if !vfs.has_fd(fd) {
+                        EBADF
+                    } else {
+                        let new = vfs.next_free_fd_from(a2 as i32);
+                        let r = vfs.dup3(fd, new);
+                        if r >= 0 {
+                            vfs.set_cloexec(new, a1 as i32 == 1030);
+                        }
+                        r
+                    }
                 }
-                _ => 0,
+                5 | 36 => {
+                    // F_GETLK / F_OFD_GETLK: report unlocked.
+                    if vfs.has_fd(fd) {
+                        let _ = mem.write_u16(a2, 2); // F_UNLCK
+                        0
+                    } else {
+                        EBADF
+                    }
+                }
+                6 | 7 | 37 | 38 => {
+                    // F_SETLK(W) / F_OFD_SETLK(W): one cooperative
+                    // guest, locks always grant. dpkg's frontend
+                    // lock goes through here.
+                    if vfs.has_fd(fd) { 0 } else { EBADF }
+                }
+                1033 | 1034 => {
+                    // F_ADD_SEALS / F_GET_SEALS (memfd): no seals
+                    // are enforced; reporting none set is truthful.
+                    if vfs.has_fd(fd) { 0 } else { EBADF }
+                }
+                1031 => {
+                    if vfs.has_fd(fd) { 65536 } else { EBADF }
+                }
+                1032 => {
+                    if vfs.has_fd(fd) { 65536 } else { EBADF }
+                }
+                _ => -22, // EINVAL for unknown commands
             }
         }
         // faccessat2 adds a flags argument (AT_EACCESS/AT_SYMLINK_NOFOLLOW)
@@ -748,10 +1498,16 @@ pub fn dispatch(
         SYS_FACCESSAT | SYS_FACCESSAT2 => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                if vfs.resolve_at(a0 as i32, &path).exists() {
-                    0
-                } else {
-                    -2
+                match vfs.stat_at(a0 as i32, &path, true) {
+                    Ok(st) => {
+                        // W_OK against a file with no write bits (proc/sys)
+                        if a2 & 2 != 0 && st.mode & 0o222 == 0 {
+                            -13 // EACCES
+                        } else {
+                            0
+                        }
+                    }
+                    Err(e) => e,
                 }
             }
             Err(_) => EFAULT,
@@ -759,32 +1515,15 @@ pub fn dispatch(
         SYS_READLINKAT => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                if path == "/proc/self/exe" {
-                    let exe = b"/bin/sh";
-                    let n = exe.len().min(a3 as usize);
-                    let _ = mem.write_bytes(a2, &exe[..n]);
-                    n as i64
-                } else if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
-                    if let Ok(gfd) = rest.parse::<i32>() {
-                        use std::os::unix::io::AsRawFd;
-                        let link = match vfs.get_file_fd(gfd) {
-                            Some(hfd) => std::fs::read_link(format!("/proc/self/fd/{hfd}"))
-                                .map(|p| p.to_string_lossy().into_owned().into_bytes())
-                                .unwrap_or_default(),
-                            None => Vec::new(),
-                        };
-                        if link.is_empty() {
-                            -22
-                        } else {
-                            let n = link.len().min(a3 as usize);
-                            let _ = mem.write_bytes(a2, &link[..n]);
-                            n as i64
+                match vfs.readlink_at(a0 as i32, &path) {
+                    Ok(target) => {
+                        let n = target.len().min(a3 as usize);
+                        match mem.write_bytes(a2, &target.as_bytes()[..n]) {
+                            Ok(()) => n as i64,
+                            Err(_) => EFAULT,
                         }
-                    } else {
-                        -22
                     }
-                } else {
-                    -22
+                    Err(e) => e,
                 }
             }
             Err(_) => EFAULT,
@@ -796,38 +1535,42 @@ pub fn dispatch(
         SYS_STATX => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                let host = vfs.resolve_at(a0 as i32, &path);
-                match std::fs::metadata(&host) {
-                    Ok(m) => {
-                        use std::os::unix::fs::MetadataExt;
-                        let mut st = [0u8; 256];
-                        let mode: u16 = if m.is_dir() { 0o040755 } else { 0o100755 };
-                        st[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-                        st[4..8].copy_from_slice(&4096u32.to_le_bytes());
-                        st[16..20].copy_from_slice(&(m.nlink() as u32).to_le_bytes());
-                        st[20..24].copy_from_slice(&(m.uid()).to_le_bytes());
-                        st[24..28].copy_from_slice(&(m.gid()).to_le_bytes());
-                        st[28..30].copy_from_slice(&mode.to_le_bytes());
-                        st[32..40].copy_from_slice(&m.ino().to_le_bytes());
-                        st[40..48].copy_from_slice(&(m.len() as i64).to_le_bytes());
-                        st[48..56].copy_from_slice(&(m.blocks()).to_le_bytes());
-                        let times = [(64usize, m.atime(), m.atime_nsec()),
-                                     (96, m.ctime(), m.ctime_nsec()),
-                                     (112, m.mtime(), m.mtime_nsec())];
-                        for (off, sec, nsec) in times {
-                            st[off..off + 8].copy_from_slice(&sec.to_le_bytes());
-                            st[off + 8..off + 12]
-                                .copy_from_slice(&(nsec as u32).to_le_bytes());
+                // AT_SYMLINK_NOFOLLOW = 0x100, AT_EMPTY_PATH =
+                // 0x1000 in flags (a2); empty path + AT_EMPTY_PATH
+                // stats the fd itself (glibc fstat, rustc rlibs).
+                match if path.is_empty() && a2 & 0x1000 != 0 {
+                    vfs.stat_fd(a0 as i32)
+                } else {
+                    vfs.stat_at(a0 as i32, &path, a2 & 0x100 == 0)
+                } {
+                    Ok(st) => {
+                        let mut buf = [0u8; 256];
+                        buf[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                        buf[4..8].copy_from_slice(&4096u32.to_le_bytes());
+                        buf[16..20].copy_from_slice(&st.nlink.to_le_bytes());
+                        buf[20..24].copy_from_slice(&st.uid.to_le_bytes());
+                        buf[24..28].copy_from_slice(&st.gid.to_le_bytes());
+                        buf[28..30].copy_from_slice(&(st.mode as u16).to_le_bytes());
+                        buf[32..40].copy_from_slice(&st.ino.to_le_bytes());
+                        buf[40..48].copy_from_slice(&st.size.to_le_bytes());
+                        buf[48..56].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
+                        buf[64..72].copy_from_slice(&st.atime.to_le_bytes());
+                        buf[96..104].copy_from_slice(&st.ctime.to_le_bytes());
+                        buf[112..120].copy_from_slice(&st.mtime.to_le_bytes());
+                        let major = ((st.dev >> 8) & 0xfff) | ((st.dev >> 32) & !0xfff);
+                        let minor = (st.dev & 0xff) | ((st.dev >> 12) & !0xff);
+                        buf[136..140].copy_from_slice(&(major as u32).to_le_bytes());
+                        buf[140..144].copy_from_slice(&(minor as u32).to_le_bytes());
+                        let rmajor = ((st.rdev >> 8) & 0xfff) | ((st.rdev >> 32) & !0xfff);
+                        let rminor = (st.rdev & 0xff) | ((st.rdev >> 12) & !0xff);
+                        buf[128..132].copy_from_slice(&(rmajor as u32).to_le_bytes());
+                        buf[132..136].copy_from_slice(&(rminor as u32).to_le_bytes());
+                        match mem.write_bytes(a4, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
                         }
-                        let dev = m.dev();
-                        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-                        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-                        st[136..140].copy_from_slice(&(major as u32).to_le_bytes());
-                        st[140..144].copy_from_slice(&(minor as u32).to_le_bytes());
-                        let _ = mem.write_bytes(a4, &st);
-                        0
                     }
-                    Err(_) => -2,
+                    Err(e) => e,
                 }
             }
             Err(_) => EFAULT,
@@ -835,24 +1578,32 @@ pub fn dispatch(
         SYS_NEWFSTATAT => match mem.read_cstring(a1, 4096) {
             Ok(bytes) => {
                 let path = String::from_utf8_lossy(&bytes);
-                let host = vfs.resolve_at(a0 as i32, &path);
-                match std::fs::metadata(&host) {
-                    Ok(m) => {
-                        let mut st = [0u8; 128];
-                        let mode: u32 = if m.is_dir() { 0o040755 } else { 0o100755 };
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            st[0..8].copy_from_slice(&m.dev().to_le_bytes());
-                            st[8..16].copy_from_slice(&m.ino().to_le_bytes());
+                match if path.is_empty() && a3 & 0x1000 != 0 {
+                    vfs.stat_fd(a0 as i32)
+                } else {
+                    vfs.stat_at(a0 as i32, &path, a3 & 0x100 == 0)
+                } {
+                    Ok(st) => {
+                        let mut buf = [0u8; 128];
+                        buf[0..8].copy_from_slice(&st.dev.to_le_bytes());
+                        buf[8..16].copy_from_slice(&st.ino.to_le_bytes());
+                        buf[16..20].copy_from_slice(&st.mode.to_le_bytes());
+                        buf[20..24].copy_from_slice(&st.nlink.to_le_bytes());
+                        buf[24..28].copy_from_slice(&st.uid.to_le_bytes());
+                        buf[28..32].copy_from_slice(&st.gid.to_le_bytes());
+                        buf[32..40].copy_from_slice(&st.rdev.to_le_bytes());
+                        buf[48..56].copy_from_slice(&st.size.to_le_bytes());
+                        buf[56..60].copy_from_slice(&4096i32.to_le_bytes());
+                        buf[64..72].copy_from_slice(&((st.size + 511) / 512).to_le_bytes());
+                        buf[72..80].copy_from_slice(&st.atime.to_le_bytes());
+                        buf[88..96].copy_from_slice(&st.mtime.to_le_bytes());
+                        buf[104..112].copy_from_slice(&st.ctime.to_le_bytes());
+                        match mem.write_bytes(a2, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
                         }
-                        st[16..20].copy_from_slice(&mode.to_le_bytes());
-                        st[20..24].copy_from_slice(&1u32.to_le_bytes());
-                        st[48..56].copy_from_slice(&(m.len() as i64).to_le_bytes());
-                        st[56..60].copy_from_slice(&4096i32.to_le_bytes());
-                        let _ = mem.write_bytes(a2, &st);
-                        0
                     }
-                    Err(_) => -2,
+                    Err(e) => e,
                 }
             }
             Err(_) => EFAULT,
@@ -860,13 +1611,20 @@ pub fn dispatch(
         SYS_FSTAT => {
             let mut st = [0u8; 128];
             match vfs.fstat(a0 as i32) {
-                Some((mode, size, dev, ino)) => {
-                    st[0..8].copy_from_slice(&dev.to_le_bytes());
-                    st[8..16].copy_from_slice(&ino.to_le_bytes());
-                    st[16..20].copy_from_slice(&mode.to_le_bytes());
-                    st[20..24].copy_from_slice(&1u32.to_le_bytes());
-                    st[48..56].copy_from_slice(&size.to_le_bytes());
+                Some(s) => {
+                    st[0..8].copy_from_slice(&s.dev.to_le_bytes());
+                    st[8..16].copy_from_slice(&s.ino.to_le_bytes());
+                    st[16..20].copy_from_slice(&s.mode.to_le_bytes());
+                    st[20..24].copy_from_slice(&s.nlink.to_le_bytes());
+                    st[24..28].copy_from_slice(&s.uid.to_le_bytes());
+                    st[28..32].copy_from_slice(&s.gid.to_le_bytes());
+                    st[32..40].copy_from_slice(&s.rdev.to_le_bytes());
+                    st[48..56].copy_from_slice(&s.size.to_le_bytes());
                     st[56..60].copy_from_slice(&4096i32.to_le_bytes());
+                    st[64..72].copy_from_slice(&((s.size + 511) / 512).to_le_bytes());
+                    st[72..80].copy_from_slice(&s.atime.to_le_bytes());
+                    st[88..96].copy_from_slice(&s.mtime.to_le_bytes());
+                    st[104..112].copy_from_slice(&s.ctime.to_le_bytes());
                     let _ = mem.write_bytes(a1, &st);
                     0
                 }
@@ -874,11 +1632,46 @@ pub fn dispatch(
             }
         }
         SYS_CLOCK_GETTIME => {
+            #[repr(C)]
+            struct Timespec {
+                sec: i64,
+                nsec: i64,
+            }
+            extern "C" {
+                fn clock_gettime(clockid: i32, tp: *mut Timespec) -> i32;
+            }
+            let mut ts = Timespec { sec: 0, nsec: 0 };
+            if unsafe { clock_gettime(a0 as i32, &mut ts) } != 0 {
+                EINVAL
+            } else {
+                // Time namespace offsets apply to monotonic (1)
+                // and boottime (7) clocks.
+                let offset_ns = match a0 as i32 {
+                    1 => vfs.ns.time.monotonic_offset_ns.get(),
+                    7 => vfs.ns.time.boottime_offset_ns.get(),
+                    _ => 0,
+                };
+                if offset_ns != 0 {
+                    let total = ts.sec * 1_000_000_000 + ts.nsec + offset_ns;
+                    ts.sec = total.div_euclid(1_000_000_000);
+                    ts.nsec = total.rem_euclid(1_000_000_000);
+                }
+                if a1 != 0 {
+                    let _ = mem.write_u64(a1, ts.sec as u64);
+                    let _ = mem.write_u64(a1 + 8, ts.nsec as u64);
+                }
+                0
+            }
+        }
+        // gettimeofday: perl's debconf path calls it directly.
+        169 => {
             let d = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
-            let _ = mem.write_u64(a1, d.as_secs());
-            let _ = mem.write_u64(a1 + 8, d.subsec_nanos() as u64);
+            if a0 != 0 {
+                let _ = mem.write_u64(a0, d.as_secs());
+                let _ = mem.write_u64(a0 + 8, d.subsec_micros() as u64);
+            }
             0
         }
         SYS_RT_SIGACTION => {
@@ -901,6 +1694,15 @@ pub fn dispatch(
                     match mem.read_bytes(a1, 32) {
                         Ok(b) => {
                             let rd = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+                            if std::env::var_os("AIXODIA_TRACE").is_some() {
+                                eprintln!(
+                                    "[sigaction] sig={sig} handler={:#x} flags={:#x} restorer={:#x} mask={:#x}",
+                                    rd(0),
+                                    rd(8),
+                                    rd(16),
+                                    rd(24)
+                                );
+                            }
                             sigs.handlers.insert(
                                 sig,
                                 SigAction {
@@ -960,21 +1762,369 @@ pub fn dispatch(
             }
             0
         }
-        SYS_FUTEX => 0,
+        SYS_FUTEX => {
+            // WAIT/WAIT_BITSET: block (scheduler retries the syscall)
+            // while the word still holds the expected value; once a
+            // waker changes it, report EAGAIN so glibc rechecks its
+            // atomic. Returning 0 unconditionally made pthread mutex
+            // waits spin at full speed. WAKE reports one waiter.
+            let op = (a1 as u32) & 0x7F;
+            if std::env::var_os("AIXODIA_TRACE").is_some()
+                && (matches!(op, 1 | 10) || mem.read_u32(a0) != Ok(a2 as u32))
+            {
+                eprintln!("[futex] pid={pid} op={op} addr={a0:#x} val={} word={:?}", a2, mem.read_u32(a0));
+            }
+            match op {
+                0 | 9 => match mem.read_u32(a0) {
+                    Ok(v) if v == a2 as u32 => {
+                        // Timed wait: a3 is a timespec (relative
+                        // for WAIT, absolute monotonic for
+                        // WAIT_BITSET unless FUTEX_CLOCK_REALTIME).
+                        if a3 == 0 {
+                            sigs.futex_wait = None;
+                            WOULD_BLOCK
+                        } else {
+                            match mem.read_bytes(a3, 16) {
+                                Ok(b) => {
+                                    let sec = i64::from_le_bytes(
+                                        b[0..8].try_into().unwrap(),
+                                    );
+                                    let nsec = i64::from_le_bytes(
+                                        b[8..16].try_into().unwrap(),
+                                    );
+                                    let now = std::time::Instant::now();
+                                    let deadline = match sigs.futex_wait {
+                                        Some((addr, val, tptr, dl))
+                                            if addr == a0
+                                                && val == a2 as u32
+                                                && tptr == a3 =>
+                                        {
+                                            dl
+                                        }
+                                        _ => {
+                                            let dur = if op == 9 {
+                                                // Absolute: convert
+                                                // against host clocks.
+                                                let host = if a1 & 0x100 != 0 {
+                                                    std::time::SystemTime::now()
+                                                        .duration_since(
+                                                            std::time::UNIX_EPOCH,
+                                                        )
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    // Monotonic epoch is
+                                                    // process start here;
+                                                    // Go uses relative
+                                                    // WAIT, so treat the
+                                                    // value as duration
+                                                    // from boot approx.
+                                                    std::time::Duration::ZERO
+                                                };
+                                                let target =
+                                                    std::time::Duration::new(
+                                                        sec.max(0) as u64,
+                                                        nsec.clamp(0, 999_999_999)
+                                                            as u32,
+                                                    );
+                                                target.saturating_sub(host)
+                                            } else {
+                                                std::time::Duration::new(
+                                                    sec.max(0) as u64,
+                                                    nsec.clamp(0, 999_999_999)
+                                                        as u32,
+                                                )
+                                            };
+                                            let dl = now + dur;
+                                            sigs.futex_wait =
+                                                Some((a0, a2 as u32, a3, dl));
+                                            dl
+                                        }
+                                    };
+                                    if now >= deadline {
+                                        sigs.futex_wait = None;
+                                        -110 // ETIMEDOUT
+                                    } else {
+                                        WOULD_BLOCK
+                                    }
+                                }
+                                Err(_) => EFAULT,
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        sigs.futex_wait = None;
+                        -11 // EAGAIN
+                    }
+                    Err(_) => EFAULT,
+                },
+                1 | 10 => 1,
+                _ => 0,
+            }
+        }
         // aarch64 numbers used by glibc startup and apt/sq: registration of
-        // rseq/robust-list and sigaltstack are advisory in this runtime.
-        99 | 132 | 167 => 0,
+        // set_robust_list registration is advisory in this runtime.
+        99 => 0,
+        // prctl(option, arg2..): the options container runtimes
+        // actually use, with real state; unknown options EINVAL
+        // rather than fake success.
+        167 => {
+            const PR_SET_PDEATHSIG: u64 = 1;
+            const PR_GET_PDEATHSIG: u64 = 2;
+            const PR_GET_DUMPABLE: u64 = 3;
+            const PR_SET_DUMPABLE: u64 = 4;
+            const PR_SET_NAME: u64 = 15;
+            const PR_GET_NAME: u64 = 16;
+            const PR_GET_KEEPCAPS: u64 = 7;
+            const PR_SET_KEEPCAPS: u64 = 8;
+            const PR_CAPBSET_READ: u64 = 23;
+            const PR_CAPBSET_DROP: u64 = 24;
+            const PR_SET_SECUREBITS: u64 = 27;
+            const PR_GET_SECUREBITS: u64 = 28;
+            const PR_SET_NO_NEW_PRIVS: u64 = 38;
+            const PR_GET_NO_NEW_PRIVS: u64 = 39;
+            const PR_CAP_AMBIENT: u64 = 47;
+            match a0 {
+                PR_SET_PDEATHSIG => {
+                    if a1 > 64 {
+                        EINVAL
+                    } else {
+                        sigs.pdeathsig = a1 as i32;
+                        0
+                    }
+                }
+                PR_GET_PDEATHSIG => {
+                    let _ = mem.write_u32(a1, sigs.pdeathsig as u32);
+                    0
+                }
+                PR_GET_DUMPABLE => sigs.dumpable as i64,
+                PR_SET_DUMPABLE => {
+                    if a1 > 2 {
+                        EINVAL
+                    } else {
+                        sigs.dumpable = a1 != 0;
+                        0
+                    }
+                }
+                PR_SET_NAME => match mem.read_cstring(a1, 16) {
+                    Ok(b) => {
+                        sigs.comm_name = String::from_utf8_lossy(&b).into_owned();
+                        0
+                    }
+                    Err(_) => EFAULT,
+                },
+                PR_GET_NAME => {
+                    let mut buf = [0u8; 16];
+                    let b = sigs.comm_name.as_bytes();
+                    buf[..b.len().min(15)].copy_from_slice(&b[..b.len().min(15)]);
+                    match mem.write_bytes(a1, &buf) {
+                        Ok(()) => 0,
+                        Err(_) => EFAULT,
+                    }
+                }
+                PR_GET_KEEPCAPS => sigs.keep_caps as i64,
+                PR_SET_KEEPCAPS => {
+                    if a1 > 1 {
+                        EINVAL
+                    } else {
+                        sigs.keep_caps = a1 != 0;
+                        0
+                    }
+                }
+                PR_CAPBSET_READ => {
+                    if a1 > 40 {
+                        EINVAL
+                    } else {
+                        (sigs.cap_bnd >> a1 & 1) as i64
+                    }
+                }
+                PR_CAPBSET_DROP => {
+                    if a1 > 40 {
+                        EINVAL
+                    } else if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN)
+                        && sigs.cap_bnd & (1u64 << a1) != 0
+                    {
+                        EPERM
+                    } else {
+                        sigs.cap_bnd &= !(1u64 << a1);
+                        sigs.cap_amb &= !(1u64 << a1);
+                        0
+                    }
+                }
+                PR_GET_SECUREBITS => sigs.securebits as i64,
+                PR_SET_SECUREBITS => {
+                    sigs.securebits = a1 & 0xff;
+                    0
+                }
+                PR_SET_NO_NEW_PRIVS => {
+                    if a1 != 1 {
+                        EINVAL
+                    } else {
+                        sigs.no_new_privs = true;
+                        0
+                    }
+                }
+                PR_GET_NO_NEW_PRIVS => sigs.no_new_privs as i64,
+                PR_CAP_AMBIENT => {
+                    // arg2: 0=is_set,1=raise,2=lower,3=clear_all
+                    match a1 {
+                        0 => {
+                            if a2 > 40 {
+                                EINVAL
+                            } else {
+                                (sigs.cap_amb >> a2 & 1) as i64
+                            }
+                        }
+                        1 => {
+                            // Raise requires the cap in both
+                            // permitted and inheritable.
+                            if a2 > 40
+                                || sigs.cap_prm & (1u64 << a2) == 0
+                                || sigs.cap_inh & (1u64 << a2) == 0
+                            {
+                                EPERM
+                            } else {
+                                sigs.cap_amb |= 1u64 << a2;
+                                0
+                            }
+                        }
+                        2 => {
+                            if a2 > 40 {
+                                EINVAL
+                            } else {
+                                sigs.cap_amb &= !(1u64 << a2);
+                                0
+                            }
+                        }
+                        3 => {
+                            sigs.cap_amb = 0;
+                            0
+                        }
+                        _ => EINVAL,
+                    }
+                }
+                // PR_SET_SECCOMP(22)/PR_GET_SECCOMP(21): seccomp
+                // is not implemented; say so honestly.
+                21 => 0,
+                22 => ENOSYS,
+                _ => EINVAL,
+            }
+        }
+        // sigaltstack(ss, oldss): stack_t is {ss_sp, ss_flags,
+        // ss_size} with ss_flags at offset 8 (i32) and ss_size
+        // at offset 16.
+        132 => {
+            const SS_ONSTACK: i32 = 1;
+            const SS_DISABLE: i32 = 2;
+            if a1 != 0 {
+                let (sp, flags, size) = match sigs.altstack {
+                    Some((base, size)) => (
+                        base,
+                        if sigs.on_altstack { SS_ONSTACK } else { 0 },
+                        size,
+                    ),
+                    None => (0, SS_DISABLE, 0),
+                };
+                let mut buf = [0u8; 24];
+                buf[0..8].copy_from_slice(&sp.to_le_bytes());
+                buf[8..12].copy_from_slice(&flags.to_le_bytes());
+                buf[16..24].copy_from_slice(&size.to_le_bytes());
+                if mem.write_bytes(a1, &buf).is_err() {
+                    return SysOutcome::Continue(EFAULT);
+                }
+            }
+            if a0 != 0 {
+                if sigs.on_altstack {
+                    -1 // EPERM: cannot change it while in use
+                } else {
+                    match mem.read_bytes(a0, 24) {
+                        Ok(b) => {
+                            let sp = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                            let flags =
+                                i32::from_le_bytes(b[8..12].try_into().unwrap());
+                            let size =
+                                u64::from_le_bytes(b[16..24].try_into().unwrap());
+                            if flags & SS_DISABLE != 0 {
+                                sigs.altstack = None;
+                                0
+                            } else if size < 2048 {
+                                -12 // ENOMEM: below MINSIGSTKSZ
+                            } else {
+                                sigs.altstack = Some((sp, size));
+                                0
+                            }
+                        }
+                        Err(_) => EFAULT,
+                    }
+                }
+            } else {
+                0
+            }
+        }
         SYS_RSEQ => 0,
         43 | 44 => {
-            // statfs/fstatfs: report a generic filesystem so tools that probe
-            // free space do not abort with ENOSYS.
+            // statfs(path, buf) / fstatfs(fd, buf): real f_type magic
+            // per mount (proc 0x9fa0, sysfs 0x62656572, tmpfs
+            // 0x1021994) so tools probing the fs type get truth.
+            let guest = if nr == 43 {
+                mem.read_cstring(a0, 4096)
+                    .map(|b| vfs.guest_abs(-100, &String::from_utf8_lossy(&b)))
+                    .unwrap_or_else(|_| "/".to_string())
+            } else {
+                "/".to_string()
+            };
+            let (magic, bsize, blocks, bfree) = vfs.statfs_guest(&guest);
             if a1 != 0 {
-                let _ = mem.write_bytes(a1, &[0u8; 120]);
+                let mut buf = [0u8; 120];
+                let put = |buf: &mut [u8; 120], off: usize, v: u64| {
+                    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                };
+                put(&mut buf, 0, magic);
+                put(&mut buf, 8, bsize);
+                put(&mut buf, 16, blocks);
+                put(&mut buf, 24, bfree);
+                put(&mut buf, 32, bfree);
+                put(&mut buf, 40, 1_048_576);
+                put(&mut buf, 48, 1_048_576);
+                put(&mut buf, 64, 255);
+                put(&mut buf, 72, bsize);
+                match mem.write_bytes(a1, &buf) {
+                    Ok(()) => 0,
+                    Err(_) => EFAULT,
+                }
+            } else {
+                EFAULT
             }
-            0
         }
         SYS_IOCTL => {
-            if !vfs.is_tty(a0 as i32) {
+            // FIONBIO / FIOCLEX / FIONCLEX apply to any fd;
+            // python's socket.setblocking() goes through FIONBIO
+            // on its asyncio self-pipe socketpair.
+            if matches!(a1, 0x5421 | 0x5451 | 0x5450) {
+                if !vfs.has_fd(a0 as i32) {
+                    EBADF
+                } else if a1 == 0x5421 {
+                    match mem.read_u32(a2) {
+                        Ok(v) => {
+                            vfs.set_nonblock(a0 as i32, v != 0);
+                            0
+                        }
+                        Err(_) => EFAULT,
+                    }
+                } else {
+                    vfs.set_cloexec(a0 as i32, a1 == 0x5451);
+                    0
+                }
+            } else if a1 == FIONREAD && !vfs.is_tty(a0 as i32) {
+                if !vfs.has_fd(a0 as i32) {
+                    EBADF
+                } else {
+                    let n = vfs.fd_readable_bytes(a0 as i32);
+                    match mem.write_bytes(a2, &n.to_le_bytes()) {
+                        Ok(()) => 0,
+                        Err(_) => EFAULT,
+                    }
+                }
+            } else if !vfs.is_tty(a0 as i32) {
                 ENOTTY
             } else {
                 match a1 {
@@ -1035,43 +2185,147 @@ pub fn dispatch(
                             Err(_) => EFAULT,
                         }
                     }
+                    // TIOCGPTN: pty index of a master fd, so the
+                    // caller can open /dev/pts/<n>. TIOCSPTLCK
+                    // (unlockpt) is a no-op: slaves are never locked.
+                    0x8004_5430 => match vfs.pty_id(a0 as i32) {
+                        Some(id) => match mem.write_bytes(a2, &id.to_le_bytes()) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        },
+                        None => ENOTTY,
+                    },
+                    0x4004_5431 => 0,
                     _ => 0,
                 }
             }
         }
         SYS_BRK => mem.brk(a0) as i64,
         SYS_MMAP => {
+            const MAP_SHARED: u64 = 0x01;
             const MAP_FIXED: u64 = 0x10;
             const MAP_ANONYMOUS: u64 = 0x20;
+            const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
             let prot = Prot::from_linux(a2);
             if a3 & MAP_ANONYMOUS == 0 && (a4 as i64) >= 0 {
                 // File-backed: the dynamic loader maps ELF segments this way
                 // and expects the file's bytes, not zero pages.
-                match vfs.read_at(a4 as i32, a5, a1 as usize) {
-                    Ok(mut data) => {
-                        let addr = if a3 & MAP_FIXED != 0 || a0 != 0 {
+                // Real files load straight into the region
+                // (write_from_file); virtual fds keep the copy path.
+                let host_file = vfs.clone_file_handle(a4 as i32);
+                let data = if host_file.is_some() {
+                    Ok(Vec::new())
+                } else {
+                    vfs.read_at(a4 as i32, a5, a1 as usize)
+                };
+                match data {
+                    Ok(data) => {
+                        let addr = if a3 & MAP_FIXED != 0 {
+                            // Replacing a range flushes and drops
+                            // any shared mapping it held.
+                            mem.remove_shared(a0, a1);
                             mem.map_fixed(a0, a1, prot);
-                            a0
+                            Some(a0)
+                        } else if a0 != 0 {
+                            match mem.map_hint(a0, a1, prot) {
+                                Some(addr) => Some(addr),
+                                None if a3 & MAP_FIXED_NOREPLACE != 0 => None,
+                                None => Some(mem.map_anon(a1, prot)),
+                            }
                         } else {
-                            mem.map_anon(a1, prot)
+                            Some(mem.map_anon(a1, prot))
                         };
-                        data.resize(a1 as usize, 0);
-                        match mem.write_bytes(addr, &data) {
-                            Ok(()) => addr as i64,
-                            Err(_) => EFAULT,
+                        // No resize to a1: bytes past the file
+                        // data are the mapping's zero tail (fresh
+                        // or in-place-zeroed by map_fixed), and
+                        // zero-filling 1.7 MB to copy over it was
+                        // per-spawn waste.
+                        match addr {
+                            None => -17, // EEXIST (MAP_FIXED_NOREPLACE)
+                            Some(addr) => match match &host_file {
+                                Some(file) => mem
+                                    .write_from_file(addr, file, a5, a1 as usize)
+                                    .map(|_| ()),
+                                None => mem.write_bytes(addr, &data),
+                            } {
+                            Ok(()) => {
+                                // MAP_SHARED writes must reach the
+                                // file (apt's pkgcache): register
+                                // the mapping for write-back on
+                                // msync/munmap/exit. MAP_PRIVATE
+                                // (ELF segments) stays a snapshot.
+                                if a3 & MAP_SHARED != 0 && prot.write {
+                                    if let Some(file) = vfs.clone_file_handle(a4 as i32) {
+                                        mem.add_shared(addr, a1, file, a5);
+                                    }
+                                }
+                                addr as i64
+                                }
+                                Err(_) => EFAULT,
+                            },
                         }
                     }
                     Err(e) => e,
                 }
             } else if a0 != 0 && a3 & MAP_FIXED != 0 {
+                mem.remove_shared(a0, a1);
                 mem.map_fixed(a0, a1, prot);
                 a0 as i64
+            } else if a0 != 0 {
+                // Address hint without MAP_FIXED: honour it when
+                // free. Go's arena allocator probes hints and
+                // munmaps any other result, so ignoring the hint
+                // made it probe the whole address space.
+                match mem.map_hint(a0, a1, prot) {
+                    Some(addr) => addr as i64,
+                    None if a3 & MAP_FIXED_NOREPLACE != 0 => -17, // EEXIST
+                    None => mem.map_anon(a1, prot) as i64,
+                }
             } else {
                 mem.map_anon(a1, prot) as i64
             }
         }
         SYS_MUNMAP => {
+            // Unmapping a shared file mapping writes it back.
+            mem.remove_shared(a0, a1);
             mem.unmap(a0, a1);
+            0
+        }
+        // mremap(old, old_size, new_size, flags): apt grows its
+        // Dynamic MMap package cache this way; ENOSYS here surfaced
+        // as "Dynamic MMap ran out of room" at 61% of the list parse.
+        // The region model has no in-place growth guarantee, so move:
+        // copy the surviving bytes to a fresh mapping and drop the old.
+        216 => {
+            let (old_addr, old_size, new_size) = (a0, a1, a2);
+            if new_size <= old_size {
+                old_addr as i64
+            } else {
+                match mem.read_bytes(old_addr, old_size as usize) {
+                    Ok(data) => {
+                        let addr = mem.map_anon(new_size, Prot::RW);
+                        if mem.write_bytes(addr, &data).is_err() {
+                            EFAULT
+                        } else {
+                            // A shared file mapping follows the
+                            // move (apt grows pkgcache.bin this
+                            // way); flush happens at the new home.
+                            mem.remap_shared(old_addr, addr, new_size);
+                            mem.unmap(old_addr, old_size);
+                            addr as i64
+                        }
+                    }
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        // msync: write MAP_SHARED file mappings back to disk.
+        // This used to be a no-op because file mappings were
+        // snapshots, which silently discarded apt's pkgcache:
+        // every apt invocation then re-parsed the full Packages
+        // index (apt-cache policy alone exceeded 900s).
+        227 => {
+            mem.flush_shared(a0, a1);
             0
         }
         // grep probes its heap with mincore to see which pages are resident
@@ -1106,113 +2360,366 @@ pub fn dispatch(
             mem.protect(a0, a1, Prot::from_linux(a2));
             0
         }
-        SYS_SET_TID_ADDRESS => 1,
+        SYS_SET_TID_ADDRESS => tid as i64,
         SYS_KILL => {
-            let pid = a0 as i32;
+            let target = a0 as i32;
             let sig = a1 as i32;
             if sig == 0 {
-                if pid == 0 || pid == 1 || pid == -1 {
+                if target == 0 || target == pid || target == -1 {
                     0
                 } else {
                     -3
                 }
             } else if !(1..=64).contains(&sig) {
                 EINVAL
-            } else if pid == 0 || pid == 1 || pid == -1 || pid < 0 {
+            } else if target == 0 || target == pid || target == -1 || target < 0 {
                 // This process is the terminal's only process group, so
-                // process-group and self kills both land here.
+                // process-group and self kills both land here. Kills of
+                // a child are intercepted by the process loop, which
+                // owns the process table.
                 vfs.pending_signals.push_back(sig);
                 0
             } else {
                 -3 // ESRCH: no such guest pid
             }
         }
-        SYS_GETPGRP => vfs.tty.fg_pgrp as i64,
+        // 154 is setpgid on aarch64 (getpgrp is a glibc wrapper over
+        // getpgid(0)); answering it with the pgrp made setsid-style
+        // session setup in apt/dpkg fail with ENOSYS-adjacent errors.
+        SYS_SETPGID => 0,
+        // setsid/getsid: one session, led by the terminal process.
+        157 => pid as i64,
+        156 => pid as i64,
         SYS_GETPGID => match a0 as i32 {
-            0 | 1 => vfs.tty.fg_pgrp as i64,
+            0 => vfs.tty.fg_pgrp as i64,
+            p if p == pid => vfs.tty.fg_pgrp as i64,
             _ => -3,
         },
-        SYS_GETPID | SYS_GETTID => 1,
-        SYS_GETUID => sigs.uid as i64,
-        SYS_GETEUID => sigs.euid as i64,
-        SYS_GETGID => sigs.gid as i64,
-        SYS_GETEGID => sigs.egid as i64,
-        // apt drops its method child to _apt (42:65534) and verifies the
-        // switch by reading the ids back, so track them instead of
-        // pretending every set succeeded while still reporting root.
+        // Every process reporting pid 1 breaks temp-name uniqueness,
+        // lock files and method bookkeeping in apt/dpkg children.
+        SYS_GETPID => pid as i64,
+        SYS_GETTID => tid as i64,
+        // sched_getaffinity: one CPU. Returning ENOSYS left glibc's
+        // thread sizing to guess from a zeroed mask.
+        123 => {
+            // Kernel returns the size of the mask it wrote (one
+            // 64-bit word for one CPU), not the buffer size:
+            // returning 128 made glibc count uninitialised bytes
+            // beyond the mask as extra CPUs.
+            let size = (a1 as usize).min(8);
+            let mut mask = vec![0u8; size];
+            if !mask.is_empty() {
+                mask[0] = 1;
+            }
+            match mem.write_bytes(a2, &mask) {
+                Ok(()) => size as i64,
+                Err(_) => EFAULT,
+            }
+        }
+        // sysinfo: uptime and a plausible memory size; glibc and
+        // liblzma size thread pools from it.
+        179 => {
+            let mut st = [0u8; 112];
+            let uptime = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            st[0..8].copy_from_slice(&uptime.to_le_bytes());
+            // totalram/freeram/sharedram/bufferram at 32..64, mem_unit at 104
+            st[32..40].copy_from_slice(&(4u64 << 30).to_le_bytes());
+            st[40..48].copy_from_slice(&(2u64 << 30).to_le_bytes());
+            st[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
+            st[104..108].copy_from_slice(&1u32.to_le_bytes());
+            match mem.write_bytes(a0, &st) {
+                Ok(()) => 0,
+                Err(_) => EFAULT,
+            }
+        }
+        SYS_GETUID => vfs.ns.user.uid_out(sigs.uid) as i64,
+        SYS_GETEUID => vfs.ns.user.uid_out(sigs.euid) as i64,
+        SYS_GETGID => vfs.ns.user.gid_out(sigs.gid) as i64,
+        SYS_GETEGID => vfs.ns.user.gid_out(sigs.egid) as i64,
+        // Credential changes follow Linux rules in the caller's
+        // user namespace: ids are given in namespace numbering and
+        // must be mapped; CAP_SETUID/CAP_SETGID (effective, in this
+        // namespace) allows arbitrary changes, otherwise only
+        // ruid/euid/suid (resp. gid) values may be selected.
+        // apt drops its method child to _apt and verifies by
+        // reading ids back, so they must be tracked truthfully.
         SYS_SETUID => {
-            sigs.uid = a0 as u32;
-            sigs.euid = a0 as u32;
-            0
+            match vfs.ns.user.uid_in(a0 as u32) {
+                None => EINVAL,
+                Some(kuid) => {
+                    if sigs.has_cap(crate::namespace::CAP_SETUID) {
+                        sigs.uid = kuid;
+                        sigs.euid = kuid;
+                        sigs.suid = kuid;
+                        sigs.fsuid = kuid;
+                        sigs.caps_after_setuid(a0 as u32);
+                        0
+                    } else if kuid == sigs.uid || kuid == sigs.euid || kuid == sigs.suid {
+                        sigs.euid = kuid;
+                        sigs.fsuid = kuid;
+                        sigs.caps_after_setuid(a0 as u32);
+                        0
+                    } else {
+                        EPERM
+                    }
+                }
+            }
         }
         SYS_SETGID => {
-            sigs.gid = a0 as u32;
-            sigs.egid = a0 as u32;
-            0
+            match vfs.ns.user.gid_in(a0 as u32) {
+                None => EINVAL,
+                Some(kgid) => {
+                    if sigs.has_cap(crate::namespace::CAP_SETGID) {
+                        sigs.gid = kgid;
+                        sigs.egid = kgid;
+                        sigs.sgid = kgid;
+                        sigs.fsgid = kgid;
+                        0
+                    } else if kgid == sigs.gid || kgid == sigs.egid || kgid == sigs.sgid {
+                        sigs.egid = kgid;
+                        sigs.fsgid = kgid;
+                        0
+                    } else {
+                        EPERM
+                    }
+                }
+            }
         }
         SYS_SETREUID => {
-            if a0 as i32 != -1 {
-                sigs.uid = a0 as u32;
+            let r = if a0 as i32 == -1 { None } else { vfs.ns.user.uid_in(a0 as u32) };
+            let e = if a1 as i32 == -1 { None } else { vfs.ns.user.uid_in(a1 as u32) };
+            if (a0 as i32 != -1 && r.is_none()) || (a1 as i32 != -1 && e.is_none()) {
+                EINVAL
+            } else if sigs.has_cap(crate::namespace::CAP_SETUID)
+                || r.is_none_or(|k| k == sigs.uid || k == sigs.euid)
+                    && e.is_none_or(|k| k == sigs.uid || k == sigs.euid || k == sigs.suid)
+            {
+                if let Some(k) = r {
+                    sigs.uid = k;
+                }
+                if let Some(k) = e {
+                    sigs.euid = k;
+                    sigs.fsuid = k;
+                    // setreuid also sets suid when ruid changes or
+                    // euid is set to something other than old ruid.
+                    sigs.suid = k;
+                }
+                0
+            } else {
+                EPERM
             }
-            if a1 as i32 != -1 {
-                sigs.euid = a1 as u32;
-            }
-            0
         }
         SYS_SETREGID => {
-            if a0 as i32 != -1 {
-                sigs.gid = a0 as u32;
+            let r = if a0 as i32 == -1 { None } else { vfs.ns.user.gid_in(a0 as u32) };
+            let e = if a1 as i32 == -1 { None } else { vfs.ns.user.gid_in(a1 as u32) };
+            if (a0 as i32 != -1 && r.is_none()) || (a1 as i32 != -1 && e.is_none()) {
+                EINVAL
+            } else if sigs.has_cap(crate::namespace::CAP_SETGID)
+                || r.is_none_or(|k| k == sigs.gid || k == sigs.egid)
+                    && e.is_none_or(|k| k == sigs.gid || k == sigs.egid || k == sigs.sgid)
+            {
+                if let Some(k) = r {
+                    sigs.gid = k;
+                }
+                if let Some(k) = e {
+                    sigs.egid = k;
+                    sigs.fsgid = k;
+                    sigs.sgid = k;
+                }
+                0
+            } else {
+                EPERM
             }
-            if a1 as i32 != -1 {
-                sigs.egid = a1 as u32;
-            }
-            0
         }
         147 => {
-            // setresuid(ruid, euid, suid), -1 leaves a field alone
-            if a0 as i32 != -1 {
-                sigs.uid = a0 as u32;
+            // setresuid(ruid, euid, suid), -1 leaves a field alone.
+            let conv = |v: u64| -> Option<Option<u32>> {
+                if v as i32 == -1 {
+                    Some(None)
+                } else {
+                    vfs.ns.user.uid_in(v as u32).map(Some)
+                }
+            };
+            match (conv(a0), conv(a1), conv(a2)) {
+                (Some(r), Some(e), Some(su)) => {
+                    let allowed = sigs.has_cap(crate::namespace::CAP_SETUID)
+                        || [r, e, su].iter().all(|v| {
+                            v.is_none_or(|k| k == sigs.uid || k == sigs.euid || k == sigs.suid)
+                        });
+                    if !allowed {
+                        EPERM
+                    } else {
+                        if let Some(k) = r {
+                            sigs.uid = k;
+                        }
+                        if let Some(k) = e {
+                            sigs.euid = k;
+                            sigs.fsuid = k;
+                        }
+                        if let Some(k) = su {
+                            sigs.suid = k;
+                        }
+                        0
+                    }
+                }
+                _ => EINVAL,
             }
-            if a1 as i32 != -1 {
-                sigs.euid = a1 as u32;
-            }
-            0
         }
         149 => {
-            // setresgid
+            // setresgid(rgid, egid, sgid)
+            let conv = |v: u64| -> Option<Option<u32>> {
+                if v as i32 == -1 {
+                    Some(None)
+                } else {
+                    vfs.ns.user.gid_in(v as u32).map(Some)
+                }
+            };
+            match (conv(a0), conv(a1), conv(a2)) {
+                (Some(r), Some(e), Some(sg)) => {
+                    let allowed = sigs.has_cap(crate::namespace::CAP_SETGID)
+                        || [r, e, sg].iter().all(|v| {
+                            v.is_none_or(|k| k == sigs.gid || k == sigs.egid || k == sigs.sgid)
+                        });
+                    if !allowed {
+                        EPERM
+                    } else {
+                        if let Some(k) = r {
+                            sigs.gid = k;
+                        }
+                        if let Some(k) = e {
+                            sigs.egid = k;
+                            sigs.fsgid = k;
+                        }
+                        if let Some(k) = sg {
+                            sigs.sgid = k;
+                        }
+                        0
+                    }
+                }
+                _ => EINVAL,
+            }
+        }
+        SYS_SETFSUID => {
+            // Returns the previous fsuid (in namespace numbering).
+            let old = vfs.ns.user.uid_out(sigs.fsuid) as i64;
             if a0 as i32 != -1 {
-                sigs.gid = a0 as u32;
+                if let Some(k) = vfs.ns.user.uid_in(a0 as u32) {
+                    if sigs.has_cap(crate::namespace::CAP_SETUID)
+                        || k == sigs.uid
+                        || k == sigs.euid
+                        || k == sigs.suid
+                        || k == sigs.fsuid
+                    {
+                        sigs.fsuid = k;
+                    }
+                }
             }
-            if a1 as i32 != -1 {
-                sigs.egid = a1 as u32;
-            }
-            0
+            old
         }
-        SYS_SETFSUID | SYS_SETFSGID => 0,
+        SYS_SETFSGID => {
+            let old = vfs.ns.user.gid_out(sigs.fsgid) as i64;
+            if a0 as i32 != -1 {
+                if let Some(k) = vfs.ns.user.gid_in(a0 as u32) {
+                    if sigs.has_cap(crate::namespace::CAP_SETGID)
+                        || k == sigs.gid
+                        || k == sigs.egid
+                        || k == sigs.sgid
+                        || k == sigs.fsgid
+                    {
+                        sigs.fsgid = k;
+                    }
+                }
+            }
+            old
+        }
         SYS_GETGROUPS => {
-            // If the caller supplied a buffer, return no supplementary groups.
-            if a1 != 0 && a0 != 0 {
-                // nothing to write: return 0 groups
+            let size = a0 as usize;
+            if size == 0 {
+                sigs.groups.len() as i64
+            } else if size < sigs.groups.len() {
+                EINVAL
+            } else {
+                let mut ok = true;
+                for (i, g) in sigs.groups.iter().enumerate() {
+                    let v = vfs.ns.user.gid_out(*g);
+                    if mem.write_u32(a1 + (i as u64) * 4, v).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    sigs.groups.len() as i64
+                } else {
+                    EFAULT
+                }
             }
-            0
         }
-        SYS_SETGROUPS => 0,
+        SYS_SETGROUPS => {
+            let size = a0 as usize;
+            if size > 65536 {
+                EINVAL
+            } else if !sigs.has_cap(crate::namespace::CAP_SETGID)
+                || !vfs.ns.user.setgroups_allow()
+            {
+                // Also denied after setgroups=deny, which is the
+                // point of the bwrap gid_map dance.
+                EPERM
+            } else {
+                let mut groups = Vec::new();
+                let mut err = 0i64;
+                for i in 0..size {
+                    match mem.read_u32(a1 + (i as u64) * 4) {
+                        Ok(g) => match vfs.ns.user.gid_in(g) {
+                            Some(kg) => groups.push(kg),
+                            None => {
+                                err = EINVAL;
+                                break;
+                            }
+                        },
+                        Err(_) => {
+                            err = EFAULT;
+                            break;
+                        }
+                    }
+                }
+                if err != 0 {
+                    err
+                } else {
+                    sigs.groups = groups;
+                    0
+                }
+            }
+        }
         SYS_GETRESUID => {
-            let _ = mem.write_bytes(a0, &sigs.uid.to_le_bytes());
-            let _ = mem.write_bytes(a1, &sigs.euid.to_le_bytes());
-            let _ = mem.write_bytes(a2, &sigs.uid.to_le_bytes());
+            let _ = mem.write_u32(a0, vfs.ns.user.uid_out(sigs.uid));
+            let _ = mem.write_u32(a1, vfs.ns.user.uid_out(sigs.euid));
+            let _ = mem.write_u32(a2, vfs.ns.user.uid_out(sigs.suid));
             0
         }
         SYS_GETRESGID => {
-            let _ = mem.write_bytes(a0, &sigs.gid.to_le_bytes());
-            let _ = mem.write_bytes(a1, &sigs.egid.to_le_bytes());
-            let _ = mem.write_bytes(a2, &sigs.gid.to_le_bytes());
+            let _ = mem.write_u32(a0, vfs.ns.user.gid_out(sigs.gid));
+            let _ = mem.write_u32(a1, vfs.ns.user.gid_out(sigs.egid));
+            let _ = mem.write_u32(a2, vfs.ns.user.gid_out(sigs.sgid));
             0
         }
         SYS_UMASK => 0o022,
+        // fsync/fdatasync/sync/syncfs: host writes are already
+        // visible to every guest process; durability is the host
+        // filesystem's business. ENOSYS here aborted dpkg with
+        // "unable to sync new file '/var/lib/dpkg/status-new'".
+        81 | 82 | 83 | 267 => 0,
+        // flock: single guest, locks always succeed.
+        32 => 0,
+        // sched_yield: cooperative scheduler, nothing to yield to
+        // inside one slice. nanosleep/clock_nanosleep (101/115)
+        // are intercepted by the process loop, which really waits.
+        124 => 0,
         SYS_UNAME => {
             write_uts_field(mem, a0, 0, "Linux");
-            write_uts_field(mem, a0, 65, "aixodia");
+            write_uts_field(mem, a0, 65, &vfs.hostname());
             write_uts_field(mem, a0, 130, "6.1.0-aixodia");
             write_uts_field(mem, a0, 195, "#1 SMP PREEMPT");
             write_uts_field(mem, a0, 260, "aarch64");
@@ -1232,6 +2739,545 @@ pub fn dispatch(
                 Err(_) => EFAULT,
             }
         }
+        // mount(source, target, fstype, flags, data) = 40,
+        // umount2(target, flags) = 39. Backed by the mount table in
+        // procfs.rs; unsupported fstypes answer ENODEV there.
+        40 => {
+            let source = if a0 != 0 {
+                mem.read_cstring(a0, 4096)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let target = mem.read_cstring(a1, 4096).ok();
+            let fstype = if a2 != 0 {
+                mem.read_cstring(a2, 256)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let data = if a4 != 0 {
+                mem.read_cstring(a4, 4096)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+            match target {
+                Some(t) => {
+                    let r = vfs.mount_guest(
+                    &source,
+                    &String::from_utf8_lossy(&t),
+                    &fstype,
+                    a3,
+                    &data,
+                    );
+                    if std::env::var_os("AIXODIA_TRACE").is_some() {
+                        eprintln!("[mount] src={source:?} tgt={:?} fs={fstype:?} flags={a3:#x} -> {r}", String::from_utf8_lossy(&t));
+                    }
+                    r
+                }
+                None => EFAULT,
+            }
+            }
+        }
+        39 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+                match mem.read_cstring(a0, 4096) {
+                    Ok(b) => vfs.umount_guest(&String::from_utf8_lossy(&b), a1),
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        // unshare(flags) = 97. A new user namespace needs no
+        // privilege and grants CAP_SYS_ADMIN inside itself, which
+        // then authorises the other namespaces in the same call
+        // (the bwrap combination); without it, CAP_SYS_ADMIN in
+        // the current user namespace is required.
+        97 => {
+            use crate::namespace::{CLONE_NEWUSER, NS_FLAGS};
+            if a0 & !NS_FLAGS != 0 {
+                EINVAL
+            } else if a0 & !CLONE_NEWUSER != 0
+                && a0 & CLONE_NEWUSER == 0
+                && !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN)
+            {
+                EPERM
+            } else {
+                let r = vfs.unshare(a0);
+                if r == 0 && a0 & CLONE_NEWUSER != 0 {
+                    sigs.enter_user_ns();
+                }
+                r
+            }
+        }
+        // setns(fd, nstype) = 268: adopt the namespace behind an
+        // ns fd. Requires CAP_SYS_ADMIN in the current user
+        // namespace (or in the target user namespace itself).
+        268 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+                match vfs.setns(a0 as i32, a1) {
+                    Ok(kind) => {
+                        if kind == crate::namespace::NsKind::User {
+                            sigs.enter_user_ns();
+                        }
+                        0
+                    }
+                    Err(e) => e,
+                }
+            }
+        }
+        // chroot(path) = 51: re-root at a host-backed directory.
+        51 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_CHROOT) {
+                EPERM
+            } else {
+                match mem.read_cstring(a0, 4096) {
+                    Ok(b) => vfs.chroot_guest(&String::from_utf8_lossy(&b)),
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        // pivot_root(new_root, put_old) = 41.
+        41 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+                match (mem.read_cstring(a0, 4096), mem.read_cstring(a1, 4096)) {
+                    (Ok(n), Ok(o)) => vfs.pivot_root_guest(
+                        &String::from_utf8_lossy(&n),
+                        &String::from_utf8_lossy(&o),
+                    ),
+                    _ => EFAULT,
+                }
+            }
+        }
+        // sethostname(name, len) = 161, setdomainname = 162.
+        161 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+                match mem.read_bytes(a0, (a1 as usize).min(65)) {
+                    Ok(b) => vfs.set_hostname(&String::from_utf8_lossy(&b)),
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        162 => {
+            if !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                EPERM
+            } else {
+                match mem.read_bytes(a0, (a1 as usize).min(65)) {
+                    Ok(b) => vfs.set_domainname(&String::from_utf8_lossy(&b)),
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        // ---- epoll / eventfd / timerfd / signalfd / inotify ----
+        // libuv's loop is built on these; ENOSYS on epoll_create1
+        // aborted node in uv_loop_init before any JS ran.
+        19 => vfs.eventfd(a0 as u32, a1 as i32),
+        20 => vfs.epoll_create(a0 as i32),
+        21 => {
+            // epoll_ctl(epfd, op, fd, event*); event is
+            // { u32 events; u64 data } at offsets 0/8 on aarch64,
+            // and may be NULL for EPOLL_CTL_DEL.
+            let (events, data) = if a3 != 0 {
+                match (mem.read_u32(a3), mem.read_u64(a3 + 8)) {
+                    (Ok(e), Ok(d)) => (e, d),
+                    _ => return SysOutcome::Continue(EFAULT),
+                }
+            } else if a1 == 2 {
+                (0, 0)
+            } else {
+                return SysOutcome::Continue(EFAULT);
+            };
+            let r = vfs.epoll_ctl(a0 as i32, a1 as i32, a2 as i32, events, data);
+            if std::env::var_os("AIXODIA_TRACE").is_some() {
+                eprintln!("[epoll_ctl] epfd={} op={} fd={} events={:#x} data={:#x} -> {r}", a0, a1, a2, events, data);
+            }
+            r
+        }
+        22 | 441 => {
+            // epoll_pwait(epfd, events, maxevents, timeout_ms,
+            // sigmask, sigsetsize) and epoll_pwait2 (441, timeout
+            // is a timespec*). Blocking reuses the ppoll wait
+            // state so timeouts expire and handlers interrupt.
+            let maxevents = a2 as i64;
+            if maxevents <= 0 {
+                sigs.poll_finish();
+                return SysOutcome::Continue(EINVAL);
+            }
+            if a1 == 0 {
+                sigs.poll_finish();
+                return SysOutcome::Continue(EFAULT);
+            }
+            match vfs.epoll_collect(a0 as i32, maxevents as usize) {
+                Err(e) => {
+                    sigs.poll_finish();
+                    e
+                }
+                Ok(ready) if !ready.is_empty() => {
+                    if std::env::var_os("AIXODIA_TRACE").is_some() {
+                        eprintln!("[epoll_wait] epfd={} ready={ready:?}", a0);
+                    }
+                    if sigs.poll_interrupted {
+                        sigs.poll_finish().unwrap()
+                    } else {
+                        sigs.poll_finish();
+                        let mut written = 0i64;
+                        for (events, data) in &ready {
+                            let at = a1 + (written as u64) * 16;
+                            if mem.write_u32(at, *events).is_err()
+                                || mem.write_u64(at + 8, *data).is_err()
+                            {
+                                return SysOutcome::Continue(EFAULT);
+                            }
+                            written += 1;
+                        }
+                        written
+                    }
+                }
+                Ok(_) => {
+                    if std::env::var_os("AIXODIA_TRACE").is_some() && sigs.poll_wait.is_none() {
+                        eprintln!(
+                            "[epoll_wait] pid={pid} epfd={} a3={} interests={:?}",
+                            a0,
+                            a3 as i64,
+                            vfs.epoll_debug(a0 as i32)
+                        );
+                    }
+                    if sigs.poll_interrupted {
+                        sigs.poll_finish().unwrap()
+                    } else {
+                        let timeout = if nr == 22 {
+                            match a3 as i64 {
+                                t if t < 0 => None,
+                                t => Some(std::time::Duration::from_millis(t as u64)),
+                            }
+                        } else if a3 == 0 {
+                            None
+                        } else if let Ok(t) = mem.read_bytes(a3, 16) {
+                            let sec = i64::from_le_bytes(t[0..8].try_into().unwrap());
+                            let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap());
+                            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                                sigs.poll_finish();
+                                return SysOutcome::Continue(EINVAL);
+                            }
+                            Some(std::time::Duration::new(sec as u64, nsec as u32))
+                        } else {
+                            sigs.poll_finish();
+                            return SysOutcome::Continue(EFAULT);
+                        };
+                        let (mask_ptr, mask_size) = if nr == 22 { (a4, a5) } else { (a4, a5) };
+                        let mask = if mask_ptr != 0 && mask_size == 8 {
+                            mem.read_u64(mask_ptr).ok()
+                        } else {
+                            None
+                        };
+                        sigs.poll_install_mask(mask);
+                        let key = nr ^ a0.rotate_left(19) ^ a1.rotate_left(37)
+                            ^ timeout.map(|d| d.as_nanos() as u64).unwrap_or(u64::MAX);
+                        let ret = sigs.poll_block(key, timeout);
+                        if ret != WOULD_BLOCK {
+                            sigs.poll_finish();
+                        }
+                        ret
+                    }
+                }
+            }
+        }
+        26 => vfs.inotify_init(a0 as i32),
+        27 => match mem.read_cstring(a1, 4096) {
+            Ok(b) => vfs.inotify_add_watch(
+                a0 as i32,
+                &String::from_utf8_lossy(&b),
+                a2 as u32,
+            ),
+            Err(_) => EFAULT,
+        },
+        28 => vfs.inotify_rm_watch(a0 as i32, a1 as i32),
+        74 => {
+            // signalfd4(fd, mask*, sigsetsize, flags)
+            if a2 != 8 {
+                EINVAL
+            } else {
+                match mem.read_u64(a1) {
+                    Ok(mask) => vfs.signalfd(a0 as i32, mask, a3 as i32),
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        85 => vfs.timerfd_create(a0 as i32, a1 as i32),
+        86 => {
+            // timerfd_settime(fd, flags, new*, old*)
+            let rd = |ptr: u64, off: u64| mem.read_u64(ptr + off).unwrap_or(0) as i64;
+            if a2 == 0 {
+                EFAULT
+            } else {
+                let interval = (rd(a2, 0), rd(a2, 8));
+                let value = (rd(a2, 16), rd(a2, 24));
+                match vfs.timerfd_settime(a0 as i32, a1 as i32, interval, value) {
+                    Ok(old) => {
+                        if a3 != 0 {
+                            let _ = mem.write_u64(a3, old.0 .0 as u64);
+                            let _ = mem.write_u64(a3 + 8, old.0 .1 as u64);
+                            let _ = mem.write_u64(a3 + 16, old.1 .0 as u64);
+                            let _ = mem.write_u64(a3 + 24, old.1 .1 as u64);
+                        }
+                        0
+                    }
+                    Err(e) => e,
+                }
+            }
+        }
+        87 => match vfs.timerfd_gettime(a0 as i32) {
+            Ok(cur) => {
+                if a1 != 0 {
+                    let _ = mem.write_u64(a1, cur.0 .0 as u64);
+                    let _ = mem.write_u64(a1 + 8, cur.0 .1 as u64);
+                    let _ = mem.write_u64(a1 + 16, cur.1 .0 as u64);
+                    let _ = mem.write_u64(a1 + 24, cur.1 .1 as u64);
+                }
+                0
+            }
+            Err(e) => e,
+        },
+        // capget(90)/capset(91): header { u32 version; int pid },
+        // data is two cap_user_data { effective, permitted,
+        // inheritable } u32 triples. Real sets are reported and
+        // capset enforces the kernel subset rules. An unknown
+        // version writes back the preferred one and fails EINVAL,
+        // which is how libcap probes.
+        90 | 91 => {
+            const CAP_VERSION_3: u32 = 0x2008_0522;
+            match mem.read_u32(a0) {
+                Ok(v) if v == CAP_VERSION_3 || v == 0x2007_1026 || v == 0x1998_0330 => {
+                    let target_pid = mem.read_u32(a0 + 4).unwrap_or(0) as i32;
+                    if target_pid != 0 && target_pid != pid {
+                        // Other processes' caps are not ours to
+                        // read/write without ptrace access.
+                        return SysOutcome::Continue(EPERM);
+                    }
+                    if a1 == 0 {
+                        return SysOutcome::Continue(EFAULT);
+                    }
+                    if nr == 90 {
+                        let mut buf = [0u8; 24];
+                        let put = |buf: &mut [u8; 24], off: usize, v: u64| {
+                            buf[off..off + 4].copy_from_slice(&(v as u32).to_le_bytes());
+                            buf[off + 12..off + 16]
+                                .copy_from_slice(&((v >> 32) as u32).to_le_bytes());
+                        };
+                        put(&mut buf, 0, sigs.cap_eff);
+                        put(&mut buf, 4, sigs.cap_prm);
+                        put(&mut buf, 8, sigs.cap_inh);
+                        match mem.write_bytes(a1, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        }
+                    } else {
+                        let Ok(buf) = mem.read_bytes(a1, 24) else {
+                            return SysOutcome::Continue(EFAULT);
+                        };
+                        let get = |off: usize| -> u64 {
+                            let lo = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                            let hi = u32::from_le_bytes(
+                                buf[off + 12..off + 16].try_into().unwrap(),
+                            );
+                            lo as u64 | (hi as u64) << 32
+                        };
+                        let (eff, prm, inh) = (get(0), get(4), get(8));
+                        // Kernel rules: new permitted/inheritable
+                        // must be subsets of current permitted
+                        // (inheritable may also draw on current
+                        // inheritable), effective subset of new
+                        // permitted, nothing outside the bounding
+                        // set may be raised into inheritable.
+                        if prm & !sigs.cap_prm != 0
+                            || eff & !prm != 0
+                            || inh & !(sigs.cap_prm | sigs.cap_inh) != 0
+                            || inh & !sigs.cap_bnd != 0 && inh & !sigs.cap_inh != 0
+                        {
+                            EPERM
+                        } else {
+                            sigs.cap_eff = eff & crate::namespace::CAP_FULL;
+                            sigs.cap_prm = prm & crate::namespace::CAP_FULL;
+                            sigs.cap_inh = inh & crate::namespace::CAP_FULL;
+                            sigs.cap_amb &= sigs.cap_prm & sigs.cap_inh;
+                            0
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let _ = mem.write_u32(a0, CAP_VERSION_3);
+                    EINVAL
+                }
+                Err(_) => EFAULT,
+            }
+        }
+        // clock_getres(114): host resolution for the requested clock.
+        114 => {
+            #[repr(C)]
+            struct Timespec {
+                sec: i64,
+                nsec: i64,
+            }
+            extern "C" {
+                fn clock_getres(clockid: i32, tp: *mut Timespec) -> i32;
+            }
+            let mut ts = Timespec { sec: 0, nsec: 1 };
+            let rc = unsafe { clock_getres(a0 as i32, &mut ts) };
+            if rc != 0 {
+                EINVAL
+            } else {
+                if a1 != 0 {
+                    let _ = mem.write_u64(a1, ts.sec as u64);
+                    let _ = mem.write_u64(a1 + 8, ts.nsec as u64);
+                }
+                0
+            }
+        }
+        // getcpu(168): one guest CPU on node 0.
+        168 => {
+            if a0 != 0 {
+                let _ = mem.write_u32(a0, 0);
+            }
+            if a1 != 0 {
+                let _ = mem.write_u32(a1, 0);
+            }
+            0
+        }
+        279 => match mem.read_cstring(a0, 256) {
+            Ok(b) => vfs.memfd_create(&String::from_utf8_lossy(&b), a1 as i32),
+            Err(_) => EFAULT,
+        },
+        // membarrier(283): QUERY reports no supported commands so
+        // callers take their fallback path; anything else EINVAL.
+        283 => {
+            if a0 == 0 {
+                0
+            } else {
+                EINVAL
+            }
+        }
+        // preadv(69)/pwritev(70)/preadv2(286)/pwritev2(287):
+        // positional iovec IO; the v2 flags (RWF_*) do not change
+        // semantics for regular files here.
+        69 | 286 => {
+            let mut total = 0i64;
+            let mut off = a3;
+            for i in 0..a2 {
+                let iov = a1 + i * 16;
+                let (Ok(base), Ok(len)) = (mem.read_u64(iov), mem.read_u64(iov + 8)) else {
+                    return SysOutcome::Continue(EFAULT);
+                };
+                if len == 0 {
+                    continue;
+                }
+                match vfs.read_at(a0 as i32, off, len as usize) {
+                    Ok(data) => {
+                        if mem.write_bytes(base, &data).is_err() {
+                            return SysOutcome::Continue(EFAULT);
+                        }
+                        total += data.len() as i64;
+                        off += data.len() as u64;
+                        if (data.len() as u64) < len {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if total > 0 {
+                            break;
+                        }
+                        return SysOutcome::Continue(e);
+                    }
+                }
+            }
+            total
+        }
+        70 | 287 => {
+            let mut total = 0i64;
+            let mut off = a3;
+            for i in 0..a2 {
+                let iov = a1 + i * 16;
+                let (Ok(base), Ok(len)) = (mem.read_u64(iov), mem.read_u64(iov + 8)) else {
+                    return SysOutcome::Continue(EFAULT);
+                };
+                if len == 0 {
+                    continue;
+                }
+                match mem.read_bytes(base, len as usize) {
+                    Ok(data) => {
+                        let w = vfs.write_at(a0 as i32, off, &data);
+                        if w < 0 {
+                            if total > 0 {
+                                break;
+                            }
+                            return SysOutcome::Continue(w);
+                        }
+                        total += w;
+                        off += w as u64;
+                    }
+                    Err(_) => return SysOutcome::Continue(EFAULT),
+                }
+            }
+            total
+        }
+        // copy_file_range(285): positional copy between regular
+        // files (node fs.copyFile and coreutils cp probe this).
+        285 => {
+            // NULL offset pointers mean "use and advance the file
+            // position". Treating NULL as offset 0 made coreutils
+            // cp copy the first chunk forever (base-files
+            // postinst `cp -p info.dir` looped writing gigabytes
+            // during guest apt install gcc).
+            let in_off = if a1 != 0 { mem.read_u64(a1).unwrap_or(0) } else { 0 };
+            let out_off = if a3 != 0 { mem.read_u64(a3).unwrap_or(0) } else { 0 };
+            let chunk = (a4 as usize).min(1 << 20);
+            let read_res = if a1 != 0 {
+                vfs.read_at(a0 as i32, in_off, chunk)
+            } else {
+                vfs.read(a0 as i32, chunk)
+            };
+            match read_res {
+                Ok(data) => {
+                    if data.is_empty() {
+                        0
+                    } else {
+                        let w = if a3 != 0 {
+                            vfs.write_at(a2 as i32, out_off, &data)
+                        } else {
+                            vfs.write(a2 as i32, &data)
+                        };
+                        if w > 0 {
+                            if a1 != 0 {
+                                let _ = mem.write_u64(a1, in_off + w as u64);
+                            }
+                            if a3 != 0 {
+                                let _ = mem.write_u64(a3, out_off + w as u64);
+                            }
+                        }
+                        w
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        // seccomp(277), landlock_*(444-446), SysV IPC
+        // (186-197), io_uring (425-427): not implemented, and
+        // ENOSYS is the honest answer callers fall back from.
+        277 | 444 | 445 | 446 | 186 | 187 | 188 | 189 | 190 | 191 | 192 | 193 | 194
+        | 195 | 196 | 197 | 425 | 426 | 427 => ENOSYS,
         _ => {
             let _ = (EBADF, EINVAL);
             ENOSYS

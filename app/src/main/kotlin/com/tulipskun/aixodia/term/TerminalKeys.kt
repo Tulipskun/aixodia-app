@@ -83,14 +83,69 @@ object TerminalKeys {
     fun tilde(code: Int, mods: KeyMods): String =
         if (mods.xterm > 1) "\u001b[$code;${mods.xterm}~" else "\u001b[$code~"
 
-    fun home(mods: KeyMods): String =
-        if (mods.xterm > 1) "\u001b[1;${mods.xterm}H" else "\u001b[H"
+    fun home(mods: KeyMods, application: Boolean = false): String = when {
+        mods.xterm > 1 -> "\u001b[1;${mods.xterm}H"
+        application -> "\u001bOH"
+        else -> "\u001b[H"
+    }
 
-    fun end(mods: KeyMods): String =
-        if (mods.xterm > 1) "\u001b[1;${mods.xterm}F" else "\u001b[F"
+    fun end(mods: KeyMods, application: Boolean = false): String = when {
+        mods.xterm > 1 -> "\u001b[1;${mods.xterm}F"
+        application -> "\u001bOF"
+        else -> "\u001b[F"
+    }
 
-    /** Enter is CR; Alt makes it meta-CR, the way xterm sends it. */
-    fun enter(mods: KeyMods): String = if (mods.alt) "\u001b\r" else "\r"
+    /** F1-F12 in legacy encoding: SS3 for F1-F4, tilde codes above. */
+    fun functionKey(number: Int, mods: KeyMods): String = when (number) {
+        1 -> if (mods.xterm > 1) "\u001b[1;${mods.xterm}P" else "\u001bOP"
+        2 -> if (mods.xterm > 1) "\u001b[1;${mods.xterm}Q" else "\u001bOQ"
+        3 -> if (mods.xterm > 1) "\u001b[1;${mods.xterm}R" else "\u001bOR"
+        4 -> if (mods.xterm > 1) "\u001b[1;${mods.xterm}S" else "\u001bOS"
+        5 -> tilde(15, mods)
+        6 -> tilde(17, mods)
+        7 -> tilde(18, mods)
+        8 -> tilde(19, mods)
+        9 -> tilde(20, mods)
+        10 -> tilde(21, mods)
+        11 -> tilde(23, mods)
+        12 -> tilde(24, mods)
+        else -> ""
+    }
+
+    /**
+     * Kitty keyboard protocol encoding for one key, or null when the flags
+     * the program negotiated leave this key in its legacy form.
+     *
+     * Flag 1 (disambiguate) is the one that matters day to day: Ctrl+letter
+     * stops collapsing onto Tab/Enter/Esc/Backspace, and Shift+Enter becomes
+     * a key of its own instead of a second Enter. Flag 8 reports every key
+     * as an escape sequence.
+     */
+    fun kitty(codePoint: Int, mods: KeyMods, flags: Int): String? {
+        if (flags == 0) return null
+        val allKeys = flags and 8 != 0
+        val disambiguate = flags and 1 != 0
+        if (!allKeys && !disambiguate) return null
+        val special = codePoint in KITTY_SPECIALS
+        if (!allKeys && !special && !mods.ctrl && !mods.alt) return null
+        if (!allKeys && codePoint == '\r'.code && !mods.any) return null
+        if (!allKeys && codePoint == '\t'.code && !mods.any) return null
+        if (!allKeys && codePoint == 0x7F && !mods.any) return null
+        // The protocol names the unshifted key; Shift rides in the modifier.
+        val base = if (codePoint in 'A'.code..'Z'.code) codePoint + 32 else codePoint
+        val modifier = mods.xterm
+        return if (modifier > 1) "\u001b[$base;${modifier}u" else "\u001b[${base}u"
+    }
+
+    private val KITTY_SPECIALS = setOf(0x1B, '\r'.code, '\t'.code, 0x7F)
+
+    /**
+     * Enter is CR; Alt makes it meta-CR, the way xterm sends it. Shift+Enter
+     * is the same meta form — the newline-without-submit chord chat TUIs
+     * (Codex and friends) listen for when no keyboard protocol is negotiated.
+     */
+    fun enter(mods: KeyMods): String =
+        if (mods.alt || mods.shift) "\u001b\r" else "\r"
 
     /**
      * Backspace is DEL. With Ctrl it is the readline word-erase (^W), and with

@@ -24,7 +24,6 @@ import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.term.TerminalConnections
 import com.tulipskun.aixodia.term.TerminalLiveService
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -65,10 +64,11 @@ fun TerminalHost(
         }
     }
     // Keep the retained terminal grids current while the window is up.
+    val pumpScope = rememberCoroutineScope()
     LaunchedEffect(runtime) {
         val r = runtime ?: return@LaunchedEffect
-        r.first.sessions.collectLatest { sessions ->
-            if (sessions.isNotEmpty()) r.second.pump(sessions)
+        r.first.sessions.collect { sessions ->
+            if (sessions.isNotEmpty()) r.second.ensurePumps(sessions, pumpScope)
         }
     }
     val current = runtime

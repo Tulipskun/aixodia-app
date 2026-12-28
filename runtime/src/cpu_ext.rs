@@ -322,9 +322,95 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
+    // AdvSIMD two-register miscellaneous: CNT, NOT (MVN), ABS, NEG,
+    // CLZ, CLS. CNT is how glibc counts affinity-mask bits after
+    // sched_getaffinity; missing it killed dpkg-deb's decompressor.
+    {
+        // Scalar forms (bit 28 set, size=11, one 64-bit lane):
+        // ABS/NEG/CLZ/CLS Dd, Dn -- cc1 faulted on `neg d31, d31`
+        // (0x7ee0bbff). Normalise onto the vector keys.
+        let scalar = insn & 0xDF00_0000 == 0x5E00_0000;
+        let key = if scalar {
+            (insn & 0xBF3F_FC00) & !0x1000_0000
+        } else {
+            insn & 0xBF3F_FC00
+        };
+        if matches!(
+            key,
+            0x0E20_5800 | 0x2E20_5800 | 0x0E20_B800 | 0x2E20_B800 | 0x0E20_4800 | 0x2E20_4800
+        ) && !(matches!(key, 0x0E20_5800 | 0x2E20_5800) && (insn >> 22) & 3 != 0)
+            && !(scalar && (insn >> 22) & 3 != 3)
+        {
+            // CNT/NOT are size=00 only; size=01 with the NOT key
+            // is RBIT, handled by the two-register misc block.
+            let q = (insn >> 30) & 1 != 0;
+            let size = (insn >> 22) & 3;
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let esize = if key == 0x0E20_5800 || key == 0x2E20_5800 {
+                8usize
+            } else {
+                8usize << size
+            };
+            let lanes = if scalar {
+                1
+            } else if q {
+                128 / esize
+            } else {
+                64 / esize
+            };
+            let mask: u128 = if esize == 128 {
+                u128::MAX
+            } else {
+                (1u128 << esize) - 1
+            };
+            let src = cpu.v[rn];
+            let mut out = 0u128;
+            for lane in 0..lanes {
+                let e = (src >> (lane * esize)) & mask;
+                let v = match key {
+                    0x0E20_5800 => (e as u8).count_ones() as u128,
+                    0x2E20_5800 => !e & mask,
+                    0x0E20_B800 => {
+                        let s = sign_extend_128(e, esize);
+                        (s.unsigned_abs() as u128) & mask
+                    }
+                    0x2E20_B800 => (0u128).wrapping_sub(e) & mask,
+                    0x0E20_4800 => {
+                        // CLS: count leading sign bits minus one.
+                        let s = sign_extend_128(e, esize);
+                        let x = if s < 0 { !e & mask } else { e };
+                        let lz = (x as u64).leading_zeros() as usize;
+                        (lz - (64 - esize) - 1) as u128
+                    }
+                    _ => {
+                        let lz = (e as u64).leading_zeros() as usize;
+                        (lz - (64 - esize)) as u128
+                    }
+                };
+                out |= (v & mask) << (lane * esize);
+            }
+            cpu.v[rd] = if q && !scalar {
+                out
+            } else {
+                out & (u64::MAX as u128)
+            };
+            return Some(Step::Continue);
+        }
+    }
+
     // AdvSIMD vector compare: CMGT/CMGE/CMEQ/CMLT/CMLE against #0 and
     // CMGT/CMHI/CMGE/CMHS/CMEQ register-register.
-    let cmp_imm = insn & 0xBF3F_FC00;
+    // Scalar forms (cmeq d31, d31, #0 in perl) share the encoding
+    // with bit 28 set and size=3; normalise them onto the vector
+    // keys and run a single 64-bit lane. CMLE is the U=1 form of
+    // the 0x9800 opcode, distinct from CMEQ (U=0).
+    let scalar_cmp = insn & 0xDF00_0000 == 0x5E00_0000;
+    let cmp_imm = if scalar_cmp {
+        (insn & 0xBF3F_FC00) & !0x1000_0000
+    } else {
+        insn & 0xBF3F_FC00
+    };
     if matches!(
         cmp_imm,
         0x0E20_8800 | 0x0E20_9800 | 0x2E20_8800 | 0x2E20_9800 | 0x0E20_A800
@@ -334,7 +420,13 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
         let esize = 8usize << size;
-        let lanes = if q { 128 / esize } else { 64 / esize };
+        let lanes = if scalar_cmp {
+            1
+        } else if q {
+            128 / esize
+        } else {
+            64 / esize
+        };
         let mask = (1u128 << esize) - 1;
         let src = cpu.v[rn];
         let mut out = 0u128;
@@ -344,7 +436,8 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             let cond = match cmp_imm {
                 0x0E20_8800 => s > 0,
                 0x2E20_8800 => s >= 0,
-                0x0E20_9800 | 0x2E20_9800 => s == 0,
+                0x0E20_9800 => s == 0,
+                0x2E20_9800 => s <= 0,
                 _ => s < 0,
             };
             if cond {
@@ -354,7 +447,11 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = out;
         return Some(Step::Continue);
     }
-    let cmp_reg = insn & 0xBF20_FC00;
+    let cmp_reg = if scalar_cmp {
+        (insn & 0xBF20_FC00) & !0x1000_0000
+    } else {
+        insn & 0xBF20_FC00
+    };
     if matches!(
         cmp_reg,
         0x2E20_8C00 | 0x0E20_8C00 | 0x0E20_3400 | 0x0E20_3C00 | 0x2E20_3400 | 0x2E20_3C00
@@ -365,7 +462,13 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
         let esize = 8usize << size;
-        let lanes = if q { 128 / esize } else { 64 / esize };
+        let lanes = if scalar_cmp {
+            1
+        } else if q {
+            128 / esize
+        } else {
+            64 / esize
+        };
         let mask = (1u128 << esize) - 1;
         let a = cpu.v[rn];
         let b = cpu.v[rm];
@@ -538,6 +641,112 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
+    // AdvSIMD three-different long/wide/narrow arithmetic:
+    // SADDL/UADDL, SADDW/UADDW, SSUBL/USUBL, SSUBW/USUBW,
+    // ADDHN/RADDHN, SUBHN/RSUBHN, SABAL/UABAL, SABDL/UABDL,
+    // SQDMLAL/SQDMLSL/SQDMULL. Q selects the high half of the
+    // narrow source(s) (or of the destination for the narrowing
+    // forms). Missing SADDW faulted tar (and getent) with
+    // `saddw v31.2d, v31.2d, v30.2s` in glibc's word-at-a-time
+    // string code, which is what killed dpkg-deb's tar subprocess.
+    {
+        let key = insn & 0xBF20_FC00;
+        let opcode = (insn >> 12) & 0xF;
+        let unsigned = (insn >> 29) & 1 != 0;
+        if (key & 0x9F20_0000) == 0x0E20_0000
+            && (insn >> 10) & 3 == 0
+            && matches!(opcode, 0x0 | 0x1 | 0x2 | 0x3 | 0x4 | 0x5 | 0x6 | 0x7 | 0x9 | 0xB | 0xD)
+            && !(unsigned && matches!(opcode, 0x9 | 0xB | 0xD))
+        {
+            let hi = (insn >> 30) & 1 != 0;
+            let size = (insn >> 22) & 3;
+            let rm = ((insn >> 16) & 31) as usize;
+            let rn = ((insn >> 5) & 31) as usize;
+            let rd = (insn & 31) as usize;
+            let src_bits = 8usize << size;
+            let dst_bits = src_bits * 2;
+            let count = 64 / src_bits;
+            let src_off = if hi { 64 } else { 0 };
+            let a = cpu.v[rn];
+            let b = cpu.v[rm];
+            let narrow = |v: u128, lane: usize| -> i128 {
+                let e = (v >> (src_off + lane * src_bits)) & ((1u128 << src_bits) - 1);
+                if unsigned {
+                    e as i128
+                } else {
+                    sign_extend_128(e, src_bits)
+                }
+            };
+            let wide = |v: u128, lane: usize| -> i128 {
+                let e = (v >> (lane * dst_bits)) & ((1u128 << dst_bits) - 1);
+                if unsigned && !matches!(opcode, 0x4 | 0x6) {
+                    e as i128
+                } else {
+                    sign_extend_128(e, dst_bits)
+                }
+            };
+            let dst_mask: u128 = (1u128 << dst_bits) - 1;
+            let sat = |v: i128| -> i128 {
+                let lo = -(1i128 << (dst_bits - 1));
+                let hi_v = (1i128 << (dst_bits - 1)) - 1;
+                v.clamp(lo, hi_v)
+            };
+            match opcode {
+                // Narrowing: ADDHN/RADDHN/SUBHN/RSUBHN.
+                0x4 | 0x6 => {
+                    let src_mask: u128 = (1u128 << src_bits) - 1;
+                    let mut result: u128 = 0;
+                    for lane in 0..count {
+                        let av = (a >> (lane * dst_bits)) & dst_mask;
+                        let bv = (b >> (lane * dst_bits)) & dst_mask;
+                        let sum = if opcode == 0x4 {
+                            av.wrapping_add(bv)
+                        } else {
+                            av.wrapping_sub(bv)
+                        } & dst_mask;
+                        let rounded = if unsigned {
+                            sum.wrapping_add(1u128 << (src_bits - 1)) & dst_mask
+                        } else {
+                            sum
+                        };
+                        let out = (rounded >> src_bits) & src_mask;
+                        result |= out << (lane * src_bits);
+                    }
+                    cpu.v[rd] = if hi {
+                        (cpu.v[rd] & (u64::MAX as u128)) | (result << 64)
+                    } else {
+                        result
+                    };
+                }
+                _ => {
+                    let mut dest = cpu.v[rd];
+                    for lane in 0..count {
+                        let old = sign_extend_128(
+                            (dest >> (lane * dst_bits)) & dst_mask,
+                            dst_bits,
+                        );
+                        let val: i128 = match opcode {
+                            0x0 => narrow(a, lane) + narrow(b, lane), // ADDL
+                            0x1 => wide(a, lane) + narrow(b, lane),   // ADDW
+                            0x2 => narrow(a, lane) - narrow(b, lane), // SUBL
+                            0x3 => wide(a, lane) - narrow(b, lane),   // SUBW
+                            0x5 => old + (narrow(a, lane) - narrow(b, lane)).abs(), // ABAL
+                            0x7 => (narrow(a, lane) - narrow(b, lane)).abs(),       // ABDL
+                            0x9 => sat(old + 2 * narrow(a, lane) * narrow(b, lane)), // SQDMLAL
+                            0xB => sat(old - 2 * narrow(a, lane) * narrow(b, lane)), // SQDMLSL
+                            _ => sat(2 * narrow(a, lane) * narrow(b, lane)),         // SQDMULL
+                        };
+                        let shift = lane * dst_bits;
+                        dest = (dest & !(dst_mask << shift))
+                            | (((val as u128) & dst_mask) << shift);
+                    }
+                    cpu.v[rd] = dest;
+                }
+            }
+            return Some(Step::Continue);
+        }
+    }
+
     // AdvSIMD narrowing: XTN/XTN2, SQXTN/2, UQXTN/2, SQXTUN/2.
     // Bases after masking away Q (bit30), size (bits23-22), rn, rd:
     let narrow = insn & 0xBF3F_FC00;
@@ -590,17 +799,38 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // AdvSIMD three-same ADD/SUB (e.g. ADD V30.2D, V31.2D, V30.2D = 0x4efe87fe)
-    let three_same = insn & 0xBF20_FC00;
-    if three_same == 0x0E20_8400 || three_same == 0x2E20_8400 {
-        let is_sub = three_same == 0x2E20_8400;
-        let q = (insn >> 30) & 1 != 0;
+    // AdvSIMD three-same ADD/SUB (e.g. ADD V30.2D, V31.2D, V30.2D =
+    // 0x4efe87fe), including the scalar forms (ADD D31, D31, D30 =
+    // 0x5efe87ff, bits31-30 = 01, one lane). The mask must keep
+    // bit 30: scalar three-same is 01U11110 while FCCMP is
+    // 00011110, and masking bit 30 out (0xBF20_FC00) made FCCMP
+    // with cond=8 (HI, e.g. 0x1e238481) decode as scalar ADD D,
+    // clobbering a vector register instead of setting NZCV.
+    let three_same = insn & 0xFF20_FC00;
+    if matches!(
+        three_same,
+        0x0E20_8400
+            | 0x2E20_8400
+            | 0x4E20_8400
+            | 0x6E20_8400
+            | 0x5E20_8400
+            | 0x7E20_8400
+    ) {
+        let is_sub = three_same & 0x2000_0000 != 0;
+        let scalar = three_same & 0x1000_0000 != 0;
+        let q = (insn >> 30) & 1 != 0 && !scalar;
         let size = (insn >> 22) & 3;
         let rm = ((insn >> 16) & 31) as usize;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
         let esize = 1usize << size;
-        let lanes = if q { 16 / esize } else { 8 / esize };
+        let lanes = if scalar {
+            1
+        } else if q {
+            16 / esize
+        } else {
+            8 / esize
+        };
         let a = cpu.v[rn];
         let b = cpu.v[rm];
         let mut out = [0u8; 16];
@@ -757,38 +987,78 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // LD1/ST1 single .D[Q] (e.g. LD1 {V31.D}[1], [X2] = 0x4d40845f)
-    if (insn & 0xBFFF_FC00) == 0x0D40_8400 {
-        let idx = ((insn >> 30) & 1) as u32;
-        let rn = (insn >> 5) & 31;
-        let rt = (insn & 31) as usize;
-        let addr = cpu.rx_sp(rn);
-        match mem.read_u64(addr) {
-            Ok(v) => {
-                if idx == 0 {
-                    cpu.v[rt] = (cpu.v[rt] & !0xFFFF_FFFF_FFFF_FFFFu128) | (v as u128);
-                } else {
-                    cpu.v[rt] = (cpu.v[rt] & 0xFFFF_FFFF_FFFF_FFFFu128) | ((v as u128) << 64);
-                }
-                return Some(Step::Continue);
-            }
-            Err(e) => return Some(Step::Fault(e)),
-        }
-    }
-    if (insn & 0xBFFF_FC00) == 0x0D00_8400 {
-        let idx = ((insn >> 30) & 1) as u32;
-        let rn = (insn >> 5) & 31;
-        let rt = (insn & 31) as usize;
-        let addr = cpu.rx_sp(rn);
-        let val = if idx == 0 {
-            cpu.v[rt] as u64
+    // LD1-4/ST1-4 single structure: one element lane of 1-4
+    // consecutive registers, e.g. LD1 {V28.S}[1], [X5] =
+    // 0x0d4090bc, which git's SHA1 path faulted on in `git add`.
+    // Only the .D lane form was decoded before. Layout:
+    // 0 Q 001101 post L R Rm field(15-10) Rn Rt, where R plus
+    // field bit 3 give the register count (1+R+2*bit3) and the
+    // rest of the field encodes size/index: field<8 is B with
+    // index Q*8+field, 16..24 even is H, 32/36 is S, 33 is D.
+    // The replicate forms (field 50/58) are handled above.
+    if (insn & 0xBF00_0000) == 0x0D00_0000 {
+        let q = (insn >> 30) & 1 != 0;
+        let post = (insn >> 23) & 1 != 0;
+        let load = (insn >> 22) & 1 != 0;
+        let r_bit = (insn >> 21) & 1;
+        let rm = (insn >> 16) & 31;
+        let field = (insn >> 10) & 0x3F;
+        let nregs = 1 + r_bit as usize + 2 * ((field >> 3) & 1) as usize;
+        let f = field & !8;
+        let (esize, idx): (u32, u32) = if f < 8 {
+            (8, (if q { 8 } else { 0 }) + f)
+        } else if (16..24).contains(&f) && f % 2 == 0 {
+            (16, (if q { 4 } else { 0 }) + (f - 16) / 2)
+        } else if f == 32 || f == 36 {
+            (32, (if q { 2 } else { 0 }) + (f - 32) / 4)
+        } else if f == 33 {
+            (64, if q { 1 } else { 0 })
         } else {
-            (cpu.v[rt] >> 64) as u64
+            return None;
         };
-        return Some(match mem.write_u64(addr, val) {
-            Ok(()) => Step::Continue,
-            Err(e) => Step::Fault(e),
-        });
+        let rn = (insn >> 5) & 31;
+        let rt = (insn & 31) as usize;
+        let addr = cpu.rx_sp(rn);
+        let ebytes = (esize / 8) as usize;
+        let total = nregs * ebytes;
+        let emask: u128 = if esize == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << esize) - 1
+        };
+        let r = if load {
+            match mem.read_bytes(addr, total) {
+                Ok(bytes) => {
+                    for i in 0..nregs {
+                        let mut elem: u128 = 0;
+                        for (j, b) in bytes[i * ebytes..(i + 1) * ebytes].iter().enumerate() {
+                            elem |= (*b as u128) << (j * 8);
+                        }
+                        let reg = (rt + i) % 32;
+                        cpu.v[reg] = (cpu.v[reg] & !(emask << (idx * esize)))
+                            | (elem << (idx * esize));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let mut bytes = [0u8; 32];
+            for i in 0..nregs {
+                let elem = (cpu.v[(rt + i) % 32] >> (idx * esize)) & emask;
+                bytes[i * ebytes..(i + 1) * ebytes]
+                    .copy_from_slice(&elem.to_le_bytes()[..ebytes]);
+            }
+            mem.write_bytes(addr, &bytes[..total])
+        };
+        if let Err(e) = r {
+            return Some(Step::Fault(e));
+        }
+        if post {
+            let amt = if rm == 31 { total as u64 } else { cpu.rx(rm) };
+            cpu.wx_sp(rn, addr.wrapping_add(amt), true);
+        }
+        return Some(Step::Continue);
     }
 
     // FCSEL (scalar FP conditional select).
@@ -870,20 +1140,33 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
     }
 
     // SCALAR FP compare (FCMP/FCMPE): sets NZCV for the following
-    // conditional branches/cselects.
+    // conditional branches/cselects. Bit 3 selects the #0.0 form
+    // (Rm field is then zero); comparing against V0 instead made
+    // tar's `fcmp d31, #0.0` volume-length check depend on whatever
+    // V0 happened to hold, so any short option failed with
+    // "Volume length cannot be less than record size".
     if insn & 0x7FA0_FC00 == 0x1E20_2000 {
         let dbl = (insn >> 22) & 1 != 0;
         let rm = ((insn >> 16) & 31) as usize;
         let rn = ((insn >> 5) & 31) as usize;
+        let vs_zero = (insn >> 3) & 1 != 0;
         let (a, b) = if dbl {
             (
                 f64::from_bits(cpu.v[rn] as u64),
-                f64::from_bits(cpu.v[rm] as u64),
+                if vs_zero {
+                    0.0
+                } else {
+                    f64::from_bits(cpu.v[rm] as u64)
+                },
             )
         } else {
             (
                 f32::from_bits(cpu.v[rn] as u32) as f64,
-                f32::from_bits(cpu.v[rm] as u32) as f64,
+                if vs_zero {
+                    0.0
+                } else {
+                    f32::from_bits(cpu.v[rm] as u32) as f64
+                },
             )
         };
         cpu.pstate = if a.is_nan() || b.is_nan() {
@@ -895,6 +1178,49 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         } else {
             crate::cpu::Pstate { n: false, z: false, c: true, v: false }
         };
+        return Some(Step::Continue);
+    }
+
+    // FCCMP/FCCMPE: conditional FP compare. If the condition
+    // holds, NZCV comes from comparing Rn with Rm; otherwise NZCV
+    // is the immediate nzcv field. glibc's strtod (coreutils sleep
+    // parsing "0.2") faults without it: fccmp d0, d15, #0, eq is
+    // 0x1e6f0400.
+    if insn & 0xFFA0_0C00 == 0x1E20_0400 {
+        let dbl = (insn >> 22) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let cond = (insn >> 12) & 15;
+        let rn = ((insn >> 5) & 31) as usize;
+        if cpu.cond_holds(cond) {
+            let (a, b) = if dbl {
+                (
+                    f64::from_bits(cpu.v[rn] as u64),
+                    f64::from_bits(cpu.v[rm] as u64),
+                )
+            } else {
+                (
+                    f32::from_bits(cpu.v[rn] as u32) as f64,
+                    f32::from_bits(cpu.v[rm] as u32) as f64,
+                )
+            };
+            cpu.pstate = if a.is_nan() || b.is_nan() {
+                Pstate { n: false, z: false, c: true, v: true }
+            } else if a == b {
+                Pstate { n: false, z: true, c: true, v: false }
+            } else if a < b {
+                Pstate { n: true, z: false, c: false, v: false }
+            } else {
+                Pstate { n: false, z: false, c: true, v: false }
+            };
+        } else {
+            let nzcv = insn & 15;
+            cpu.pstate = Pstate {
+                n: nzcv & 8 != 0,
+                z: nzcv & 4 != 0,
+                c: nzcv & 2 != 0,
+                v: nzcv & 1 != 0,
+            };
+        }
         return Some(Step::Continue);
     }
 
@@ -1024,24 +1350,33 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
     // AdvSIMD scalar/vector integer <-> float conversions that take a
     // vector register source (e.g. UCVTF D0, D28 = 0x7e61db80 used by
     // coreutils sort and apt).
-    let vcvt = insn & 0xEF3F_FC00;
-    if vcvt == 0x6E21_D800
-        || vcvt == 0x4E21_D800
-        || vcvt == 0x4E21_B800
-        || vcvt == 0x6E21_B800
+    // Q (bit 30) is masked out: the 64-bit vector forms
+    // (FCVTZS V30.2S, 0x0ea1bbde, where node faulted) share
+    // this encoding with Q clear.
+    let vcvt = insn & 0xAF3F_FC00;
+    // Size bit 23 separates FCVTZ (1) from SCVTF (0); the mask
+    // leaves it free, so without this pairing FRECPE/FRSQRTE
+    // (size 10/11, opcode 11011) would be claimed as SCVTF.
+    if (vcvt == 0x2E21_D800
+        || vcvt == 0x0E21_D800
+        || vcvt == 0x0E21_B800
+        || vcvt == 0x2E21_B800)
+        && ((insn >> 23) & 1 != 0) == (vcvt == 0x0E21_B800 || vcvt == 0x2E21_B800)
     {
         let scalar = (insn >> 28) & 1 != 0;
         let is64 = (insn >> 22) & 1 != 0;
         let unsigned = (insn >> 29) & 1 != 0;
-        let to_int = vcvt == 0x4E21_B800 || vcvt == 0x6E21_B800;
+        let to_int = vcvt == 0x0E21_B800 || vcvt == 0x2E21_B800;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
+        let q = (insn >> 30) & 1 != 0;
+        if !scalar && is64 && !q {
+            return None; // no 64-bit vector D form
+        }
         let lanes = if scalar {
             1
-        } else if is64 {
-            2
         } else {
-            4
+            (if q { 128 } else { 64 }) / if is64 { 64 } else { 32 }
         };
         let esize = if is64 { 64 } else { 32 };
         let mask: u128 = if is64 { u64::MAX as u128 } else { u32::MAX as u128 };
@@ -1185,8 +1520,25 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = cpu.v[rn] as u32 as u128;
         return Some(Step::Continue);
     }
-    // FMOV (general <-> FP 32/64-bit)
+    // FMOV (general <-> FP 32/64-bit, plus the top-half forms
+    // FMOV Xd, Vn.D[1] / FMOV Vd.D[1], Xn that compilers emit
+    // to move a 128-bit pair through general registers --
+    // python3 faulted on 0x9eae0364 in its hashlib path).
     match insn & 0xFFFF_FC00 {
+        0x9EAE_0000 => {
+            cpu.wx(
+                insn & 31,
+                (cpu.v[((insn >> 5) & 31) as usize] >> 64) as u64,
+                true,
+            );
+            return Some(Step::Continue);
+        }
+        0x9EAF_0000 => {
+            let rd = (insn & 31) as usize;
+            let lo = cpu.v[rd] as u64 as u128;
+            cpu.v[rd] = lo | ((cpu.rx((insn >> 5) & 31) as u128) << 64);
+            return Some(Step::Continue);
+        }
         0x9E67_0000 => {
             cpu.v[(insn & 31) as usize] = cpu.rx((insn >> 5) & 31) as u128;
             return Some(Step::Continue);
@@ -1210,11 +1562,1028 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         _ => {}
     }
 
+    // AdvSIMD by-element arithmetic (vector and scalar): the
+    // 0 Q U 0/1 1111 size L M Rm opcode H Rn Rd class. This is
+    // what node faulted on (FMUL V30.2S, V30.2S, V31.S[0] =
+    // 0x0f9f93de) and what compilers emit for scalar-broadcast
+    // multiplies everywhere. size picks the element (01=H,
+    // 10=S, 11=D); the index is H:L:M for H (Rm is then only
+    // V0-V15), H:L for S and H for D (M is Rm's top bit there).
+    // Bit 28 is the scalar form, bit 10 is 0 (the shift-by-
+    // immediate and modified-immediate classes sharing 1111 in
+    // bits 27-24 have it set).
+    if (insn & 0x8F00_0400) == 0x0F00_0000 && (insn >> 22) & 3 != 0 {
+        let q = (insn >> 30) & 1 != 0;
+        let u = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let esize: u32 = 16 << (size - 1); // 16, 32, 64
+        let l = (insn >> 21) & 1;
+        let m = (insn >> 20) & 1;
+        let h = (insn >> 11) & 1;
+        let (idx, rm) = match size {
+            1 => ((h << 2) | (l << 1) | m, ((insn >> 16) & 0xF) as usize),
+            2 => ((h << 1) | l, (((m << 4) | ((insn >> 16) & 0xF)) as usize)),
+            _ => (h, (((m << 4) | ((insn >> 16) & 0xF)) as usize)),
+        };
+        let opc = (insn >> 12) & 0xF;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let emask: u128 = if esize == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << esize) - 1
+        };
+        let elem_b = (cpu.v[rm] >> (idx * esize)) & emask;
+        let a_reg = cpu.v[rn];
+        let d_reg = cpu.v[rd];
+        // FP by-element: FMLA/FMLS/FMULX (U=0), FMUL (U=1), S/D only.
+        if size >= 2 && matches!((u, opc), (false, 1) | (false, 5) | (false, 9) | (true, 9)) {
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let at = lane * esize;
+                let av = (a_reg >> at) & emask;
+                let dv = (d_reg >> at) & emask;
+                let bits: u128 = if esize == 32 {
+                    let a = f32::from_bits(av as u32);
+                    let b = f32::from_bits(elem_b as u32);
+                    let d = f32::from_bits(dv as u32);
+                    let r = match (u, opc) {
+                        (false, 1) => a.mul_add(b, d),
+                        (false, 5) => (-a).mul_add(b, d),
+                        (false, 9) => {
+                            if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+                                2.0f32.copysign(a * b)
+                            } else {
+                                a * b
+                            }
+                        }
+                        _ => a * b,
+                    };
+                    r.to_bits() as u128
+                } else {
+                    let a = f64::from_bits(av as u64);
+                    let b = f64::from_bits(elem_b as u64);
+                    let d = f64::from_bits(dv as u64);
+                    let r = match (u, opc) {
+                        (false, 1) => a.mul_add(b, d),
+                        (false, 5) => (-a).mul_add(b, d),
+                        (false, 9) => {
+                            if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+                                2.0f64.copysign(a * b)
+                            } else {
+                                a * b
+                            }
+                        }
+                        _ => a * b,
+                    };
+                    r.to_bits() as u128
+                };
+                out |= (bits & emask) << at;
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // Integer by-element, non-long: MLA/MLS (U=1), MUL,
+        // SQDMULH, SQRDMULH (U=0), H/S only.
+        if size <= 2 && matches!((u, opc), (true, 0) | (true, 4) | (false, 8) | (false, 12) | (false, 13)) {
+            if scalar && opc != 12 && opc != 13 {
+                return None; // no scalar MLA/MLS/MUL by element
+            }
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let sb = sign_extend_128(elem_b, esize as usize);
+            let sat = |v: i128| -> u128 {
+                let lo = -(1i128 << (esize - 1));
+                let hi = (1i128 << (esize - 1)) - 1;
+                (v.clamp(lo, hi) as u128) & emask
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let at = lane * esize;
+                let av = (a_reg >> at) & emask;
+                let dv = (d_reg >> at) & emask;
+                let v = match opc {
+                    0 => dv.wrapping_add(av.wrapping_mul(elem_b)) & emask,
+                    4 => dv.wrapping_sub(av.wrapping_mul(elem_b)) & emask,
+                    8 => av.wrapping_mul(elem_b) & emask,
+                    12 => sat((2 * sign_extend_128(av, esize as usize) * sb) >> esize),
+                    _ => sat(
+                        (2 * sign_extend_128(av, esize as usize) * sb + (1i128 << (esize - 1)))
+                            >> esize,
+                    ),
+                };
+                out |= (v & emask) << at;
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // Integer by-element, long: SMLAL/UMLAL, SMLSL/UMLSL,
+        // SMULL/UMULL, SQDMLAL, SQDMLSL, SQDMULL. Q picks the
+        // high half of the narrow source (the "2" forms); the
+        // scalar form widens one lane.
+        if size <= 2 && matches!(opc, 2 | 3 | 6 | 7 | 10 | 11) && !(u && matches!(opc, 3 | 7 | 11)) {
+            let dst_bits = esize * 2;
+            let lanes = if scalar { 1 } else { 128 / dst_bits };
+            let src_off = if q && !scalar { 64 } else { 0 };
+            let dmask: u128 = if dst_bits == 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << dst_bits) - 1
+            };
+            let sb = sign_extend_128(elem_b, esize as usize);
+            let ub = elem_b as i128;
+            let sat = |v: i128| -> u128 {
+                let lo = -(1i128 << (dst_bits - 1));
+                let hi = (1i128 << (dst_bits - 1)) - 1;
+                (v.clamp(lo, hi) as u128) & dmask
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let av = (a_reg >> (src_off + lane * esize)) & emask;
+                let sa = sign_extend_128(av, esize as usize);
+                let ua = av as i128;
+                let dv = (d_reg >> (lane * dst_bits)) & dmask;
+                let old = sign_extend_128(dv, dst_bits as usize);
+                let v = match (u, opc) {
+                    (false, 2) => (old + sa * sb) as u128 & dmask,
+                    (true, 2) => (dv + (ua * ub) as u128) & dmask,
+                    (false, 6) => (old - sa * sb) as u128 & dmask,
+                    (true, 6) => dv.wrapping_sub((ua * ub) as u128) & dmask,
+                    (false, 10) => (sa * sb) as u128 & dmask,
+                    (true, 10) => (ua * ub) as u128 & dmask,
+                    (false, 3) => sat(old + 2 * sa * sb),
+                    (false, 7) => sat(old - 2 * sa * sb),
+                    _ => sat(2 * sa * sb),
+                };
+                out |= (v & dmask) << (lane * dst_bits);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        return None;
+    }
+
+    // AdvSIMD FP three-same (vector and scalar): FADD/FSUB/FABD/
+    // FADDP, FMUL/FMULX, FMLA/FMLS, FMAX/FMIN/FMAXP/FMINP,
+    // FMAXNM/FMINNM, FCMEQ/FCMGE/FCMGT, FACGE/FACGT, FRECPS/
+    // FRSQRTS, FDIV. None of these were decoded before, so any
+    // vectorised float code (node's V8, python's math) faulted.
+    // Layout: 0 Q U 0/1 1110 b23 sz 1 Rm opc(24-31) 1 Rn Rd;
+    // bit 28 is the scalar form.
+    if (insn & 0x8F20_0400) == 0x0E20_0400 && (insn >> 11) & 0x1F >= 24 {
+        let q = (insn >> 30) & 1 != 0;
+        let u = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let b23 = (insn >> 23) & 1 != 0;
+        let dbl = (insn >> 22) & 1 != 0;
+        let opc = (insn >> 11) & 0x1F;
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let esize: u32 = if dbl { 64 } else { 32 };
+        let emask: u128 = if dbl {
+            u64::MAX as u128
+        } else {
+            u32::MAX as u128
+        };
+        let pairwise = u && !b23 && matches!(opc, 26 | 30);
+        if scalar && pairwise {
+            return None; // scalar pairwise has its own encoding
+        }
+        let known = matches!(
+            (u, b23, opc),
+            (false, _, 24)
+                | (false, _, 25)
+                | (false, _, 26)
+                | (true, _, 26)
+                | (false, false, 27)
+                | (true, false, 27)
+                | (false, false, 28)
+                | (true, _, 28)
+                | (true, _, 29)
+                | (false, _, 30)
+                | (true, _, 30)
+                | (false, _, 31)
+                | (true, false, 31)
+        );
+        if !known {
+            return None;
+        }
+        let a_reg = cpu.v[rn];
+        let b_reg = cpu.v[rm];
+        let d_reg = cpu.v[rd];
+        let lanes = if scalar {
+            1
+        } else {
+            (if q { 128 } else { 64 }) / esize
+        };
+        let get = |v: u128, lane: u32| -> f64 {
+            let bits = (v >> (lane * esize)) & emask;
+            if dbl {
+                f64::from_bits(bits as u64)
+            } else {
+                f32::from_bits(bits as u32) as f64
+            }
+        };
+        let fmax = |a: f64, b: f64| -> f64 {
+            if a.is_nan() {
+                b
+            } else if b.is_nan() {
+                a
+            } else if a == b {
+                if a.is_sign_negative() && !b.is_sign_negative() {
+                    b
+                } else {
+                    a
+                }
+            } else {
+                a.max(b)
+            }
+        };
+        let fmin = |a: f64, b: f64| -> f64 {
+            if a.is_nan() {
+                b
+            } else if b.is_nan() {
+                a
+            } else if a == b {
+                if a.is_sign_positive() && b.is_sign_negative() {
+                    b
+                } else {
+                    a
+                }
+            } else {
+                a.min(b)
+            }
+        };
+        let apply = |a: f64, b: f64, d: f64| -> f64 {
+            match (u, b23, opc) {
+                (false, false, 26) | (true, false, 26) => a + b,
+                (false, true, 26) => a - b,
+                (true, true, 26) => (a - b).abs(),
+                (false, false, 27) => {
+                    if (a.is_infinite() && b == 0.0) || (b.is_infinite() && a == 0.0) {
+                        2.0f64.copysign(a * b)
+                    } else {
+                        a * b
+                    }
+                }
+                (true, false, 27) => a * b,
+                (false, false, 25) => a.mul_add(b, d),
+                (false, true, 25) => (-a).mul_add(b, d),
+                (false, false, 24) => {
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        fmax(a, b)
+                    }
+                }
+                (false, true, 24) => {
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        fmin(a, b)
+                    }
+                }
+                (false, false, 30) | (true, false, 30) => fmax(a, b),
+                (false, true, 30) | (true, true, 30) => fmin(a, b),
+                (true, false, 31) => a / b,
+                (false, false, 31) => (-a).mul_add(b, 2.0),
+                (false, true, 31) => (-a).mul_add(b, 3.0) * 0.5,
+                _ => f64::NAN,
+            }
+        };
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            let (a, b) = if pairwise {
+                let half = lanes / 2;
+                if lane < half {
+                    (get(a_reg, 2 * lane), get(a_reg, 2 * lane + 1))
+                } else {
+                    (
+                        get(b_reg, 2 * (lane - half)),
+                        get(b_reg, 2 * (lane - half) + 1),
+                    )
+                }
+            } else {
+                (get(a_reg, lane), get(b_reg, lane))
+            };
+            let d = get(d_reg, lane);
+            let bits: u128 = if matches!(opc, 28 | 29) {
+                let cond = match (u, b23, opc) {
+                    (false, false, 28) => a == b,
+                    (true, false, 28) => a >= b,
+                    (true, true, 28) => a > b,
+                    (true, false, 29) => a.abs() >= b.abs(),
+                    _ => a.abs() > b.abs(),
+                };
+                if cond {
+                    emask
+                } else {
+                    0
+                }
+            } else if dbl {
+                apply(a, b, d).to_bits() as u128
+            } else if opc == 25 {
+                // FMLA/FMLS in f32: single rounding, not via f64.
+                let (a32, b32, d32) = (a as f32, b as f32, d as f32);
+                let r = if b23 {
+                    (-a32).mul_add(b32, d32)
+                } else {
+                    a32.mul_add(b32, d32)
+                };
+                r.to_bits() as u128
+            } else {
+                (apply(a, b, d) as f32).to_bits() as u128
+            };
+            out |= (bits & emask) << (lane * esize);
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD integer three-same forms not covered elsewhere:
+    // SHADD/UHADD, SRHADD/URHADD, SHSUB/UHSUB, SQADD/UQADD,
+    // SQSUB/UQSUB, SMAX/UMAX, SMIN/UMIN, SABD/UABD, SABA/UABA,
+    // SQDMULH/SQRDMULH, and the saturating/rounding register
+    // shifts SQSHL/UQSHL, SRSHL/URSHL, SQRSHL/UQRSHL (SSHL/USHL
+    // live in their own handler below). Same layout as FP
+    // three-same but opc < 24 and size is the element size.
+    if (insn & 0x8F20_0400) == 0x0E20_0400
+        && matches!((insn >> 11) & 0x1F, 0 | 1 | 2 | 4 | 5 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 22 | 23)
+    {
+        let q = (insn >> 30) & 1 != 0;
+        let u = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let opc = (insn >> 11) & 0x1F;
+        if opc == 23 {
+            // ADDP (vector pairwise add). The scalar D form
+            // has bit 10 clear and is handled with the
+            // two-register miscellaneous group below.
+            if u || scalar {
+                return None;
+            }
+            let esize: u32 = 8 << size;
+            let lanes = (if q { 128 } else { 64 }) / esize;
+            let emask: u128 = if esize == 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << esize) - 1
+            };
+            let a_reg = cpu.v[((insn >> 5) & 31) as usize];
+            let b_reg = cpu.v[((insn >> 16) & 31) as usize];
+            let mut result: u128 = 0;
+            for i in 0..lanes {
+                let src = if i < lanes / 2 { a_reg } else { b_reg };
+                let j = (i % (lanes / 2)) * 2;
+                let lo = (src >> (j * esize)) & emask;
+                let hi = (src >> ((j + 1) * esize)) & emask;
+                result |= ((lo + hi) & emask) << (i * esize);
+            }
+            cpu.v[(insn & 31) as usize] = result;
+            return Some(Step::Continue);
+        }
+        if scalar && !matches!(opc, 1 | 5 | 9 | 10 | 11 | 22) {
+            return None;
+        }
+        // Halving/max/min/absolute-difference forms stop at S;
+        // SQDMULH is H/S only. Anything else is not this family.
+        if (size == 3 && matches!(opc, 0 | 2 | 4 | 12 | 13 | 14 | 15 | 22))
+            || (size == 0 && opc == 22)
+        {
+            return None;
+        }
+        let esize: u32 = 8 << size;
+        let emask: u128 = if esize == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << esize) - 1
+        };
+        let rm = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let a_reg = cpu.v[rn];
+        let b_reg = cpu.v[rm];
+        let d_reg = cpu.v[rd];
+        let lanes = if scalar {
+            1
+        } else {
+            (if q { 128 } else { 64 }) / esize
+        };
+        let sat_s = |v: i128| -> u128 {
+            let lo = -(1i128 << (esize - 1));
+            let hi = (1i128 << (esize - 1)) - 1;
+            (v.clamp(lo, hi) as u128) & emask
+        };
+        let sat_u = |v: i128| -> u128 {
+            let hi = (1i128 << esize) - 1;
+            (v.clamp(0, hi) as u128) & emask
+        };
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            let at = lane * esize;
+            let av = (a_reg >> at) & emask;
+            let bv = (b_reg >> at) & emask;
+            let dv = (d_reg >> at) & emask;
+            let sa = sign_extend_128(av, esize as usize);
+            let sb = sign_extend_128(bv, esize as usize);
+            let ua = av as i128;
+            let ub = bv as i128;
+            let v: u128 = match opc {
+                0 => {
+                    if u {
+                        ((ua + ub) >> 1) as u128
+                    } else {
+                        ((sa + sb) >> 1) as u128
+                    }
+                }
+                2 => {
+                    if u {
+                        ((ua + ub + 1) >> 1) as u128
+                    } else {
+                        ((sa + sb + 1) >> 1) as u128
+                    }
+                }
+                4 => {
+                    if u {
+                        ((ua - ub) >> 1) as u128
+                    } else {
+                        ((sa - sb) >> 1) as u128
+                    }
+                }
+                1 => {
+                    if u {
+                        sat_u(ua + ub)
+                    } else {
+                        sat_s(sa + sb)
+                    }
+                }
+                5 => {
+                    if u {
+                        sat_u(ua - ub)
+                    } else {
+                        sat_s(sa - sb)
+                    }
+                }
+                12 => {
+                    if u {
+                        ua.max(ub) as u128
+                    } else {
+                        sa.max(sb) as u128
+                    }
+                }
+                13 => {
+                    if u {
+                        ua.min(ub) as u128
+                    } else {
+                        sa.min(sb) as u128
+                    }
+                }
+                14 => {
+                    if u {
+                        (ua - ub).abs() as u128
+                    } else {
+                        (sa - sb).abs() as u128
+                    }
+                }
+                15 => {
+                    let diff = if u { (ua - ub).abs() } else { (sa - sb).abs() };
+                    dv.wrapping_add(diff as u128)
+                }
+                22 => {
+                    if u {
+                        sat_s((2 * sa * sb + (1i128 << (esize - 1))) >> esize)
+                    } else {
+                        sat_s((2 * sa * sb) >> esize)
+                    }
+                }
+                // Register shifts: the shift amount is the signed
+                // value in the matching lane of Rm.
+                9 | 10 | 11 => {
+                    let shift = sb as i64;
+                    let rounding = opc != 9;
+                    let saturating = opc != 10;
+                    if shift >= 0 {
+                        if shift >= esize as i64 {
+                            // Shifting by the full lane width or
+                            // more: saturate to the rail (or zero
+                            // for the non-saturating rounding form).
+                            if !saturating {
+                                0
+                            } else if u {
+                                if ua == 0 { 0 } else { emask }
+                            } else if sa > 0 {
+                                (1u128 << (esize - 1)) - 1
+                            } else if sa < 0 {
+                                1u128 << (esize - 1)
+                            } else {
+                                0
+                            }
+                        } else if u {
+                            let wide = ua << shift;
+                            if saturating {
+                                sat_u(wide)
+                            } else {
+                                (wide as u128) & emask
+                            }
+                        } else {
+                            let wide = sa << shift;
+                            if saturating {
+                                sat_s(wide)
+                            } else {
+                                (wide as u128) & emask
+                            }
+                        }
+                    } else {
+                        let s = (-shift) as u32;
+                        let round_bit: i128 = if rounding && s >= 1 && s < 127 {
+                            1i128 << (s - 1)
+                        } else {
+                            0
+                        };
+                        if u {
+                            let r = if s >= 128 {
+                                0
+                            } else {
+                                (ua + round_bit) >> s
+                            };
+                            if saturating {
+                                sat_u(r)
+                            } else {
+                                (r as u128) & emask
+                            }
+                        } else {
+                            let r = if s >= 127 {
+                                if sa < 0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            } else {
+                                (sa + round_bit) >> s
+                            };
+                            if saturating {
+                                sat_s(r)
+                            } else {
+                                (r as u128) & emask
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            };
+            out |= (v & emask) << at;
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD SHLL/SHLL2: zero-extend the narrow lanes (Q selects
+    // the high half of the source) and shift left by the narrow
+    // element size into double-width lanes. Distinct encoding from
+    // SSHLL/USHLL, whose shift field cannot express shift == esize;
+    // clang's frontend faulted on `shll v2.2d, v3.2s, #32`
+    // (0x2ea13862). size (bits23-22) is the narrow element size
+    // 8/16/32; size == 3 is not SHLL. Must precede the
+    // two-register miscellaneous block below, whose mask also
+    // matches this encoding and would return None for it.
+    if (insn & 0xBF3F_FC00) == 0x2E21_3800 && (insn >> 22) & 3 != 3 {
+        let q = (insn >> 30) & 1 != 0;
+        let src_bits = 8usize << ((insn >> 22) & 3);
+        let dst_bits = src_bits * 2;
+        let lanes = 64 / src_bits;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src_off = if q { 64 } else { 0 };
+        let src = cpu.v[rn];
+        let src_mask = (1u128 << src_bits) - 1;
+        let mut out: u128 = 0;
+        for lane in 0..lanes {
+            let elem = (src >> (src_off + lane * src_bits)) & src_mask;
+            out |= (elem << src_bits) << (lane * dst_bits);
+        }
+        cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD two-register miscellaneous, FP and integer forms
+    // not covered elsewhere, plus scalar pairwise and FP
+    // reductions. Layout: 0 Q U 0/1 1110 size 10000 opcode 10
+    // Rn Rd (bits 21-17 = 10000); scalar pairwise / FMAXV /
+    // FMINV use bits 21-17 = 11000 instead. Vector FABS/FNEG/
+    // FSQRT/FRINT*/FCVTN/FCVTL/FRECPE/FRSQRTE and FP
+    // compare-against-zero were all missing, as were SUQADD/
+    // USQADD, SQABS/SQNEG, SADDLP/UADDLP/SADALP/UADALP and RBIT.
+    if (insn & 0x8F00_0C00) == 0x0E00_0800
+        && matches!((insn >> 17) & 0x1F, 0b10000 | 0b11000)
+    {
+        let q = (insn >> 30) & 1 != 0;
+        let u = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let size = (insn >> 22) & 3;
+        let opc = (insn >> 12) & 0x1F;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src = cpu.v[rn];
+        let dst = cpu.v[rd];
+        if (insn >> 17) & 0x1F == 0b11000 {
+            // Scalar pairwise FADDP/FMAXP/FMINP (bit 28 set) and
+            // FMAXV/FMINV/FMAXNMV/FMINNMV reductions (bit 28
+            // clear, U=1, .4S source).
+            if scalar {
+                // ADDP (scalar integer): U=0, size=11,
+                // opcode 11011 in this same space.
+                if !u && opc == 27 && size == 3 {
+                    cpu.v[rd] = (src as u64).wrapping_add((src >> 64) as u64) as u128;
+                    return Some(Step::Continue);
+                }
+                if !u || !matches!(opc, 13 | 15) {
+                    return None;
+                }
+                let dbl = size & 1 != 0;
+                let esize: u32 = if dbl { 64 } else { 32 };
+                let emask: u128 = if dbl {
+                    u64::MAX as u128
+                } else {
+                    u32::MAX as u128
+                };
+                let get = |lane: u32| -> f64 {
+                    let bits = (src >> (lane * esize)) & emask;
+                    if dbl {
+                        f64::from_bits(bits as u64)
+                    } else {
+                        f32::from_bits(bits as u32) as f64
+                    }
+                };
+                let (a, b) = (get(0), get(1));
+                let r = if opc == 13 {
+                    a + b
+                } else if size & 2 != 0 {
+                    if a.is_nan() {
+                        b
+                    } else if b.is_nan() {
+                        a
+                    } else {
+                        a.min(b)
+                    }
+                } else if a.is_nan() {
+                    b
+                } else if b.is_nan() {
+                    a
+                } else {
+                    a.max(b)
+                };
+                cpu.v[rd] = if dbl {
+                    r.to_bits() as u128
+                } else {
+                    (r as f32).to_bits() as u128
+                };
+                return Some(Step::Continue);
+            }
+            if !u || !q || !matches!(opc, 12 | 15) || !matches!(size, 0 | 2) {
+                return None;
+            }
+            let mut acc = f32::from_bits(src as u32) as f64;
+            for lane in 1..4 {
+                let v = f32::from_bits((src >> (lane * 32)) as u32) as f64;
+                acc = if opc == 12 {
+                    // FMAXNMV/FMINNMV: NaN propagates.
+                    if acc.is_nan() || v.is_nan() {
+                        f64::NAN
+                    } else if size == 2 {
+                        acc.min(v)
+                    } else {
+                        acc.max(v)
+                    }
+                } else if acc.is_nan() {
+                    v
+                } else if v.is_nan() {
+                    acc
+                } else if size == 2 {
+                    acc.min(v)
+                } else {
+                    acc.max(v)
+                };
+            }
+            cpu.v[rd] = (acc as f32).to_bits() as u128;
+            return Some(Step::Continue);
+        }
+        // FCVTN/FCVTN2/FCVTL/FCVTL2: size=01, opcode 10110/10111.
+        // Q selects the high half (source for FCVTN2, destination
+        // for FCVTL2).
+        if !u && !scalar && size == 1 && matches!(opc, 22 | 23) {
+            if opc == 22 {
+                let mut out: u128 = if q { dst & (u64::MAX as u128) } else { 0 };
+                for lane in 0..2 {
+                    let v = f64::from_bits((src >> (lane * 64)) as u64) as f32;
+                    let at = if q { 64 + lane * 32 } else { lane * 32 };
+                    out |= (v.to_bits() as u128) << at;
+                }
+                cpu.v[rd] = out;
+            } else {
+                let src_off = if q { 64 } else { 0 };
+                let mut out: u128 = 0;
+                for lane in 0..2 {
+                    let v = f32::from_bits((src >> (src_off + lane * 32)) as u32) as f64;
+                    out |= (v.to_bits() as u128) << (lane * 64);
+                }
+                cpu.v[rd] = out;
+            }
+            return Some(Step::Continue);
+        }
+        // SADDLP/UADDLP/SADALP/UADALP: pairwise add widening.
+        // size is the source element size; destination lanes
+        // are twice as wide and fill the Q-selected width.
+        if !scalar && matches!(opc, 2 | 6) && size != 3 {
+            let src_bits: u32 = 8 << size;
+            let dst_bits = src_bits * 2;
+            let lanes = (if q { 128 } else { 64 }) / dst_bits;
+            let smask: u128 = (1u128 << src_bits) - 1;
+            let dmask: u128 = if dst_bits == 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << dst_bits) - 1
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let e0 = (src >> ((2 * lane) * src_bits)) & smask;
+                let e1 = (src >> ((2 * lane + 1) * src_bits)) & smask;
+                let sum = if u {
+                    (e0 + e1) as i128
+                } else {
+                    sign_extend_128(e0, src_bits as usize)
+                        + sign_extend_128(e1, src_bits as usize)
+                };
+                let old = if opc == 6 {
+                    sign_extend_128((dst >> (lane * dst_bits)) & dmask, dst_bits as usize)
+                } else {
+                    0
+                };
+                out |= (((old + sum) as u128) & dmask) << (lane * dst_bits);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // RBIT (byte reverse bits): size=01, opcode 00101, U=1.
+        if u && !scalar && size == 1 && opc == 5 {
+            let bytes = if q { 16 } else { 8 };
+            let mut out: u128 = 0;
+            for i in 0..bytes {
+                let b = (src >> (i * 8)) as u8;
+                out |= (b.reverse_bits() as u128) << (i * 8);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // SUQADD/USQADD (opc 3) and SQABS/SQNEG (opc 7): integer
+        // saturating forms, every element size, scalar allowed.
+        if matches!(opc, 3 | 7) {
+            let esize: u32 = 8 << size;
+            let emask: u128 = if esize == 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << esize) - 1
+            };
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let sat_s = |v: i128| -> u128 {
+                let lo = -(1i128 << (esize - 1));
+                let hi = (1i128 << (esize - 1)) - 1;
+                (v.clamp(lo, hi) as u128) & emask
+            };
+            let sat_u = |v: i128| -> u128 {
+                let hi = (1i128 << esize) - 1;
+                (v.clamp(0, hi) as u128) & emask
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let at = lane * esize;
+                let sv = (src >> at) & emask;
+                let dv = (dst >> at) & emask;
+                let ss = sign_extend_128(sv, esize as usize);
+                let ds = sign_extend_128(dv, esize as usize);
+                let v = match (opc, u) {
+                    // SUQADD: signed dest + unsigned source.
+                    (3, false) => sat_s(ds + sv as i128),
+                    // USQADD: unsigned dest + signed source.
+                    (3, true) => sat_u(dv as i128 + ss),
+                    // SQABS / SQNEG.
+                    (7, false) => sat_s(ss.abs()),
+                    _ => sat_s(-ss),
+                };
+                out |= (v & emask) << at;
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // FCVTNS/FCVTMS/FCVTPS/FCVTAS and unsigned forms.
+        // size bit 0 is sz (0=S, 1=D); size bit 1 separates
+        // FCVTNS (opc 26, bit clear) from FCVTPS (set) and
+        // FCVTMS (opc 27, clear) from FCVTZS (set, handled
+        // by the vcvt handler above, as is SCVTF opc 29).
+        if matches!(opc, 26 | 27 | 28) && !(opc == 27 && size >= 2) {
+            let dbl = size & 1 != 0;
+            let esize: u32 = if dbl { 64 } else { 32 };
+            if !scalar && dbl && !q {
+                return None;
+            }
+            let emask: u128 = if dbl {
+                u64::MAX as u128
+            } else {
+                u32::MAX as u128
+            };
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let bits = (src >> (lane * esize)) & emask;
+                let a = if dbl {
+                    f64::from_bits(bits as u64)
+                } else {
+                    f32::from_bits(bits as u32) as f64
+                };
+                let r = if a.is_nan() {
+                    0.0
+                } else {
+                    match (opc, size >= 2) {
+                        (26, false) => a.round_ties_even(),
+                        (26, true) => a.ceil(),
+                        (27, _) => a.floor(),
+                        _ => a.round(), // FCVTAS: ties away
+                    }
+                };
+                let v: u128 = if u {
+                    let max = if dbl { u64::MAX as f64 } else { u32::MAX as f64 };
+                    if r <= 0.0 {
+                        0
+                    } else if r >= max {
+                        max as u64 as u128
+                    } else {
+                        r as u64 as u128
+                    }
+                } else if dbl {
+                    if r <= i64::MIN as f64 {
+                        i64::MIN as u64 as u128
+                    } else if r >= i64::MAX as f64 {
+                        i64::MAX as u128
+                    } else {
+                        (r as i64) as u64 as u128
+                    }
+                } else if r <= i32::MIN as f64 {
+                    (i32::MIN as u32) as u128
+                } else if r >= i32::MAX as f64 {
+                    (i32::MAX as u32) as u128
+                } else {
+                    (r as i32 as u32) as u128
+                };
+                out |= (v & emask) << (lane * esize);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // FP two-register misc. size bit 1 is set for the
+        // fabs/fneg/fsqrt/compare/estimate group (size 10=S,
+        // 11=D); FRINT uses size bit 0 as sz and bit 1 as part
+        // of the rounding mode.
+        let fp_kind = match (u, opc) {
+            (false, 15) => Some(0), // FABS
+            (true, 15) => Some(1),  // FNEG
+            (true, 31) => Some(2),  // FSQRT
+            (false, 29) => Some(3), // FRECPE
+            (true, 29) => Some(4),  // FRSQRTE
+            (false, 13) => Some(5), // FCMEQ #0
+            (true, 13) => Some(6),  // FCMLE #0
+            (false, 12) => Some(7), // FCMGT #0
+            (true, 12) => Some(8),  // FCMGE #0
+            (false, 14) => Some(9), // FCMLT #0
+            _ => None,
+        };
+        if let Some(kind) = fp_kind {
+            if size < 2 {
+                return None;
+            }
+            let dbl = size == 3;
+            let esize: u32 = if dbl { 64 } else { 32 };
+            let emask: u128 = if dbl {
+                u64::MAX as u128
+            } else {
+                u32::MAX as u128
+            };
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let bits = (src >> (lane * esize)) & emask;
+                let a = if dbl {
+                    f64::from_bits(bits as u64)
+                } else {
+                    f32::from_bits(bits as u32) as f64
+                };
+                let out_bits: u128 = if kind >= 5 {
+                    let cond = match kind {
+                        5 => a == 0.0,
+                        6 => a <= 0.0,
+                        7 => a > 0.0,
+                        8 => a >= 0.0,
+                        _ => a < 0.0,
+                    };
+                    if cond {
+                        emask
+                    } else {
+                        0
+                    }
+                } else {
+                    // FRECPE/FRSQRTE are architecturally defined
+                    // estimates; 1/x and 1/sqrt(x) in higher
+                    // precision land within a few ulp of the
+                    // table estimate, and the Newton steps that
+                    // always follow converge to the same result.
+                    let r = match kind {
+                        0 => a.abs(),
+                        1 => -a,
+                        2 => a.sqrt(),
+                        3 => 1.0 / a,
+                        _ => 1.0 / a.sqrt(),
+                    };
+                    if dbl {
+                        r.to_bits() as u128
+                    } else {
+                        (r as f32).to_bits() as u128
+                    }
+                };
+                out |= (out_bits & emask) << (lane * esize);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // Vector FRINTN/P/M/Z/A/X/I (scalar forms are the
+        // 0x1E24xxxx encodings handled above).
+        if !scalar && matches!(opc, 24 | 25) {
+            let dbl = size & 1 != 0;
+            let esize: u32 = if dbl { 64 } else { 32 };
+            let emask: u128 = if dbl {
+                u64::MAX as u128
+            } else {
+                u32::MAX as u128
+            };
+            let lanes = (if q { 128 } else { 64 }) / esize;
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let bits = (src >> (lane * esize)) & emask;
+                let a = if dbl {
+                    f64::from_bits(bits as u64)
+                } else {
+                    f32::from_bits(bits as u32) as f64
+                };
+                let r = match (u, size & 2 != 0, opc) {
+                    (false, false, 24) => a.round_ties_even(), // N
+                    (false, true, 24) => a.ceil(),             // P
+                    (false, false, 25) => a.floor(),           // M
+                    (false, true, 25) => a.trunc(),            // Z
+                    (true, false, 24) => a.round(),            // A
+                    _ => a.round_ties_even(),                  // X/I
+                };
+                let out_bits = if dbl {
+                    r.to_bits() as u128
+                } else {
+                    (r as f32).to_bits() as u128
+                };
+                out |= (out_bits & emask) << (lane * esize);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        return None;
+    }
+
     // UMOV / SMOV (SIMD lane -> general): e.g. MOV W1, V31.S[2] = 0x0e143fe1,
-    // MOV X0, V0.D[1] = 0x4e183c00. imm5's lowest set bit picks the element
-    // size (B/H/S/D), the remaining high bits are the lane index. U=1 sign-extends.
-    if (insn & 0x9FE0_FC00) == 0x0E00_3C00 {
-        let sign_extend = (insn >> 29) & 1 != 0;
+    // MOV X0, V0.D[1] = 0x4e183c00, SMOV X0, V1.S[1] = 0x4e0c2c20.
+    // imm5's lowest set bit picks the element size (B/H/S/D), the
+    // remaining high bits are the lane index. imm4 distinguishes
+    // SMOV (0101, sign-extend to the destination width) from UMOV
+    // (0111, zero-extend); Q selects a 64-bit destination. SMOV was
+    // not decoded at all before (only the UMOV imm4 was matched).
+    if (insn & 0x9FE0_8400) == 0x0E00_0400 && matches!((insn >> 11) & 0xF, 5 | 7) {
+        let sign_extend = (insn >> 11) & 0xF == 5;
+        let dest64 = (insn >> 30) & 1 != 0;
         let imm5 = (insn >> 16) & 0x1F;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = insn & 31;
@@ -1240,12 +2609,11 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         };
         let elem = (src >> shift) & mask;
         let value = if sign_extend && size_bits < 64 {
-            let signed = (elem << (64 - size_bits)) as u64 as i64 >> (64 - size_bits);
-            signed as u64 as u32 as u64
+            sign_extend_128(elem, size_bits as usize) as u64
         } else {
             elem as u64
         };
-        cpu.wx(rd, value, size_bits == 64);
+        cpu.wx(rd, value, dest64);
         return Some(Step::Continue);
     }
 
@@ -1262,7 +2630,9 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             (16, imm5 >> 2)
         } else if imm5 & 4 != 0 {
             (32, imm5 >> 3)
-        } else if imm5 & 16 != 0 {
+        } else if imm5 & 8 != 0 {
+            // D[0] has imm5 = 01000; only checking bit 4 (D[1])
+            // left MOV Vd.D[0], Xn undefined.
             (64, imm5 >> 4)
         } else {
             return None;
@@ -1347,12 +2717,18 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // DUP (element -> vector): e.g. DUP V29.2D, V26.D[0] = 0x4e08075d, the
-    // broadcast glibc's SIMD memset opens with. Same imm5 size/index
-    // decoding as UMOV; the chosen lane replicates across the
-    // destination arrangement (16 bytes with Q, else 8).
-    if (insn & 0x9FE0_FC00) == 0x0E00_0400 {
+    // DUP (element -> vector) and DUP/MOV (element -> scalar):
+    // e.g. DUP V29.2D, V26.D[0] = 0x4e08075d, the broadcast glibc's
+    // SIMD memset opens with, and MOV S15, V31.S[3] = 0x5e1c07ef,
+    // the first instruction python3 faulted on. Same imm5
+    // size/index decoding as UMOV. Bit 28 is the scalar form: the
+    // destination is just the element, zero-extended -- decoding
+    // it as a vector broadcast (Q=1) replicated the lane across
+    // the whole register instead. Vector form replicates across
+    // the destination arrangement (16 bytes with Q, else 8).
+    if (insn & 0x8FE0_FC00) == 0x0E00_0400 {
         let q = (insn >> 30) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
         let imm5 = (insn >> 16) & 0x1F;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
@@ -1375,6 +2751,10 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             (1u128 << size_bits) - 1
         };
         let elem = (src >> shift) & mask;
+        if scalar {
+            cpu.v[rd] = elem;
+            return Some(Step::Continue);
+        }
         let lanes = (if q { 128 } else { 64 }) / size_bits;
         let mut out: u128 = 0;
         for lane in 0..lanes {
@@ -1386,7 +2766,11 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
 
     // AdvSIMD shift left long by immediate: SSHLL/USHLL (and SSHLL2/USHLL2
     // share the Q bit, which selects the high half of the source).
-    if (insn & 0xDF00_FC00) == 0x0F00_A400 {
+    // immh == 0 is the modified-immediate class instead: movi
+    // v0.8h, #4, lsl #8 shares this mask, and decoding it as SSHLL
+    // zeroed liblzma's probability table (every probability became
+    // 0, so LZMA decode failed with "compressed data is corrupt").
+    if (insn & 0x9F00_FC00) == 0x0F00_A400 && (insn >> 19) & 0xF != 0 {
         let q = (insn >> 30) & 1 != 0;
         let unsigned = (insn >> 29) & 1 != 0;
         let imm7 = (insn >> 16) & 0x7F;
@@ -1420,21 +2804,31 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // SIMD shift right by immediate (SSHR/USHR and the accumulating
-    // SSRA/USRA), vector and scalar forms: e.g. USHR D30, D27, #8 =
-    // 0x7f78077e (the scalar form glibc's memset uses), USHR V30.4S,
-    // V27.4S, #8 = 0x6f38077e. bit28 selects scalar, bit29 unsigned
-    // (logical; clear is arithmetic), bit12 accumulate. immh:immb is
-    // (2*esize - shift); immh's highest set bit picks the element size.
+    // SIMD shift by immediate, vector and scalar forms: SSHR/USHR,
+    // SSRA/USRA (accumulating), SRSHR/URSHR and SRSRA/URSRA
+    // (rounding), SRI, SHL, SLI. e.g. USHR D30, D27, #8 =
+    // 0x7f78077e (the scalar form glibc's memset uses), USRA
+    // V20.4S, V23.4S, #1 = 0x6f3f16f4. bit28 selects scalar, bit29
+    // unsigned (logical; clear is arithmetic), opcode bits15-11
+    // pick the variant. For right shifts immh:immb is
+    // (2*esize - shift); for left shifts it is (esize + shift);
+    // immh's highest set bit picks the element size either way.
     // immh == 0 is not a shift at all: the same mask space holds MOVI
     // (handled below), so an immh of 0 must fall through, not return.
-    if (insn & 0x8F80_FC00) == 0x0F00_0400 && (insn >> 19) & 0xF != 0 {
+    if (insn & 0x8F80_0400) == 0x0F00_0400
+        && (insn >> 19) & 0xF != 0
+        && matches!((insn >> 11) & 0x1F, 0 | 2 | 4 | 6 | 8 | 10)
+    {
         let q = (insn >> 30) & 1 != 0;
         let unsigned = (insn >> 29) & 1 != 0;
         let scalar = (insn >> 28) & 1 != 0;
         let immh = (insn >> 19) & 0xF;
         let imm7 = (insn >> 16) & 0x7F;
-        let accumulate = (insn >> 12) & 1 != 0;
+        let opcode = (insn >> 11) & 0x1F;
+        let accumulate = matches!(opcode, 2 | 6);
+        let rounding = matches!(opcode, 4 | 6);
+        let insert = matches!(opcode, 8 | 10) && unsigned;
+        let left = opcode == 10;
         let rn = ((insn >> 5) & 31) as usize;
         let rd = (insn & 31) as usize;
         let esize: u32 = if immh & 8 != 0 {
@@ -1446,51 +2840,292 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         } else {
             8
         };
-        let shift = 2 * esize - imm7;
+        let shift = if left {
+            imm7 - esize
+        } else {
+            2 * esize - imm7
+        };
         let src = cpu.v[rn];
         let lanes = if scalar {
             1
         } else {
             (if q { 128 } else { 64 }) / esize
         };
-        let lane_mask: u128 = (1u128 << esize) - 1;
-        let mut out: u128 = if accumulate { cpu.v[rd] } else { 0 };
+        let lane_mask: u128 = if esize == 128 {
+            u128::MAX
+        } else {
+            (1u128 << esize) - 1
+        };
+        let mut out: u128 = if accumulate || insert { cpu.v[rd] } else { 0 };
         for lane in 0..lanes {
             let at = lane * esize;
             let elem = (src >> at) & lane_mask;
-            let shifted = if shift >= esize {
+            let old = (out >> at) & lane_mask;
+            let shifted = if left {
+                (elem << shift) & lane_mask
+            } else if shift >= esize {
                 // Shifting a lane by its full width: logical gives 0,
                 // arithmetic gives the sign bit replicated.
-                if unsigned {
+                if unsigned || opcode == 8 {
                     0
                 } else if (elem >> (esize - 1)) & 1 == 1 {
                     lane_mask
                 } else {
                     0
                 }
-            } else if unsigned {
-                elem >> shift
             } else {
-                // Arithmetic shift within the lane: sign-extend first.
-                let signed = match esize {
-                    8 => elem as u8 as i8 as i64,
-                    16 => elem as u16 as i16 as i64,
-                    32 => elem as u32 as i32 as i64,
-                    _ => elem as u64 as i64,
+                // Rounding forms add 1 << (shift-1) before shifting.
+                let round_bit = if rounding && shift > 0 {
+                    1u128 << (shift - 1)
+                } else {
+                    0
                 };
-                (signed >> shift) as u64 as u128 & lane_mask
+                if unsigned || opcode == 8 {
+                    (elem + round_bit) >> shift
+                } else {
+                    // Arithmetic shift within the lane: sign-extend first.
+                    let signed = sign_extend_128(elem, esize as usize);
+                    ((signed + round_bit as i128) >> shift) as u128 & lane_mask
+                }
             };
             let merged = if accumulate {
-                (((out >> at) & lane_mask) + shifted) & lane_mask
+                (old + shifted) & lane_mask
+            } else if insert {
+                // SRI keeps the top `shift` bits of the destination;
+                // SLI keeps the bottom `shift` bits.
+                if left {
+                    shifted | (old & ((1u128 << shift) - 1))
+                } else {
+                    shifted | (old & !(lane_mask >> shift))
+                }
             } else {
                 shifted
             };
             out = (out & !(lane_mask << at)) | (merged << at);
         }
-        if !accumulate && !scalar && !q {
+        if !accumulate && !insert && !scalar && !q {
             out &= u64::MAX as u128;
         }
         cpu.v[rd] = out;
+        return Some(Step::Continue);
+    }
+
+    // AdvSIMD shift-by-immediate forms the handler above does
+    // not cover: SQSHLU, SQSHL/UQSHL (saturating left shift),
+    // the narrowing shifts SHRN/RSHRN/SQSHRN/UQSHRN/SQSHRUN and
+    // rounding variants (only plain SHRN was decoded, in its
+    // own handler below), and fixed-point SCVTF/UCVTF/FCVTZS/
+    // FCVTZU. Same class layout: immh:immb encodes the element
+    // size and shift; opcode is bits 15-11.
+    if (insn & 0x8F80_0400) == 0x0F00_0400
+        && (insn >> 19) & 0xF != 0
+        && matches!((insn >> 11) & 0x1F, 12 | 14 | 16 | 17 | 18 | 19 | 28 | 31)
+    {
+        let q = (insn >> 30) & 1 != 0;
+        let u = (insn >> 29) & 1 != 0;
+        let scalar = (insn >> 28) & 1 != 0;
+        let immh = (insn >> 19) & 0xF;
+        let imm7 = (insn >> 16) & 0x7F;
+        let opc = (insn >> 11) & 0x1F;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let src = cpu.v[rn];
+        // Fixed-point conversions: sz is bit 22,
+        // fbits = 2*esize - imm7 (imm7 is 64-fbits for S,
+        // 128-fbits for D).
+        if opc == 28 || opc == 31 {
+            let dbl = (insn >> 22) & 1 != 0;
+            let esize: u32 = if dbl { 64 } else { 32 };
+            let fbits = 2 * esize as i32 - imm7 as i32;
+            if !(1..=64).contains(&fbits) {
+                return None;
+            }
+            let emask: u128 = if dbl {
+                u64::MAX as u128
+            } else {
+                u32::MAX as u128
+            };
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let bits = (src >> (lane * esize)) & emask;
+                let v: u128 = if opc == 28 {
+                    // SCVTF/UCVTF fixed-point: value / 2^fbits.
+                    let f = if u {
+                        bits as f64
+                    } else {
+                        sign_extend_128(bits, esize as usize) as f64
+                    } / (1u64 << fbits.min(63)) as f64
+                        / if fbits == 64 { 2.0 } else { 1.0 };
+                    if dbl {
+                        f.to_bits() as u128
+                    } else {
+                        (f as f32).to_bits() as u128
+                    }
+                } else {
+                    // FCVTZS/FCVTZU fixed-point: trunc(value * 2^fbits),
+                    // saturating to the destination integer range.
+                    let f = if dbl {
+                        f64::from_bits(bits as u64)
+                    } else {
+                        f32::from_bits(bits as u32) as f64
+                    };
+                    let scaled = f * (1u64 << fbits.min(63)) as f64
+                        * if fbits == 64 { 2.0 } else { 1.0 };
+                    if scaled.is_nan() {
+                        0
+                    } else if u {
+                        let max = if dbl { u64::MAX as f64 } else { u32::MAX as f64 };
+                        let t = scaled.trunc();
+                        if t <= 0.0 {
+                            0
+                        } else if t >= max {
+                            max as u64 as u128
+                        } else {
+                            t as u64 as u128
+                        }
+                    } else if dbl {
+                        let t = scaled.trunc();
+                        if t <= i64::MIN as f64 {
+                            i64::MIN as u64 as u128
+                        } else if t >= i64::MAX as f64 {
+                            i64::MAX as u128
+                        } else {
+                            (t as i64) as u64 as u128
+                        }
+                    } else {
+                        let t = scaled.trunc();
+                        if t <= i32::MIN as f64 {
+                            (i32::MIN as u32) as u128
+                        } else if t >= i32::MAX as f64 {
+                            (i32::MAX as u32) as u128
+                        } else {
+                            (t as i32 as u32) as u128
+                        }
+                    }
+                };
+                out |= (v & emask) << (lane * esize);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        let esize: u32 = if immh & 8 != 0 {
+            64
+        } else if immh & 4 != 0 {
+            32
+        } else if immh & 2 != 0 {
+            16
+        } else {
+            8
+        };
+        if opc == 12 || opc == 14 {
+            // SQSHLU (opc 12, U=1): signed source, unsigned
+            // saturating destination. SQSHL/UQSHL (opc 14).
+            if opc == 12 && !u {
+                return None;
+            }
+            let shift = imm7 - esize;
+            let emask: u128 = if esize == 64 {
+                u64::MAX as u128
+            } else {
+                (1u128 << esize) - 1
+            };
+            let lanes = if scalar {
+                1
+            } else {
+                (if q { 128 } else { 64 }) / esize
+            };
+            let mut out: u128 = 0;
+            for lane in 0..lanes {
+                let av = (src >> (lane * esize)) & emask;
+                let v = if opc == 12 {
+                    let sa = sign_extend_128(av, esize as usize);
+                    let wide = sa << shift;
+                    let hi = (1i128 << esize) - 1;
+                    (wide.clamp(0, hi) as u128) & emask
+                } else if u {
+                    let wide = (av as i128) << shift;
+                    let hi = (1i128 << esize) - 1;
+                    (wide.clamp(0, hi) as u128) & emask
+                } else {
+                    let sa = sign_extend_128(av, esize as usize);
+                    let wide = sa << shift;
+                    let lo = -(1i128 << (esize - 1));
+                    let hi = (1i128 << (esize - 1)) - 1;
+                    (wide.clamp(lo, hi) as u128) & emask
+                };
+                out |= (v & emask) << (lane * esize);
+            }
+            cpu.v[rd] = out;
+            return Some(Step::Continue);
+        }
+        // Narrowing shifts: esize is the destination element
+        // size, source lanes are twice as wide, shift is
+        // 2*esize-imm7, Q writes the high half of the dest.
+        if scalar {
+            return None;
+        }
+        let dst_bits = esize;
+        let src_bits = esize * 2;
+        if src_bits > 64 {
+            return None;
+        }
+        let shift = 2 * dst_bits - imm7;
+        // The source is always the full 128-bit register; the
+        // narrowed result fills one 64-bit half of the dest.
+        let lanes = 64 / dst_bits;
+        let smask: u128 = if src_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << src_bits) - 1
+        };
+        let dmask: u128 = (1u128 << dst_bits) - 1;
+        let rounding = opc == 17 || opc == 19;
+        let round_bit: i128 = if rounding && shift > 0 {
+            1i128 << (shift - 1)
+        } else {
+            0
+        };
+        let mut result: u128 = 0;
+        for lane in 0..lanes {
+            let av = (src >> (lane * src_bits)) & smask;
+            let sa = sign_extend_128(av, src_bits as usize);
+            let v: u128 = match (u, opc) {
+                // SHRN/RSHRN: arithmetic shift, truncate.
+                (false, 16) | (false, 17) => {
+                    (((sa + round_bit) >> shift) as u128) & dmask
+                }
+                // SQSHRUN/SQRSHRUN: arithmetic shift, saturate unsigned.
+                (true, 16) | (true, 17) => {
+                    let r = (sa + round_bit) >> shift;
+                    let hi = (1i128 << dst_bits) - 1;
+                    (r.clamp(0, hi) as u128) & dmask
+                }
+                // SQSHRN/SQRSHRN: arithmetic shift, saturate signed.
+                (false, 18) | (false, 19) => {
+                    let r = (sa + round_bit) >> shift;
+                    let lo = -(1i128 << (dst_bits - 1));
+                    let hi = (1i128 << (dst_bits - 1)) - 1;
+                    (r.clamp(lo, hi) as u128) & dmask
+                }
+                // UQSHRN/UQRSHRN: logical shift, saturate unsigned.
+                _ => {
+                    let r = (av as i128 + round_bit) >> shift;
+                    let hi = (1i128 << dst_bits) - 1;
+                    (r.clamp(0, hi) as u128) & dmask
+                }
+            };
+            result |= (v & dmask) << (lane * dst_bits);
+        }
+        cpu.v[rd] = if q {
+            (cpu.v[rd] & (u64::MAX as u128)) | (result << 64)
+        } else {
+            result
+        };
         return Some(Step::Continue);
     }
 
@@ -1696,6 +3331,34 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
             return Some(Step::Continue);
         }
     }
+    // SIMD TBL/TBX: byte table lookup over 1-4 consecutive registers
+    // starting at Rn, indexed by Rm bytes; out-of-range indices give
+    // 0 (TBL) or keep the old destination byte (TBX). Compilers emit
+    // it for byte shuffles (e.g. tbl v20.16b, {v25..v28}, v7.16b).
+    if (insn & 0xBF20_8C00) == 0x0E00_0000 {
+        let q = (insn >> 30) & 1 != 0;
+        let rm = ((insn >> 16) & 31) as usize;
+        let len = ((insn >> 13) & 3) as usize;
+        let tbx = (insn >> 12) & 1 != 0;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rd = (insn & 31) as usize;
+        let nbytes = if q { 16 } else { 8 };
+        let table_len = (len + 1) * 16;
+        let idx = cpu.v[rm];
+        let mut res = if tbx { cpu.v[rd] } else { 0 };
+        for i in 0..nbytes {
+            let index = ((idx >> (i * 8)) & 0xFF) as usize;
+            if index < table_len {
+                let reg = cpu.v[(rn + index / 16) & 31];
+                let byte = (reg >> ((index % 16) * 8)) & 0xFF;
+                res = (res & !(0xFFu128 << (i * 8))) | (byte << (i * 8));
+            } else if !tbx {
+                res &= !(0xFFu128 << (i * 8));
+            }
+        }
+        cpu.v[rd] = if q { res } else { res & (u64::MAX as u128) };
+        return Some(Step::Continue);
+    }
     // SIMD EXT (extract): result bytes are a window over Rn||Rm concatenation.
     if (insn & 0xBF20_8000) == 0x2E00_0000 {
         let q = (insn >> 30) & 1 != 0;
@@ -1717,8 +3380,10 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         cpu.v[rd] = res;
         return Some(Step::Continue);
     }
-    // SIMD SHRN / SHRN2: e.g. shrn v5.8b, v2.8h, #0x4 (0x0f0c8445)
-    if (insn & 0xBF80_FC00) == 0x0F00_8400 {
+    // SIMD SHRN / SHRN2: e.g. shrn v5.8b, v2.8h, #0x4 (0x0f0c8445).
+    // immh == 0 is the modified-immediate class instead (movi
+    // v1.8h, #16 shares this mask), so fall through to it below.
+    if (insn & 0xBF80_FC00) == 0x0F00_8400 && (insn >> 19) & 0xF != 0 {
         let q = (insn >> 30) & 1 != 0;
         let immh = (insn >> 19) & 0xF;
         let immhb = (insn >> 16) & 0x7F;
@@ -1752,35 +3417,83 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
-    // SIMD basics: MOVI (e.g. MOVI v31.16b, #0 = 0x4f00041f)
+    // AdvSIMD modified immediate: MOVI/MVN/ORR/BIC (e.g. MOVI
+    // v31.16b, #0 = 0x4f00041f). cmode picks the element size and
+    // shift; cmode bit 0 (outside the 8/64-bit forms) makes it a
+    // read-modify-write ORR (op=0) or BIC (op=1) against the old
+    // destination instead of a plain move. Treating BIC as a move
+    // broke glibc strrchr, which clears bits of its 0x33 match
+    // pattern with `bic v4.8h, #0xf0` between scan blocks — every
+    // result came back as the end of the first aligned block, which
+    // is how dpkg ended up opening '/var/lib/dpkg/st'.
     if (insn & 0x9FF8_0400) == 0x0F00_0400 {
         let q = (insn >> 30) & 1 != 0;
         let op = (insn >> 29) & 1;
         let cmode = (insn >> 12) & 0xF;
         let abc = (insn >> 16) & 7;
         let defgh = (insn >> 5) & 0x1F;
-        let imm8 = ((abc << 5) | defgh) as u8;
+        let imm8 = ((abc << 5) | defgh) as u128;
         let rd = (insn & 31) as usize;
-        let val: u128 = if cmode == 0xE && op == 0 {
-            u128::from_ne_bytes([imm8; 16])
-        } else if cmode == 0xE && op == 1 {
-            let mut v = 0u64;
+        let rep32 = |w: u128| w | (w << 32) | (w << 64) | (w << 96);
+        let rep16 = |h: u128| {
+            let mut v = 0u128;
             for i in 0..8 {
-                if ((imm8 >> i) & 1) != 0 {
-                    v |= 0xFFu64 << (i * 8);
+                v |= h << (i * 16);
+            }
+            v
+        };
+        // (expanded immediate, is read-modify-write)
+        let (imm, rmw) = match cmode {
+            0x0..=0x7 => {
+                let shift = ((cmode >> 1) & 3) * 8;
+                (rep32(imm8 << shift), cmode & 1 != 0)
+            }
+            0x8..=0xB => {
+                let shift = ((cmode >> 1) & 1) * 8;
+                (rep16(imm8 << shift), cmode & 1 != 0)
+            }
+            0xC => (rep32((imm8 << 8) | 0xFF), false),
+            0xD => (rep32((imm8 << 16) | 0xFFFF), false),
+            0xE if op == 0 => (u128::from_ne_bytes([imm8 as u8; 16]), false),
+            0xE => {
+                let mut v = 0u64;
+                for i in 0..8 {
+                    if ((imm8 >> i) & 1) != 0 {
+                        v |= 0xFFu64 << (i * 8);
+                    }
+                }
+                ((v as u128) | ((v as u128) << 64), false)
+            }
+            // cmode 0xF is FMOV (vector, immediate): op=0 is
+            // .4S/.2S, op=1 is .2D, imm8 is VFPExpandImm.
+            0xF => {
+                let imm8 = imm8 as u64;
+                let sign = (imm8 >> 7) & 1;
+                let b = (imm8 >> 6) & 1;
+                let cd = (imm8 >> 4) & 3;
+                let frac = imm8 & 0xF;
+                if op == 1 {
+                    let exp = ((b ^ 1) << 10) | (if b != 0 { 0xFF << 2 } else { 0 }) | cd;
+                    let bits = (sign << 63) | (exp << 52) | (frac << 48);
+                    ((bits as u128) | ((bits as u128) << 64), false)
+                } else {
+                    let exp = ((b ^ 1) << 7) | (if b != 0 { 0x1F << 2 } else { 0 }) | cd;
+                    let bits = (sign << 31) | (exp << 23) | (frac << 19);
+                    (rep32(bits as u128), false)
                 }
             }
-            (v as u128) | ((v as u128) << 64)
-        } else if (cmode & 0x9) == 0x0 && op == 0 {
-            let shift = ((cmode >> 1) & 3) * 8;
-            let w = (imm8 as u32) << shift;
-            (w as u128) | ((w as u128) << 32) | ((w as u128) << 64) | ((w as u128) << 96)
-        } else if (cmode & 0x9) == 0x0 && op == 1 {
-            let shift = ((cmode >> 1) & 3) * 8;
-            let w = !((imm8 as u32) << shift);
-            (w as u128) | ((w as u128) << 32) | ((w as u128) << 64) | ((w as u128) << 96)
+            _ => return None,
+        };
+        let val = if rmw {
+            if op == 0 {
+                cpu.v[rd] | imm // ORR
+            } else {
+                cpu.v[rd] & !imm // BIC
+            }
+        } else if op == 1 && cmode < 0xE {
+            !imm // MVN
         } else {
-            u128::from_ne_bytes([imm8; 16])
+            imm // MOVI
         };
         cpu.v[rd] = if q { val } else { val & (u64::MAX as u128) };
         return Some(Step::Continue);

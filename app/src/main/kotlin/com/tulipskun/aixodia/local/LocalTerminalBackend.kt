@@ -12,10 +12,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,13 +25,21 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The local runtime as a [TerminalBackend]: the one shell that lives inside
- * this process, behind the same contract the engine's WebSocket tabs expose.
+ * The local runtime as a [TerminalBackend]: shells that live inside this
+ * process, behind the same contract the engine's WebSocket tabs expose.
  *
- * There is exactly one tab. Leaving the window destroys the guest (unlike a
- * remote shell, it has no host to keep it), and "new shell" starts it over.
- * Every guest step runs under [runMutex] on IO, so keystrokes, resizes and a
- * restart can never drive the interpreter from two threads at once.
+ * Each tab is its own native runtime instance over the shared rootfs, so
+ * `newSession` opens another shell instead of restarting the one on screen.
+ * A pump drives every running guest on a timer — without it a guest only
+ * advanced on keystrokes, and htop, `tail -f` or a streaming build froze
+ * between them. Every guest step runs under [runMutex] on IO, so the pump,
+ * keystrokes, resizes and tab operations can never drive an interpreter
+ * from two threads at once.
+ *
+ * The tab count is remembered across process death and that many shells are
+ * reopened on the next entry. The guests themselves cannot survive the
+ * process — they are the process — so a restored tab is a fresh shell in
+ * the same rootfs, not the program that was running.
  */
 class LocalTerminalBackend(context: Context) : TerminalBackend {
     private val appContext = context.applicationContext
@@ -54,14 +64,29 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     private val _events = Channel<TabEvent>(Channel.UNLIMITED)
     override val events: Flow<TabEvent> = _events.receiveAsFlow()
 
-    private val outputChannel = Channel<ByteArray>(Channel.UNLIMITED)
     private val sessionModes = ConcurrentHashMap<String, TerminalModes>()
 
-    @Volatile
-    private var handle: Long = 0L
+    /** One tab: a native instance, its output stream and its bookkeeping. */
+    private class Session(val id: String) {
+        val output = Channel<ByteArray>(Channel.UNLIMITED)
 
-    @Volatile
-    private var running = false
+        @Volatile
+        var handle: Long = 0L
+
+        @Volatile
+        var running = false
+
+        @Volatile
+        var readyEvent: TermEvent.Ready? = null
+
+        @Volatile
+        var lastEvent: TermEvent? = null
+    }
+
+    /** Tabs by id, plus their display order. */
+    private val tabs = ConcurrentHashMap<String, Session>()
+    private val tabOrder = java.util.concurrent.CopyOnWriteArrayList<String>()
+    private var nextTabNumber = 1
 
     @Volatile
     private var pendingCols = 80
@@ -72,13 +97,14 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     @Volatile
     private var opened = false
 
-    @Volatile
-    private var readyEvent: TermEvent.Ready? = null
+    private var pumpJob: Job? = null
 
-    @Volatile
-    private var lastEventValue: TermEvent? = null
-
-    private var startJob: Job? = null
+    /**
+     * A local shell is this process: if Android kills the process in the
+     * background the guest dies with it, so the window holds the same
+     * foreground service the remote tabs do.
+     */
+    override val keepProcessAlive: Boolean = true
 
     override fun rememberedModes(id: String): TerminalModes? =
         if (id.isBlank()) null else sessionModes[id]
@@ -88,40 +114,55 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     }
 
     override fun outputFor(id: String): Flow<ByteArray>? =
-        if (id == ID) outputChannel.receiveAsFlow() else null
+        tabs[id]?.output?.receiveAsFlow()
 
-    override fun tabReady(id: String): TermEvent.Ready? =
-        readyEvent.takeIf { id == ID }
+    override fun tabReady(id: String): TermEvent.Ready? = tabs[id]?.readyEvent
 
-    override fun lastEvent(id: String): TermEvent? =
-        lastEventValue.takeIf { id == ID }
+    override fun lastEvent(id: String): TermEvent? = tabs[id]?.lastEvent
 
     override fun open() {
         if (opened) return
         opened = true
-        startJob = scope.launch {
-            runMutex.withLock { startShellLocked() }
+        scope.launch {
+            runMutex.withLock {
+                if (tabs.isEmpty()) {
+                    // Restore as many shells as were open when the process
+                    // last died; at least one, at most a sane handful.
+                    val restore = savedTabCount().coerceIn(1, MAX_TABS)
+                    repeat(restore) { createTabLocked(switchTo = it == 0) }
+                }
+            }
+            startPump()
         }
     }
 
     override fun close() {
         opened = false
-        running = false
+        pumpJob?.cancel()
+        pumpJob = null
         scope.cancel()
-        val h = handle
-        handle = 0L
-        if (h != 0L) runCatching { LocalRuntime.nativeDestroy(h) }
+        for (session in tabs.values) {
+            session.running = false
+            val h = session.handle
+            session.handle = 0L
+            if (h != 0L) runCatching { LocalRuntime.nativeDestroy(h) }
+        }
+        tabs.clear()
+        tabOrder.clear()
+        _sessions.value = emptyList()
+        _activeSessionId.value = ""
         _state.value = TermState.CLOSED
     }
 
     override fun send(bytes: ByteArray): Boolean {
-        val h = handle
-        if (h == 0L || !running) return false
+        val session = tabs[_activeSessionId.value] ?: return false
+        if (session.handle == 0L || !session.running) return false
         scope.launch {
             runMutex.withLock {
-                if (handle == h && running) {
+                val h = session.handle
+                if (h != 0L && session.running) {
                     LocalRuntime.nativeWriteStdin(h, bytes)
-                    runSlicesLocked(h)
+                    runSlicesLocked(session, sliceBudget = INPUT_SLICES)
                 }
             }
         }
@@ -131,7 +172,19 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     override fun resize(cols: Int, rows: Int): Boolean {
         pendingCols = cols.coerceAtLeast(0)
         pendingRows = rows.coerceAtLeast(0)
-        if (running) kick()
+        // Every tab shares the grid size; background TUIs get the new
+        // winsize too, so switching to one does not show a stale layout.
+        scope.launch {
+            runMutex.withLock {
+                for (session in tabs.values) {
+                    val h = session.handle
+                    if (h != 0L && session.running) {
+                        LocalRuntime.nativeSetWinsize(h, pendingCols, pendingRows)
+                        runSlicesLocked(session, sliceBudget = INPUT_SLICES)
+                    }
+                }
+            }
+        }
         return true
     }
 
@@ -140,152 +193,242 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     override fun setAppVisible(visible: Boolean) = Unit
 
     override fun switchSession(id: String) {
-        if (id == ID) _activeSessionId.value = ID
+        if (tabs.containsKey(id)) {
+            _activeSessionId.value = id
+            _state.value = stateFor(tabs.getValue(id))
+        }
     }
 
     override fun newSession() {
         scope.launch {
             runMutex.withLock {
-                destroyLocked()
-                startShellLocked()
+                if (tabs.size >= MAX_TABS) return@withLock
+                createTabLocked(switchTo = true)
+                saveTabCount()
             }
+            startPump()
         }
     }
 
     override fun closeSession(id: String) {
-        if (id != ID) return
-        running = false
-        readyEvent = null
-        lastEventValue = null
-        _sessions.value = emptyList()
-        _activeSessionId.value = ""
-        _state.value = TermState.ENDED
         scope.launch {
-            runMutex.withLock { destroyLocked() }
+            runMutex.withLock {
+                val session = tabs.remove(id) ?: return@withLock
+                tabOrder.remove(id)
+                sessionModes.remove(id)
+                destroyLocked(session)
+                publishTabsLocked()
+                if (_activeSessionId.value == id) {
+                    val next = tabOrder.lastOrNull().orEmpty()
+                    _activeSessionId.value = next
+                    _state.value = tabs[next]?.let { stateFor(it) } ?: TermState.ENDED
+                }
+                saveTabCount()
+            }
         }
     }
 
-    private fun kick() {
-        scope.launch {
-            runMutex.withLock {
-                val h = handle
-                if (h != 0L && running) runSlicesLocked(h)
+    private fun stateFor(session: Session): TermState = when {
+        session.running -> TermState.OPEN
+        session.lastEvent != null -> TermState.ENDED
+        else -> TermState.CONNECTING
+    }
+
+    private fun publishTabsLocked() {
+        _sessions.value = tabOrder.toList()
+        _sessionPids.value = tabOrder.associateWith { 1 }
+    }
+
+    /** Caller holds [runMutex]. Creates a tab and starts its shell. */
+    private suspend fun createTabLocked(switchTo: Boolean) {
+        val id = if (nextTabNumber == 1 && tabs.isEmpty()) ID else "local-${nextTabNumber}"
+        nextTabNumber++
+        val session = Session(id)
+        tabs[id] = session
+        tabOrder += id
+        publishTabsLocked()
+        if (switchTo || _activeSessionId.value.isEmpty()) {
+            _activeSessionId.value = id
+        }
+        startShellLocked(session)
+        if (_activeSessionId.value == id) _state.value = stateFor(session)
+    }
+
+    /**
+     * The pump: every tick, each running guest gets a bounded slice of
+     * interpreter time. A guest blocked on stdin returns from its slice
+     * immediately, so an idle shell costs almost nothing; a busy one
+     * (htop repainting, a build) keeps moving without waiting for a key.
+     * The tick budget is wall-clock, so input latency stays bounded no
+     * matter how many tabs are spinning.
+     */
+    private fun startPump() {
+        if (pumpJob?.isActive == true) return
+        pumpJob = scope.launch {
+            while (isActive && opened) {
+                delay(PUMP_INTERVAL_MS)
+                runMutex.withLock {
+                    val deadline = System.nanoTime() + PUMP_BUDGET_NS
+                    for (id in tabOrder.toList()) {
+                        val session = tabs[id] ?: continue
+                        if (!session.running) continue
+                        runSlicesLocked(session, sliceBudget = PUMP_SLICES, deadlineNs = deadline)
+                        if (System.nanoTime() >= deadline) break
+                    }
+                }
             }
         }
     }
 
     /** Caller holds [runMutex]. Installs the rootfs if needed, loads /bin/sh. */
-    private suspend fun startShellLocked() {
-        running = false
-        readyEvent = null
-        lastEventValue = null
-        _sessions.value = listOf(ID)
-        _activeSessionId.value = ID
-        _detail.value = ""
-        _state.value = TermState.CONNECTING
+    private suspend fun startShellLocked(session: Session) {
+        session.running = false
+        session.readyEvent = null
+        session.lastEvent = null
+        if (_activeSessionId.value == session.id) {
+            _detail.value = ""
+            _state.value = TermState.CONNECTING
+        }
 
         val loadError = LocalRuntime.ensureLoaded().exceptionOrNull()
         if (loadError != null) {
-            failLocked("Failed to load local runtime: ${loadError.message ?: loadError}")
+            failLocked(session, "Failed to load local runtime: ${loadError.message ?: loadError}")
             return
         }
         if (!LocalRuntime.isInstalled(appContext)) {
             val installResult = if (RootfsInstaller.hasBundledAsset(appContext)) {
-                RootfsInstaller.extractFromAssets(appContext) { msg -> emitLine(msg) }
+                RootfsInstaller.extractFromAssets(appContext) { msg -> emitLine(session, msg) }
             } else {
-                RootfsInstaller.downloadAndExtract(appContext) { msg -> emitLine(msg) }
+                RootfsInstaller.downloadAndExtract(appContext) { msg -> emitLine(session, msg) }
             }
             val err = installResult.exceptionOrNull()
             if (err != null) {
-                failLocked("Rootfs install failed: ${err.message ?: err}")
+                failLocked(session, "Rootfs install failed: ${err.message ?: err}")
                 return
             }
         }
         val h = LocalRuntime.nativeCreate(LocalRuntime.rootfsDir(appContext).absolutePath)
         if (h == 0L) {
-            failLocked("Failed to create local runtime instance.")
+            failLocked(session, "Failed to create local runtime instance.")
             return
         }
-        handle = h
+        session.handle = h
         LocalRuntime.nativeSetWinsize(h, pendingCols, pendingRows)
-        val r = LocalRuntime.nativeRunElf(h, "/bin/sh", 200_000)
-        drainLocked(h)
+        val r = LocalRuntime.nativeRunElf(h, "/bin/sh", SLICE_STEPS)
+        drainLocked(session)
         if (r != -5) {
-            onGuestExitLocked(r)
+            onGuestExitLocked(session, r)
             return
         }
-        running = true
+        session.running = true
         val ready = TermEvent.Ready(
             shell = "/bin/sh",
             cwd = "/root",
             cols = pendingCols,
             rows = pendingRows,
-            id = ID,
+            id = session.id,
             pid = 1,
         )
-        readyEvent = ready
-        _state.value = TermState.OPEN
-        _events.trySend(TabEvent(ID, ready))
+        session.readyEvent = ready
+        if (_activeSessionId.value == session.id) _state.value = TermState.OPEN
+        _events.trySend(TabEvent(session.id, ready))
         // The first slice may already have produced a prompt; keep going
         // until the guest blocks for input or exits.
-        runSlicesLocked(h)
+        runSlicesLocked(session, sliceBudget = INPUT_SLICES)
     }
 
-    /** Caller holds [runMutex]. Runs slices until the guest blocks or exits. */
-    private fun runSlicesLocked(h: Long) {
+    /**
+     * Caller holds [runMutex]. Runs slices until the guest blocks, exits,
+     * or the budget is spent. A slice that produced output earns another:
+     * a program printing a screenful should not wait for the next tick.
+     */
+    private fun runSlicesLocked(
+        session: Session,
+        sliceBudget: Int,
+        deadlineNs: Long = Long.MAX_VALUE,
+    ) {
+        val h = session.handle
+        if (h == 0L || !session.running) return
         LocalRuntime.nativeSetWinsize(h, pendingCols, pendingRows)
-        var guard = 0
-        while (guard++ < 200 && handle == h && running) {
-            val r = LocalRuntime.nativeRun(h, 200_000)
-            drainLocked(h)
+        var slices = 0
+        while (slices++ < sliceBudget && session.handle == h && session.running) {
+            val r = LocalRuntime.nativeRun(h, SLICE_STEPS)
+            val produced = drainLocked(session)
             if (r != -5) {
-                onGuestExitLocked(r)
+                onGuestExitLocked(session, r)
                 return
             }
+            if (!produced && slices >= MIN_SLICES) break
+            if (slices >= MIN_SLICES && System.nanoTime() >= deadlineNs) break
         }
     }
 
-    private fun drainLocked(h: Long) {
+    /** Returns true when the guest had output waiting. */
+    private fun drainLocked(session: Session): Boolean {
+        val h = session.handle
+        if (h == 0L) return false
         val stdout = LocalRuntime.nativeDrainStdout(h)
-        if (stdout.isNotEmpty()) {
-            outputChannel.trySend(normalizeCrlf(stdout))
-        }
+        if (stdout.isEmpty()) return false
+        session.output.trySend(normalizeCrlf(stdout))
+        return true
     }
 
-    private fun onGuestExitLocked(result: Int) {
-        running = false
+    private fun onGuestExitLocked(session: Session, result: Int) {
+        session.running = false
         val event = if (result == -6) {
             TermEvent.Failed("local runtime fault")
         } else {
             TermEvent.Exit(result.coerceAtLeast(0))
         }
-        lastEventValue = event
-        _state.value = TermState.ENDED
-        _events.trySend(TabEvent(ID, event))
+        session.lastEvent = event
+        if (_activeSessionId.value == session.id) _state.value = TermState.ENDED
+        _events.trySend(TabEvent(session.id, event))
     }
 
-    private fun failLocked(message: String) {
-        emitLine(message)
+    private fun failLocked(session: Session, message: String) {
+        emitLine(session, message)
         val event = TermEvent.Failed(message)
-        lastEventValue = event
-        _detail.value = message
-        _state.value = TermState.ENDED
-        _events.trySend(TabEvent(ID, event))
+        session.lastEvent = event
+        if (_activeSessionId.value == session.id) {
+            _detail.value = message
+            _state.value = TermState.ENDED
+        }
+        _events.trySend(TabEvent(session.id, event))
     }
 
-    private fun destroyLocked() {
-        running = false
-        val h = handle
-        handle = 0L
+    private fun destroyLocked(session: Session) {
+        session.running = false
+        val h = session.handle
+        session.handle = 0L
         if (h != 0L) LocalRuntime.nativeDestroy(h)
     }
 
-    private fun emitLine(text: String) {
-        outputChannel.trySend(normalizeCrlf((text + "\n").toByteArray(Charsets.UTF_8)))
+    private fun emitLine(session: Session, text: String) {
+        session.output.trySend(normalizeCrlf((text + "\n").toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun savedTabCount(): Int =
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_TAB_COUNT, 1)
+
+    private fun saveTabCount() {
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_TAB_COUNT, tabs.size.coerceAtLeast(1))
+            .apply()
     }
 
     companion object {
         const val ID = "local"
+        private const val MAX_TABS = 8
+        private const val SLICE_STEPS = 200_000
+        private const val MIN_SLICES = 4
+        private const val INPUT_SLICES = 200
+        private const val PUMP_SLICES = 60
+        private const val PUMP_INTERVAL_MS = 50L
+        private const val PUMP_BUDGET_NS = 40_000_000L
+        private const val PREFS = "local_terminal"
+        private const val KEY_TAB_COUNT = "tab_count"
     }
 }
 

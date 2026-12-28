@@ -9,3 +9,7 @@ description = "CPU + syscall engine that runs unmodified aarch64 Linux binaries 
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1

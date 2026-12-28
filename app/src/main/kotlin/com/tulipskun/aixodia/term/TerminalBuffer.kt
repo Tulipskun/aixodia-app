@@ -21,6 +21,15 @@ class TerminalRow(columns: Int) {
     var bg = IntArray(columns) { TerminalColors.DEFAULT_BG }
     var flags = ByteArray(columns)
 
+    /** Underline style per cell (SGR 4:x): 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed. */
+    var underlineStyle = ByteArray(columns)
+
+    /** Underline colour per cell (SGR 58); 0 means "same as the foreground". */
+    var underlineColor = IntArray(columns)
+
+    /** Extra per-cell flags that did not fit [flags]: bit 0 is overline (SGR 53). */
+    var extraFlags = ByteArray(columns)
+
     /** True when this row wrapped into the next, for copy and reflow. */
     var wrapped = false
 
@@ -35,6 +44,11 @@ class TerminalRow(columns: Int) {
 
     private var combining: HashMap<Int, StringBuilder>? = null
 
+    /** OSC 8 hyperlink target per cell; only cells inside a link have an entry. */
+    private var links: HashMap<Int, String>? = null
+
+    fun linkAt(col: Int): String? = links?.get(col)
+
     fun resize(newColumns: Int) {
         if (newColumns == columns) return
         val oldChars = chars
@@ -42,18 +56,28 @@ class TerminalRow(columns: Int) {
         val oldFg = fg
         val oldBg = bg
         val oldFlags = flags
+        val oldUnderlineStyle = underlineStyle
+        val oldUnderlineColor = underlineColor
+        val oldExtraFlags = extraFlags
         chars = IntArray(newColumns) { SPACE }
         width = ByteArray(newColumns) { 1 }
         fg = IntArray(newColumns) { TerminalColors.DEFAULT_FG }
         bg = IntArray(newColumns) { TerminalColors.DEFAULT_BG }
         flags = ByteArray(newColumns)
+        underlineStyle = ByteArray(newColumns)
+        underlineColor = IntArray(newColumns)
+        extraFlags = ByteArray(newColumns)
         val keep = minOf(newColumns, columns)
         System.arraycopy(oldChars, 0, chars, 0, keep)
         System.arraycopy(oldWidth, 0, width, 0, keep)
         System.arraycopy(oldFg, 0, fg, 0, keep)
         System.arraycopy(oldBg, 0, bg, 0, keep)
         System.arraycopy(oldFlags, 0, flags, 0, keep)
+        System.arraycopy(oldUnderlineStyle, 0, underlineStyle, 0, keep)
+        System.arraycopy(oldUnderlineColor, 0, underlineColor, 0, keep)
+        System.arraycopy(oldExtraFlags, 0, extraFlags, 0, keep)
         combining?.keys?.removeAll { it >= newColumns }
+        links?.keys?.removeAll { it >= newColumns }
         columns = newColumns
         lastWritten = minOf(lastWritten, newColumns - 1)
     }
@@ -65,8 +89,12 @@ class TerminalRow(columns: Int) {
             fg[i] = fgColor
             bg[i] = bgColor
             flags[i] = 0
+            underlineStyle[i] = 0
+            underlineColor[i] = 0
+            extraFlags[i] = 0
         }
         combining = null
+        links = null
         wrapped = false
         lastWritten = -1
     }
@@ -92,12 +120,26 @@ class TerminalRow(columns: Int) {
         val out = StringBuilder(lastWritten + 1)
         for (c in 0..lastWritten) {
             val cp = chars[c]
-            if (cp != 0) out.appendCodePoint(cp)
+            if (cp != 0) {
+                out.appendCodePoint(cp)
+                combiningAt(c)?.let { out.append(it) }
+            }
         }
         return out.toString().trim()
     }
 
-    fun setChar(col: Int, codePoint: Int, cellWidth: Int, fgColor: Int, bgColor: Int, attr: Int) {
+    fun setChar(
+        col: Int,
+        codePoint: Int,
+        cellWidth: Int,
+        fgColor: Int,
+        bgColor: Int,
+        attr: Int,
+        underline: Int = 0,
+        underlineCol: Int = 0,
+        extra: Int = 0,
+        link: String? = null,
+    ) {
         if (col < 0 || col >= columns) return
         clearCombining(col)
         chars[col] = codePoint
@@ -105,6 +147,10 @@ class TerminalRow(columns: Int) {
         fg[col] = fgColor
         bg[col] = bgColor
         flags[col] = attr.toByte()
+        underlineStyle[col] = underline.toByte()
+        underlineColor[col] = underlineCol
+        extraFlags[col] = extra.toByte()
+        setLink(col, link)
         lastWritten = maxOf(lastWritten, col + cellWidth - 1)
         // A wide glyph owns the cell after it; that cell draws nothing.
         if (cellWidth == 2 && col + 1 < columns) {
@@ -114,6 +160,22 @@ class TerminalRow(columns: Int) {
             fg[col + 1] = fgColor
             bg[col + 1] = bgColor
             flags[col + 1] = attr.toByte()
+            underlineStyle[col + 1] = underline.toByte()
+            underlineColor[col + 1] = underlineCol
+            extraFlags[col + 1] = extra.toByte()
+            setLink(col + 1, link)
+        }
+    }
+
+    private fun setLink(col: Int, link: String?) {
+        if (link == null) {
+            links?.let {
+                it.remove(col)
+                if (it.isEmpty()) links = null
+            }
+        } else {
+            val map = links ?: HashMap<Int, String>().also { links = it }
+            map[col] = link
         }
     }
 
@@ -125,11 +187,15 @@ class TerminalRow(columns: Int) {
         if (end >= lastWritten) lastWritten = minOf(lastWritten, from - 1)
         for (i in maxOf(0, from)..end) {
             clearCombining(i)
+            setLink(i, null)
             chars[i] = SPACE
             width[i] = 1
             fg[i] = fgColor
             bg[i] = bgColor
             flags[i] = 0
+            underlineStyle[i] = 0
+            underlineColor[i] = 0
+            extraFlags[i] = 0
         }
     }
 
@@ -156,9 +222,56 @@ class TerminalRow(columns: Int) {
         System.arraycopy(other.fg, 0, fg, 0, columns)
         System.arraycopy(other.bg, 0, bg, 0, columns)
         System.arraycopy(other.flags, 0, flags, 0, columns)
+        System.arraycopy(other.underlineStyle, 0, underlineStyle, 0, columns)
+        System.arraycopy(other.underlineColor, 0, underlineColor, 0, columns)
+        System.arraycopy(other.extraFlags, 0, extraFlags, 0, columns)
         wrapped = other.wrapped
         lastWritten = other.lastWritten
         combining = other.combining?.let { HashMap(it) }
+        links = other.links?.let { HashMap(it) }
+    }
+
+    /**
+     * Shifts cells right from [col] by [count], carrying every per-cell
+     * attribute (combining marks and links included) with its glyph. The
+     * caller blanks the gap.
+     */
+    fun shiftRight(col: Int, count: Int) {
+        val n = count.coerceAtMost(columns - col)
+        if (n <= 0) return
+        for (i in columns - 1 downTo col + n) copyCell(i - n, i)
+        shiftMaps(col, n)
+    }
+
+    /** Shifts cells left into [col] by [count]; the caller blanks the tail. */
+    fun shiftLeft(col: Int, count: Int) {
+        val n = count.coerceAtMost(columns - col)
+        if (n <= 0) return
+        for (i in col until columns - n) copyCell(i + n, i)
+        shiftMaps(col + n, -n)
+    }
+
+    private fun copyCell(from: Int, to: Int) {
+        chars[to] = chars[from]; width[to] = width[from]
+        fg[to] = fg[from]; bg[to] = bg[from]; flags[to] = flags[from]
+        underlineStyle[to] = underlineStyle[from]
+        underlineColor[to] = underlineColor[from]
+        extraFlags[to] = extraFlags[from]
+    }
+
+    private fun shiftMaps(fromCol: Int, delta: Int) {
+        combining = shiftMap(combining, fromCol, delta)
+        links = shiftMap(links, fromCol, delta)
+    }
+
+    private fun <V> shiftMap(map: HashMap<Int, V>?, fromCol: Int, delta: Int): HashMap<Int, V>? {
+        if (map == null) return null
+        val moved = HashMap<Int, V>()
+        for ((col, value) in map) {
+            val next = if (col >= fromCol) col + delta else col
+            if (next in 0 until columns) moved[next] = value
+        }
+        return moved.ifEmpty { null }
     }
 
     companion object {
@@ -311,7 +424,13 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
                 for (r in 0 until cursorRow) lines[r].clearCells(0, last, fgColor, bgColor)
                 lines[cursorRow].clearCells(0, cursorCol, fgColor, bgColor)
             }
-            2, 3 -> for (r in 0 until rows) lines[r].clearCells(0, last, fgColor, bgColor)
+            2 -> for (r in 0 until rows) lines[r].clearCells(0, last, fgColor, bgColor)
+            // ED 3 is "clear screen and scrollback": `clear` and tmux's
+            // clear-history send it, and the history must actually go.
+            3 -> {
+                for (r in 0 until rows) lines[r].clearCells(0, last, fgColor, bgColor)
+                scrollback.clear()
+            }
         }
     }
 
@@ -319,28 +438,18 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
         if (row !in 0 until rows) return
         val line = lines[row]
         val n = count.coerceAtMost(columns - col)
-        for (i in columns - 1 downTo col + n) {
-            line.chars[i] = line.chars[i - n]; line.width[i] = line.width[i - n]
-            line.fg[i] = line.fg[i - n]; line.bg[i] = line.bg[i - n]; line.flags[i] = line.flags[i - n]
-        }
+        line.shiftRight(col, n)
         if (line.lastWritten >= col) line.lastWritten = minOf(columns - 1, line.lastWritten + n)
         line.clearCells(col, col + n - 1, fgColor, bgColor)
-        // continuation cells introduced at the edge are not worth repairing;
-        // the next full redraw settles them.
-        line.clearCombining(col)
     }
 
     fun deleteChars(row: Int, col: Int, count: Int, fgColor: Int, bgColor: Int) {
         if (row !in 0 until rows) return
         val line = lines[row]
         val n = count.coerceAtMost(columns - col)
-        for (i in col until columns - n) {
-            line.chars[i] = line.chars[i + n]; line.width[i] = line.width[i + n]
-            line.fg[i] = line.fg[i + n]; line.bg[i] = line.bg[i + n]; line.flags[i] = line.flags[i + n]
-        }
+        line.shiftLeft(col, n)
         if (line.lastWritten >= col) line.lastWritten = maxOf(col - 1, line.lastWritten - n)
         line.clearCells(columns - n, columns - 1, fgColor, bgColor)
-        line.clearCombining(columns - n)
     }
 
     fun insertLines(row: Int, count: Int, fgColor: Int, bgColor: Int) {

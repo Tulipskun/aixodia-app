@@ -1,9 +1,12 @@
 pub mod cpu;
 pub mod cpu_ext;
+pub mod dbt;
 pub mod elf;
 #[cfg(target_os = "android")]
 pub mod jni;
 pub mod memory;
+pub mod namespace;
+pub mod procfs;
 pub mod runtime;
 pub mod syscall;
 pub mod tty;
@@ -111,6 +114,90 @@ mod tests {
         assert_eq!(cpu.rx(3), 14);
         assert_eq!(cpu.rx(4), 198);
         assert_eq!(cpu.rx(5), 61);
+    }
+
+    #[test]
+    fn simd_modified_immediate_bic_and_orr_are_read_modify_write() {
+        // glibc strrchr clears bits of its 0x33 match pattern with
+        // `bic v4.8h, #0xf0` between scan blocks; decoding BIC as a
+        // plain MOVI made strrchr return the end of the first aligned
+        // block and dpkg open '/var/lib/dpkg/st'.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), crate::cpu::Step::Continue);
+        };
+        // movi v4.16b, #0x33
+        run(&mut cpu, &mut mem, 0x4F01_E664);
+        assert_eq!(cpu.v[4], u128::from_ne_bytes([0x33; 16]));
+        // bic v4.8h, #0xf0  -> 0x3333 & !0x00f0 = 0x3303 per halfword
+        run(&mut cpu, &mut mem, 0x6F07_9604);
+        assert_eq!(cpu.v[4], 0x3303_3303_3303_3303_3303_3303_3303_3303);
+        // orr v4.8h, #0xf0, lsl #8 -> 0x3303 | 0xf000 = 0xf303
+        run(&mut cpu, &mut mem, 0x4F07_B604);
+        assert_eq!(cpu.v[4], 0xF303_F303_F303_F303_F303_F303_F303_F303);
+        // mvn v5.4s, #0x0f -> !0x0000000f per word
+        run(&mut cpu, &mut mem, 0x6F00_05E5);
+        assert_eq!(cpu.v[5] as u64, 0xFFFF_FFF0_FFFF_FFF0);
+        // movi v0.8h, #4, lsl #8 -> 0x0400 per halfword (the
+        // probability-table initialiser in liblzma; decoding it as
+        // zero made every LZMA probability 0 and decode fail).
+        run(&mut cpu, &mut mem, 0x4F00_A480);
+        assert_eq!(cpu.v[0], 0x0400_0400_0400_0400_0400_0400_0400_0400);
+    }
+
+    #[test]
+    fn simd_three_different_saddw_widens_the_narrow_source() {
+        // saddw v31.2d, v31.2d, v30.2s (0x0ebe13ff) is in glibc's
+        // word-at-a-time string code; missing it killed tar/getent.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        cpu.v[31] = (10u128) | (20u128 << 64);
+        // v30.2s low half: -3, 7 (high half must be ignored, Q=0)
+        cpu.v[30] = 0x0000_0007_FFFF_FFFD | (0x1234_5678_9ABC_DEF0u128 << 64);
+        mem.write_u32(base, 0x0EBE_13FF).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[31], 7 | (27u128 << 64));
+        // saddw2 (Q=1) takes the high narrow half: 0x9abcdef0 sign-
+        // extended, 0x12345678.
+        mem.write_u32(base + 4, 0x4EBE_13FF).unwrap();
+        cpu.pc = base + 4;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        let lo = (7i128 + (0x9ABC_DEF0u32 as i32 as i128)) as u128 as u64;
+        assert_eq!(cpu.v[31] as u64, lo);
+        assert_eq!((cpu.v[31] >> 64) as u64, 27 + 0x1234_5678);
+    }
+
+    #[test]
+    fn simd_cnt_and_scalar_compare_against_zero() {
+        // cnt v31.8b, v31.8b counts affinity-mask bits in glibc
+        // after sched_getaffinity; cmeq d31, d31, #0 is in perl.
+        // Both faulted as undefined and killed dpkg's helpers.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        cpu.v[31] = 0xFF0F_3333_0102_0408;
+        mem.write_u32(base, 0x0E20_5BFF).unwrap(); // cnt v31.8b, v31.8b
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[31] as u64, 0x0804_0404_0101_0101);
+        // cmeq d31, d31, #0 with a nonzero lane -> 0, upper half zero
+        mem.write_u32(base + 4, 0x5EE0_9BFF).unwrap();
+        cpu.pc = base + 4;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[31], 0);
+        // and with zero -> all ones in the low lane only
+        mem.write_u32(base + 8, 0x5EE0_9BFF).unwrap();
+        cpu.pc = base + 8;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[31], u64::MAX as u128);
     }
 
     #[test]
@@ -262,7 +349,7 @@ mod tests {
             cpu.wx(0, 0, true);
             cpu.wx(1, req, true);
             cpu.wx(2, ptr, true);
-            match dispatch(cpu, mem, vfs, sigs) {
+            match dispatch(cpu, mem, vfs, sigs, 1, 1) {
                 SysOutcome::Continue(r) => r,
                 SysOutcome::Exit(_) => panic!("unexpected exit"),
             }
@@ -320,17 +407,21 @@ mod tests {
         use crate::syscall::SigAction;
         let base = 0x0040_0000u64;
         let setup_mem = |rt: &mut Runtime| {
-            rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+            rt.proc.mem.map_fixed(base, 16384, Prot::RWX);
             // handler at +0x100: add x0, x0, #100; ret
             rt.proc.mem.write_u32(base + 0x100, 0x9101_9000).unwrap();
             rt.proc.mem.write_u32(base + 0x104, 0xD65F_03C0).unwrap();
             // infinite loop at +0x200: b .
             rt.proc.mem.write_u32(base + 0x200, 0x1400_0000).unwrap();
-            rt.proc.cpu = crate::cpu::Cpu::new(base + 0x200, base + 0x800);
+            rt.proc.cpu = crate::cpu::Cpu::new(base + 0x200, base + 0x3800);
         };
-        // With a handler: ^C delivers signum in x0, handler runs and returns.
+        // With a handler: ^C delivers signum in x0, the handler
+        // clobbers it, and sigreturn restores the interrupted context
+        // whole. (The old delivery left the signum in x0, destroying
+        // e.g. wait4's return value when SIGCHLD landed after it.)
         let mut rt = Runtime::new(PathBuf::from("/tmp"));
         setup_mem(&mut rt);
+        rt.proc.cpu.wx(0, 42, true);
         rt.proc.sigs.handlers.insert(
             2,
             SigAction {
@@ -340,7 +431,7 @@ mod tests {
         );
         rt.proc.vfs.write_stdin(b"\x03");
         assert_eq!(rt.run(10), RunResult::StepLimit);
-        assert_eq!(rt.proc.cpu.rx(0), 102);
+        assert_eq!(rt.proc.cpu.rx(0), 42, "interrupted x0 restored");
         assert_eq!(rt.proc.cpu.pc, base + 0x200);
         // Default disposition: SIGINT terminates with 128+2.
         let mut rt = Runtime::new(PathBuf::from("/tmp"));
@@ -382,6 +473,205 @@ mod tests {
         let child_pid = rt.proc.mem.read_u64(base + 0x40).unwrap();
         assert!(child_pid > 1, "child pid stored, got {child_pid}");
         assert!(rt.proc.children.is_empty());
+    }
+
+    #[test]
+    fn sigsuspend_wakes_on_sigchld_like_dash_wait() {
+        // dash's `wait` builtin: block SIGCHLD, rt_sigsuspend with
+        // the old mask, reap in the handler. rt_sigsuspend used to
+        // return -ENOSYS, so dash busy-looped on it forever and
+        // every `cmd & wait` hung.
+        use crate::syscall::SigAction;
+        let base = 0x0040_0000u64;
+        let insns: [u32; 23] = [
+            movz(8, 220),       // clone
+            SVC0,
+            0xB400_0240,        // cbz x0, child (+18)
+            movz(0, 0),         // SIG_BLOCK
+            adr(1, 0x1F0),      // mask = {SIGCHLD} at +0x200
+            adr(2, 0x1F4),      // oldmask at +0x208
+            movz(3, 8),
+            movz(8, 135),       // rt_sigprocmask
+            SVC0,
+            adr(0, 0x1E4),      // oldmask
+            movz(1, 8),
+            movz(8, 133),       // rt_sigsuspend
+            SVC0,
+            0xB100_101F,        // cmn x0, #4  (x0 == -EINTR?)
+            0x5400_0060,        // b.eq +3
+            movz(0, 1),
+            0x1400_0002,        // b +2
+            movz(0, 0),
+            movz(8, 93),        // exit
+            SVC0,
+            movz(0, 7),         // child: exit 7
+            movz(8, 93),
+            SVC0,
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 16384, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc.mem.write_u32(base + (i as u64) * 4, *w).unwrap();
+        }
+        rt.proc.mem.write_u64(base + 0x200, 1 << 16).unwrap();
+        // SIGCHLD handler at +0x100: just ret.
+        rt.proc.mem.write_u32(base + 0x100, 0xD65F_03C0).unwrap();
+        rt.proc.sigs.handlers.insert(
+            17,
+            SigAction {
+                handler: base + 0x100,
+                ..Default::default()
+            },
+        );
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x3800);
+        assert_eq!(rt.run(1_000_000), RunResult::Exited(0));
+        // sigsuspend restored the pre-suspend mask (SIGCHLD blocked).
+        assert_eq!(rt.proc.sigs.blocked, 1 << 16);
+    }
+
+    #[test]
+    fn nanosleep_waits_and_is_interrupted_by_a_handler() {
+        use crate::syscall::SigAction;
+        let base = 0x0040_0000u64;
+        // Plain sleep: nanosleep({0, 50ms}) returns 0 after ~50ms,
+        // not instantly.
+        let insns: [u32; 6] = [
+            adr(0, 0x200 - 0),
+            adr(1, 0x210 - 4),
+            movz(8, 101),
+            SVC0,
+            movz(8, 93),
+            SVC0,
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc.mem.write_u32(base + (i as u64) * 4, *w).unwrap();
+        }
+        rt.proc.mem.write_u64(base + 0x200, 0).unwrap();
+        rt.proc.mem.write_u64(base + 0x208, 50_000_000).unwrap();
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x800);
+        let start = std::time::Instant::now();
+        assert_eq!(rt.run(10_000_000), RunResult::Exited(0));
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(45),
+            "nanosleep returned after {:?}",
+            start.elapsed()
+        );
+
+        // Interrupted sleep: child kills parent with SIGINT during
+        // a 5s nanosleep; parent must get -EINTR and a rem > 0.
+        let insns: [u32; 20] = [
+            movz(8, 220),       // clone
+            SVC0,
+            0xB400_02A0,        // cbz x0, child (+21 -> patched below)
+            adr(0, 0x200 - 12), // req {5, 0}
+            adr(1, 0x210 - 16), // rem
+            movz(8, 101),
+            SVC0,
+            0xB100_101F,        // cmn x0, #4
+            0x5400_0060,        // b.eq +3
+            movz(0, 1),
+            0x1400_0002,        // b +2
+            movz(0, 0),
+            movz(8, 93),
+            SVC0,
+            movz(0, 1),         // child: kill(1, SIGINT)
+            movz(1, 2),
+            movz(8, 129),
+            SVC0,
+            movz(0, 0),
+            movz(8, 93),
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 16384, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            // child starts at index 14; cbz at index 2.
+            let w = if i == 2 { 0xB400_0000 | (12 << 5) } else { *w };
+            rt.proc.mem.write_u32(base + (i as u64) * 4, w).unwrap();
+        }
+        rt.proc.mem.write_u32(base + 80, SVC0).unwrap(); // child exit svc
+        rt.proc.mem.write_u64(base + 0x200, 5).unwrap();
+        rt.proc.mem.write_u64(base + 0x208, 0).unwrap();
+        rt.proc.mem.write_u32(base + 0x100, 0xD65F_03C0).unwrap();
+        rt.proc.sigs.handlers.insert(
+            2,
+            SigAction {
+                handler: base + 0x100,
+                ..Default::default()
+            },
+        );
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x3800);
+        let start = std::time::Instant::now();
+        assert_eq!(rt.run(10_000_000), RunResult::Exited(0));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(rt.proc.mem.read_u64(base + 0x210).unwrap() > 0, "rem written");
+    }
+
+    #[test]
+    fn stop_cont_and_wuntraced_wait() {
+        let base = 0x0040_0000u64;
+        // Parent: clone; kill(child, SIGSTOP); wait4(-1, &st,
+        // WUNTRACED); kill(child, SIGCONT); kill(child, SIGKILL);
+        // wait4(-1, &st2, 0); exit 0. Child spins.
+        let insns: [u32; 30] = [
+            movz(8, 220), SVC0,          // clone
+            0xB400_0360,                 // cbz x0, child (+27)
+            0xAA00_03F3,                 // mov x19, x0
+            0xAA13_03E0,                 // mov x0, x19
+            movz(1, 19),                 // SIGSTOP
+            movz(8, 129), SVC0,          // kill
+            0x9280_0000,                 // movn x0, #0
+            adr(1, 0x200 - 36),          // &status
+            movz(2, 2),                  // WUNTRACED
+            movz(8, 260), SVC0,          // wait4
+            0xAA13_03E0,                 // mov x0, x19
+            movz(1, 18),                 // SIGCONT
+            movz(8, 129), SVC0,
+            0xAA13_03E0,
+            movz(1, 9),                  // SIGKILL
+            movz(8, 129), SVC0,
+            0x9280_0000,
+            adr(1, 0x208 - 88),          // &status2
+            movz(2, 0),
+            movz(8, 260), SVC0,
+            movz(0, 0),
+            movz(8, 93), SVC0,           // exit 0
+            0x1400_0000,                 // child: b .
+        ];
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        rt.proc.mem.map_fixed(base, 4096, Prot::RWX);
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc.mem.write_u32(base + (i as u64) * 4, *w).unwrap();
+        }
+        rt.proc.cpu = crate::cpu::Cpu::new(base, base + 0x800);
+        assert_eq!(rt.run(10_000_000), RunResult::Exited(0));
+        assert_eq!(
+            rt.proc.mem.read_u32(base + 0x200).unwrap(),
+            (19 << 8) | 0x7f,
+            "WUNTRACED stop status"
+        );
+        assert_eq!(rt.proc.mem.read_u32(base + 0x208).unwrap(), 9);
+    }
+
+    #[test]
+    fn fccmp_conditional_fp_compare() {
+        // fccmp d0, d15, #0, eq = 0x1e6f0400: the word coreutils
+        // sleep faulted on inside glibc strtod.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        cpu.v[0] = 1.0f64.to_bits() as u128;
+        cpu.v[15] = 2.0f64.to_bits() as u128;
+        mem.write_u32(base, 0x1E6F_0400).unwrap();
+        mem.write_u32(base + 4, 0x1E6F_040A).unwrap(); // nzcv = 1010
+        cpu.pc = base;
+        cpu.pstate.z = true; // eq holds: compare 1.0 < 2.0
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert!(cpu.pstate.n && !cpu.pstate.z && !cpu.pstate.c);
+        cpu.pstate.z = false; // eq fails: NZCV = immediate 1010
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert!(cpu.pstate.n && !cpu.pstate.z && cpu.pstate.c && !cpu.pstate.v);
     }
 
     #[test]
@@ -471,6 +761,58 @@ mod tests {
         cpu.pc = base;
         assert_eq!(cpu.step(&mut mem), Step::Continue);
         assert_eq!(cpu.v[30], 0xFF80_0000_0000_0000u128);
+    }
+
+    #[test]
+    fn simd_shll_zero_extends_and_shifts_by_element_size() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        // The exact word clang's frontend faulted on:
+        // SHLL V2.2D, V3.2S, #32 = 0x2ea13862 (assembler-verified).
+        cpu.v[3] = 0xFFFF_FFFF_0000_0001_8000_0000_DEAD_BEEFu128;
+        mem.write_u32(base, 0x2EA1_3862).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(
+            cpu.v[2],
+            (0x8000_0000u128 << 96) | (0xDEAD_BEEFu128 << 32)
+        );
+        // SHLL2 V2.2D, V3.4S, #32 = 0x6ea13862: high half source.
+        mem.write_u32(base, 0x6EA1_3862).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(
+            cpu.v[2],
+            (0xFFFF_FFFFu128 << 96) | (0x0000_0001u128 << 32)
+        );
+        // SHLL V2.8H, V3.8B, #8 = 0x2e213862.
+        cpu.v[3] = 0x0807_0605_0403_0201u128;
+        mem.write_u32(base, 0x2E21_3862).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[2], 0x0800_0700_0600_0500_0400_0300_0200_0100u128);
+    }
+
+    #[test]
+    fn simd_scalar_neg_abs_d_lane() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        // NEG D31, D31 = 0x7ee0bbff, the word cc1 faulted on
+        // compiling a plain mmap test program.
+        cpu.v[31] = 5;
+        mem.write_u32(base, 0x7EE0_BBFF).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[31], (-5i64) as u64 as u128);
+        // ABS D31, D31 = 0x5ee0bbff (assembler form, U clear).
+        mem.write_u32(base, 0x5EE0_BBFF).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), Step::Continue);
+        assert_eq!(cpu.v[31], 5);
     }
 
     #[test]
@@ -591,13 +933,14 @@ mod tests {
             euid: 0,
             gid: 0,
             egid: 0,
+            ..Default::default()
         };
         // statx(AT_FDCWD, "/sub", 0, 0, buf)
         cpu.wx(8, 291, true);
         cpu.wx(0, (-100i64) as u64, true);
         cpu.wx(1, base, true);
         cpu.wx(4, base + 256, true);
-        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
         }
@@ -607,11 +950,213 @@ mod tests {
         // faccessat2 is 439 on aarch64, not 291.
         cpu.wx(8, 439, true);
         cpu.wx(1, base, true);
-        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
         }
         let _ = std::fs::remove_dir_all(vfs.root());
+    }
+
+    #[test]
+    fn copy_file_range_null_offsets_advance_positions() {
+        use crate::syscall::{dispatch, SigState, SysOutcome};
+        use crate::vfs::Vfs;
+        let root = std::env::temp_dir().join(format!("aixodia-cfr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("src"), vec![9u8; 781]).unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        let src = vfs.openat("/src", 0) as i32;
+        let dst = vfs.openat("/dst", 0o101) as i32; // O_WRONLY|O_CREAT
+        assert!(src >= 0 && dst >= 0);
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut sigs = SigState {
+            handlers: std::collections::BTreeMap::new(),
+            blocked: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
+            poll_wait: None,
+            poll_saved_mask: None,
+            poll_interrupted: false,
+            ..Default::default()
+        };
+        let call = |cpu: &mut crate::cpu::Cpu,
+                        mem: &mut GuestMemory,
+                        vfs: &mut Vfs,
+                        sigs: &mut SigState|
+         -> i64 {
+            cpu.wx(8, 285, true);
+            cpu.wx(0, src as u64, true);
+            cpu.wx(1, 0, true); // NULL in offset: file position
+            cpu.wx(2, dst as u64, true);
+            cpu.wx(3, 0, true); // NULL out offset
+            cpu.wx(4, 1 << 20, true);
+            cpu.wx(5, 0, true);
+            match dispatch(cpu, mem, vfs, sigs, 1, 1) {
+                SysOutcome::Continue(r) => r,
+                SysOutcome::Exit(_) => panic!("exit"),
+            }
+        };
+        // coreutils cp loops until 0; NULL-as-0 never reached it.
+        assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs), 781);
+        assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs), 0);
+        assert_eq!(std::fs::metadata(root.join("dst")).unwrap().len(), 781);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn futex_wait_timeout_expires() {
+        use crate::syscall::{dispatch, SigState, SysOutcome, WOULD_BLOCK};
+        use crate::vfs::Vfs;
+        let root = std::env::temp_dir().join(format!("aixodia-futex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        mem.write_u32(base, 0).unwrap();
+        // timespec {0, 0} at base+64: already expired.
+        mem.write_bytes(base + 64, &[0u8; 16]).unwrap();
+        // timespec {60, 0} at base+128.
+        let mut ts = [0u8; 16];
+        ts[0..8].copy_from_slice(&60i64.to_le_bytes());
+        mem.write_bytes(base + 128, &ts).unwrap();
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut sigs = SigState {
+            handlers: std::collections::BTreeMap::new(),
+            blocked: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
+            poll_wait: None,
+            poll_saved_mask: None,
+            poll_interrupted: false,
+            ..Default::default()
+        };
+        let call = |cpu: &mut crate::cpu::Cpu,
+                        mem: &mut GuestMemory,
+                        vfs: &mut Vfs,
+                        sigs: &mut SigState,
+                        timeout: u64|
+         -> i64 {
+            cpu.wx(8, 98, true);
+            cpu.wx(0, base, true);
+            cpu.wx(1, 0, true); // FUTEX_WAIT
+            cpu.wx(2, 0, true);
+            cpu.wx(3, timeout, true);
+            match dispatch(cpu, mem, vfs, sigs, 1, 1) {
+                SysOutcome::Continue(r) => r,
+                SysOutcome::Exit(_) => panic!("exit"),
+            }
+        };
+        assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 128), WOULD_BLOCK);
+        assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 64), -110);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stat_at_follow_resolves_absolute_symlink_in_guest() {
+        use crate::vfs::Vfs;
+        let root =
+            std::env::temp_dir().join(format!("aixodia-statfollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("var/cache/apt/archives")).unwrap();
+        std::fs::create_dir_all(root.join("tmp/stage")).unwrap();
+        std::fs::write(
+            root.join("var/cache/apt/archives/pkg.deb"),
+            vec![3u8; 12345],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/var/cache/apt/archives/pkg.deb",
+            root.join("tmp/stage/00-pkg.deb"),
+        )
+        .unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        // dpkg stats apt's staged absolute symlinks following.
+        let st = vfs.stat_at(-100, "/tmp/stage/00-pkg.deb", true).unwrap();
+        assert_eq!(st.size, 12345);
+        assert_eq!(st.mode & 0o170000, 0o100000);
+        let lst = vfs.stat_at(-100, "/tmp/stage/00-pkg.deb", false).unwrap();
+        assert_eq!(lst.mode & 0o170000, 0o120000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn statx_at_empty_path_stats_the_fd() {
+        use crate::syscall::{dispatch, SigState, SysOutcome};
+        use crate::vfs::Vfs;
+        let root =
+            std::env::temp_dir().join(format!("aixodia-statxfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.rlib"), vec![7u8; 949_818]).unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        let fd = vfs.openat("/lib.rlib", 0);
+        assert!(fd >= 0);
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        mem.write_bytes(base, b"\0").unwrap();
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut sigs = SigState {
+            handlers: std::collections::BTreeMap::new(),
+            blocked: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
+            poll_wait: None,
+            poll_saved_mask: None,
+            poll_interrupted: false,
+            ..Default::default()
+        };
+        // statx(fd, "", AT_EMPTY_PATH, STATX_ALL, buf): rustc
+        // mmaps rlibs at exactly this size.
+        cpu.wx(8, 291, true);
+        cpu.wx(0, fd as u64, true);
+        cpu.wx(1, base, true);
+        cpu.wx(2, 0x1000, true);
+        cpu.wx(3, 0xfff, true);
+        cpu.wx(4, base + 256, true);
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
+            SysOutcome::Continue(r) => assert_eq!(r, 0),
+            SysOutcome::Exit(_) => panic!("exit"),
+        }
+        let st = mem.read_bytes(base + 256, 64).unwrap();
+        let size = i64::from_le_bytes(st[40..48].try_into().unwrap());
+        assert_eq!(size, 949_818, "stx_size must be the file's, not the cwd's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linkat_via_proc_self_fd_and_real_errno() {
+        use crate::vfs::Vfs;
+        let root =
+            std::env::temp_dir().join(format!("aixodia-linkat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pkg.deb"), b"deb-bytes").unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        // apt stages .debs into its dpkg temp dir by linking the
+        // open archive through /proc/self/fd/<n>.
+        let fd = vfs.openat("/pkg.deb", 0) as i32;
+        assert!(fd >= 0, "openat failed: {fd}");
+        let r = vfs.linkat(-100, &format!("/proc/self/fd/{fd}"), -100, "/staged.deb", 0);
+        assert_eq!(r, 0, "linkat via /proc/self/fd failed");
+        assert_eq!(
+            std::fs::read(root.join("staged.deb")).unwrap(),
+            b"deb-bytes"
+        );
+        // Real errno, not a blanket ENOENT: relinking onto an
+        // existing name is EEXIST, a missing source is ENOENT.
+        assert_eq!(vfs.linkat(-100, "/pkg.deb", -100, "/staged.deb", 0), -17);
+        assert_eq!(vfs.linkat(-100, "/missing.deb", -100, "/x.deb", 0), -2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -744,20 +1289,21 @@ mod tests {
             euid: 0,
             gid: 0,
             egid: 0,
+            ..Default::default()
         };
         // Mapped page -> 0 with vec set.
         cpu.wx(8, 232, true);
         cpu.wx(0, base, true);
         cpu.wx(1, 4096, true);
         cpu.wx(2, base + 0x1000, true);
-        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
         }
         assert_eq!(mem.read_u8(base + 0x1000).unwrap(), 1);
         // Unmapped page -> ENOMEM (-12), so grep's address scan terminates.
         cpu.wx(0, 0x1234_0000_0000, true);
-        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs) {
+        match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, -12),
             SysOutcome::Exit(_) => panic!("exit"),
         }
@@ -794,6 +1340,100 @@ mod tests {
         cpu.pc = base;
         assert_eq!(cpu.step(&mut mem), Step::Continue);
         assert_eq!(cpu.rx(3), 0xFFFF_FFFF_FFFF_FF80);
+    }
+
+    #[test]
+    fn remapped_pages_are_zeroed_and_partial_unmap_trims() {
+        let mut mem = GuestMemory::new();
+        let base = 0x0040_0000u64;
+        mem.map_fixed(base, 8192, Prot::RW);
+        mem.write_bytes(base, &[0xAA; 8192]).unwrap();
+        // munmap + mmap at the same address must yield zero pages,
+        // not the previous arena's contents.
+        mem.unmap(base, 8192);
+        mem.map_fixed(base, 8192, Prot::RW);
+        assert_eq!(mem.read_bytes(base, 8192).unwrap(), vec![0u8; 8192]);
+        // A partial unmap removes only its range; the surviving
+        // halves keep their bytes and the hole faults.
+        mem.write_bytes(base, &[0xBB; 8192]).unwrap();
+        mem.unmap(base + 4096, 4096);
+        assert_eq!(mem.read_bytes(base, 4096).unwrap(), vec![0xBBu8; 4096]);
+        assert!(mem.read_bytes(base + 4096, 1).is_err());
+        // MAP_FIXED over part of a region zeroes that part and
+        // preserves the rest (ELF segments share boundary pages).
+        mem.map_fixed(base, 4096, Prot::RW);
+        assert_eq!(mem.read_bytes(base, 4096).unwrap(), vec![0u8; 4096]);
+    }
+
+    #[test]
+    fn tmpfile_survives_fork_child_close_and_links_into_place() {
+        use crate::vfs::Vfs;
+        let root = std::env::temp_dir().join(format!("aixodia-tmpfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lists/partial")).unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        // O_TMPFILE | O_RDWR | O_CLOEXEC, as apt creates its downloads.
+        let fd = vfs.openat("/lists/partial", 0x400000 | 2 | 0x80000) as i32;
+        assert!(fd >= 3, "tmpfile fd: {fd}");
+        assert_eq!(vfs.write(fd, b"release-data"), 12);
+        // The method child inherits the fd and its exec closes the
+        // CLOEXEC copy; that close must not unlink the parent's file.
+        let mut child = vfs.fork_child();
+        child.close_cloexec();
+        drop(child);
+        assert_eq!(
+            vfs.linkat(-100, &format!("/proc/self/fd/{fd}"), -100, "/lists/InRelease", 0),
+            0,
+            "parent links the tmpfile into place after the child closed its copy"
+        );
+        assert_eq!(
+            std::fs::read(root.join("lists/InRelease")).unwrap(),
+            b"release-data"
+        );
+        // Closing the parent's fd afterwards must not delete the
+        // file under its new name.
+        assert_eq!(vfs.close(fd), 0);
+        assert!(root.join("lists/InRelease").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dup3_overwriting_a_pipe_writer_releases_it() {
+        use crate::vfs::Vfs;
+        let mut vfs = Vfs::new(PathBuf::from("/tmp"));
+        let (rd1, wr1) = vfs.pipe();
+        let (_rd2, wr2) = vfs.pipe();
+        // dup2(wr2, wr1) closes the old wr1: pipe1 then has no
+        // writers, so its reader sees EOF instead of blocking forever.
+        assert_eq!(vfs.dup3(wr2, wr1), wr1 as i64);
+        assert_eq!(vfs.pipe_writers(rd1), 0);
+        assert!(vfs.read(rd1, 1).unwrap().is_empty(), "EOF on pipe1");
+    }
+
+    #[test]
+    fn pty_master_and_slave_exchange_bytes() {
+        use crate::vfs::Vfs;
+        let mut vfs = Vfs::new(PathBuf::from("/tmp"));
+        let master = vfs.openat("/dev/ptmx", 2) as i32;
+        assert!(master >= 3, "ptmx fd: {master}");
+        let id = vfs.pty_id(master).expect("master has a pty id");
+        let slave = vfs.openat(&format!("/dev/pts/{id}"), 2) as i32;
+        assert!(slave >= 3 && slave != master);
+        // Slave output is master input and vice versa.
+        assert_eq!(vfs.write(slave, b"dpkg output\n"), 12);
+        assert_eq!(vfs.read(master, 64).unwrap(), b"dpkg output\n");
+        assert_eq!(vfs.write(master, b"y\n"), 2);
+        assert_eq!(vfs.read(slave, 64).unwrap(), b"y\n");
+        // Closing the slave hangs up the master.
+        assert_eq!(vfs.close(slave), 0);
+        assert!(vfs.fd_hangup(master));
+        assert!(vfs.read(master, 64).unwrap().is_empty());
+        // /dev/null and /dev/zero behave as devices, not rootfs files.
+        let null = vfs.openat("/dev/null", 2) as i32;
+        assert!(vfs.read(null, 8).unwrap().is_empty());
+        assert_eq!(vfs.write(null, b"gone"), 4);
+        let zero = vfs.openat("/dev/zero", 0) as i32;
+        assert_eq!(vfs.read(zero, 4).unwrap(), vec![0u8; 4]);
     }
 
     #[test]
@@ -852,4 +1492,863 @@ mod tests {
         assert_eq!(vfs.getdents(99, 4096), Err(-9)); // EBADF
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn dir_cache_sees_create_delete_rename_and_dirfd_fast_path() {
+        use crate::vfs::Vfs;
+
+        let root = std::env::temp_dir().join(format!("aixodia-dircache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/keep"), b"k").unwrap();
+        // Absolute symlink: following it must stay in the rootfs
+        // even on the dirfd fast path (which must fall back).
+        std::os::unix::fs::symlink("/sub/keep", root.join("sub/link")).unwrap();
+
+        let mut vfs = Vfs::new(root.clone());
+        let list = |vfs: &mut Vfs| -> Vec<String> {
+            let fd = vfs.openat("/sub", 0) as i32;
+            let bytes = vfs.getdents(fd, 8192).unwrap();
+            vfs.close(fd);
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                let reclen =
+                    u16::from_le_bytes(bytes[at + 16..at + 18].try_into().unwrap()) as usize;
+                let name = &bytes[at + 19..at + reclen];
+                let end = name.iter().position(|&b| b == 0).unwrap();
+                out.push(String::from_utf8_lossy(&name[..end]).into_owned());
+                at += reclen;
+            }
+            out
+        };
+        assert_eq!(list(&mut vfs), [".", "..", "keep", "link"]);
+        // Second listing is served from the cache; a guest
+        // mutation clears it (syscall layer), a host mutation is
+        // caught by the mtime validation.
+        std::fs::write(root.join("sub/new"), b"n").unwrap();
+        vfs.clear_dir_cache();
+        assert_eq!(list(&mut vfs), [".", "..", "keep", "link", "new"]);
+        std::fs::rename(root.join("sub/new"), root.join("sub/renamed")).unwrap();
+        assert!(list(&mut vfs).contains(&"renamed".to_string()));
+        std::fs::remove_file(root.join("sub/renamed")).unwrap();
+        vfs.clear_dir_cache();
+        assert_eq!(list(&mut vfs), [".", "..", "keep", "link"]);
+
+        // Dirfd-relative stat/open of a plain file (fast path)
+        // and of the absolute symlink (fallback) agree.
+        let dirfd = vfs.openat("/sub", 0) as i32;
+        let st = vfs.stat_at(dirfd, "keep", true).unwrap();
+        assert_eq!(st.size, 1);
+        let st = vfs.stat_at(dirfd, "link", true).unwrap();
+        assert_eq!(st.size, 1, "followed link stats the guest target");
+        let st = vfs.stat_at(dirfd, "link", false).unwrap();
+        assert_eq!(st.mode & 0o170000, 0o120000, "lstat sees the link");
+        let fd = vfs.openat_in(dirfd, "link", 0) as i32;
+        assert!(fd >= 3);
+        assert_eq!(vfs.read(fd, 4).unwrap(), b"k");
+        assert!(vfs.stat_at(dirfd, "missing", true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vfork_suspends_parent_until_child_exits() {
+        // dash spawns external commands with vfork
+        // (CLONE_VM|CLONE_VFORK|SIGCHLD = 0x4111): the child shares
+        // the parent's address space and the kernel suspends the
+        // parent until the child execs or exits. Running the
+        // parent first let it reuse the stack/heap under the
+        // child, faulting the child and smashing the parent's
+        // stack canary (`sh -c 'ls /'` died, direct ls worked).
+        //
+        // Guest: child stores 1 to a shared word and exits; the
+        // parent then loads the word, adds 10, stores it back,
+        // wait4s and exits with the word. Suspended parent sees
+        // 1 and exits 11; a parent that ran first would store 10,
+        // block in wait4, and the child would overwrite with 1.
+        let mut rt = Runtime::new(PathBuf::from("/tmp"));
+        let code_base = 0x0040_0000u64;
+        rt.proc.mem.map_fixed(code_base, 4096, Prot::RWX);
+        // MOVZ X1, #0x40, LSL #16 ; ADD X1, X1, #0x800 -> marker
+        let marker_hi = 0xD2A0_0000 | (0x40 << 5) | 1;
+        let insns: [u32; 31] = [
+            movz(0, 0x4111), // clone flags: VM|VFORK|SIGCHLD
+            movz(1, 0),      // child stack = 0 (share parent's)
+            movz(2, 0),
+            movz(3, 0),
+            movz(4, 0),
+            movz(8, 220), // SYS_clone
+            SVC0,
+            0xB400_0000 | (17 << 5), // CBZ X0, child (index 24)
+            // parent
+            marker_hi,
+            add_imm(1, 1, 0x800),
+            0xF940_0022, // LDR X2, [X1]
+            add_imm(2, 2, 10),
+            0xF900_0022, // STR X2, [X1]
+            0x9280_0000, // MOVN X0, #0  (wait4 pid = -1)
+            movz(1, 0),
+            movz(2, 0),
+            movz(3, 0),
+            movz(8, 260), // SYS_wait4
+            SVC0,
+            marker_hi,
+            add_imm(1, 1, 0x800),
+            0xF940_0020, // LDR X0, [X1]
+            movz(8, 94), // SYS_exit_group
+            SVC0,
+            // child (index 24)
+            marker_hi,
+            add_imm(1, 1, 0x800),
+            movz(2, 1),
+            0xF900_0022, // STR X2, [X1]
+            movz(0, 7),
+            movz(8, 94),
+            SVC0,
+        ];
+        for (i, w) in insns.iter().enumerate() {
+            rt.proc
+                .mem
+                .write_u32(code_base + (i as u64) * 4, *w)
+                .unwrap();
+        }
+        rt.proc.cpu = crate::cpu::Cpu::new(code_base, 0x007f_ffff_0000);
+        assert_eq!(rt.run(100_000), RunResult::Exited(11));
+    }
+
+    #[test]
+    fn socket_poll_readiness_is_reachable() {
+        // fd_readable/fd_writable had a catch-all arm before the
+        // Socket arm, so poll never reported a socket ready and
+        // guest DNS hung in ppoll forever (glibc polls for
+        // POLLOUT before sending the query).
+        use crate::vfs::Vfs;
+        let mut vfs = Vfs::new(PathBuf::from("/tmp"));
+        let rx = vfs.open_socket(2, 2) as i32;
+        let tx = vfs.open_socket(2, 2) as i32;
+        assert!(rx >= 3 && tx >= 3, "socket fds: {rx} {tx}");
+        assert_eq!(vfs.fd_writable(tx), Some(true));
+        assert_eq!(vfs.fd_readable(rx), Some(false));
+        let addr = vfs.socket_local_addr(rx).expect("udp local addr");
+        assert_eq!(vfs.socket_connect(tx, addr), 0);
+        assert_eq!(vfs.socket_send(tx, b"hi", None), Ok(2));
+        assert_eq!(vfs.fd_readable(rx), Some(true));
+        let (data, _src) = vfs.socket_recv(rx, 16, true).unwrap();
+        assert_eq!(data, b"hi");
+    }
+
+    #[test]
+    fn utimensat_symlinkat_mknodat_work() {
+        // tar/dpkg stamp every extracted file with utimensat;
+        // ENOSYS failed the whole .deb unpack ("Cannot utime").
+        use crate::vfs::Vfs;
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("aixodia-utime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f.txt"), b"x").unwrap();
+        let mut vfs = Vfs::new(root.clone());
+        let when = [(1_700_000_000i64, 0i64), (1_700_000_100, 500_000_000)];
+        assert_eq!(vfs.utimensat(-100, Some("/f.txt"), Some(when), 0), 0);
+        let md = std::fs::metadata(root.join("f.txt")).unwrap();
+        assert_eq!(md.atime(), 1_700_000_000);
+        assert_eq!(md.mtime(), 1_700_000_100);
+        assert_eq!(vfs.symlinkat("f.txt", -100, "/link.txt"), 0);
+        assert_eq!(
+            std::fs::read_link(root.join("link.txt")).unwrap(),
+            PathBuf::from("f.txt")
+        );
+        assert_eq!(vfs.symlinkat("f.txt", -100, "/link.txt"), -17); // EEXIST
+        assert_eq!(vfs.mknodat(-100, "/newdir", 0o040755), 0);
+        assert!(root.join("newdir").is_dir());
+        assert_eq!(vfs.mknodat(-100, "/fifo", 0o010644), 0);
+        assert_eq!(
+            std::fs::metadata(root.join("fifo")).unwrap().mode() & 0o170000,
+            0o010000
+        );
+        // O_CREAT|O_EXCL on an existing file must fail EEXIST:
+        // tar relies on it to unlink and retry, and ignoring it
+        // left stale tails in dpkg's tmp.ci/control.
+        let excl = 1 | 0o100 | 0o200; // O_WRONLY|O_CREAT|O_EXCL
+        assert_eq!(vfs.openat("/f.txt", excl), -17);
+        let fd = vfs.openat("/fresh.txt", excl);
+        assert!(fd >= 3, "excl create fd: {fd}");
+        assert_eq!(vfs.openat("/missing.txt", 0), -2); // ENOENT
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simd_element_moves_scalar_dup_smov_ins() {
+        // mov s15, v31.s[3] (0x5e1c07ef) is the first instruction
+        // python3 faulted on; the scalar DUP form must zero-extend
+        // the lane, not broadcast it. SMOV was not decoded at all,
+        // and MOV Vd.D[0], Xn returned undefined.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        cpu.v[31] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        cpu.v[15] = u128::MAX;
+        run(&mut cpu, &mut mem, 0x5E1C_07EF); // mov s15, v31.s[3]
+        assert_eq!(cpu.v[15], 0x1122_3344u128);
+        // dup d0, v1.d[1] (scalar) vs dup v0.4s, v1.s[2] (vector)
+        cpu.v[1] = 0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899u128;
+        run(&mut cpu, &mut mem, 0x5E18_0420);
+        assert_eq!(cpu.v[0], 0xAABB_CCDD_EEFF_0011u128);
+        run(&mut cpu, &mut mem, 0x4E14_0420);
+        assert_eq!(cpu.v[0], 0xEEFF_0011_EEFF_0011_EEFF_0011_EEFF_0011u128);
+        // smov x0, v1.s[1]: sign-extend 32 -> 64
+        cpu.v[1] = 0x8000_0001u128 << 32;
+        run(&mut cpu, &mut mem, 0x4E0C_2C20);
+        assert_eq!(cpu.rx(0), 0xFFFF_FFFF_8000_0001);
+        // smov w0, v1.b[1]: sign-extend 8 -> 32, upper half zero
+        cpu.v[1] = 0x8000u128;
+        run(&mut cpu, &mut mem, 0x0E03_2C20);
+        assert_eq!(cpu.rx(0), 0xFFFF_FF80);
+        // mov v0.d[0], x1: only the low lane changes
+        cpu.v[0] = u128::MAX;
+        cpu.wx(1, 0x0123_4567_89AB_CDEF, true);
+        run(&mut cpu, &mut mem, 0x4E08_1C20);
+        assert_eq!(cpu.v[0], 0xFFFF_FFFF_FFFF_FFFF_0123_4567_89AB_CDEFu128);
+    }
+
+    #[test]
+    fn simd_by_element_fp_and_integer() {
+        // fmul v30.2s, v30.2s, v31.s[0] (0x0f9f93de) is where
+        // node faulted; the whole by-element class was missing.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        let s = |v: f32| v.to_bits() as u128;
+        // v30.2s = [2.0, 3.0], v31.s[0] = 4.0 -> [8.0, 12.0]
+        cpu.v[30] = s(2.0) | (s(3.0) << 32) | (u128::MAX << 64);
+        cpu.v[31] = s(4.0);
+        run(&mut cpu, &mut mem, 0x0F9F_93DE);
+        assert_eq!(cpu.v[30], s(8.0) | (s(12.0) << 32));
+        // fmla v0.4s, v1.4s, v2.s[1]: dest += a * elem
+        cpu.v[0] = s(1.0) | (s(1.0) << 32) | (s(1.0) << 64) | (s(1.0) << 96);
+        cpu.v[1] = s(2.0) | (s(3.0) << 32) | (s(4.0) << 64) | (s(5.0) << 96);
+        cpu.v[2] = s(10.0) | (s(0.5) << 32);
+        run(&mut cpu, &mut mem, 0x4FA2_1020);
+        assert_eq!(
+            cpu.v[0],
+            s(2.0) | (s(2.5) << 32) | (s(3.0) << 64) | (s(3.5) << 96)
+        );
+        // fmls v0.2d, v1.2d, v2.d[1]: dest -= a * elem
+        let d = |v: f64| v.to_bits() as u128;
+        cpu.v[0] = d(10.0) | (d(10.0) << 64);
+        cpu.v[1] = d(2.0) | (d(3.0) << 64);
+        cpu.v[2] = d(99.0) | (d(0.25) << 64);
+        run(&mut cpu, &mut mem, 0x4FC2_5820);
+        assert_eq!(cpu.v[0], d(9.5) | (d(9.25) << 64));
+        // fmul d0, d1, v2.d[1] (scalar)
+        cpu.v[1] = d(6.0);
+        run(&mut cpu, &mut mem, 0x5FC2_9820);
+        assert_eq!(cpu.v[0], d(1.5));
+        // mul v0.4s, v1.4s, v2.s[1]
+        cpu.v[1] = 1 | (2 << 32) | (3 << 64) | (4 << 96);
+        cpu.v[2] = 100 | (7 << 32);
+        run(&mut cpu, &mut mem, 0x4FA2_8020);
+        assert_eq!(cpu.v[0], 7 | (14 << 32) | (21 << 64) | (28 << 96));
+        // mla v0.8h, v1.8h, v2.h[7]: dest += a * elem, H index
+        // uses all three index bits and Rm is V0-V15 only.
+        cpu.v[0] = 0x0001_0001_0001_0001_0001_0001_0001_0001u128;
+        cpu.v[1] = 0x0002_0002_0002_0002_0002_0002_0002_0002u128;
+        cpu.v[2] = 3u128 << (7 * 16);
+        run(&mut cpu, &mut mem, 0x6F72_0820);
+        assert_eq!(cpu.v[0], 0x0007_0007_0007_0007_0007_0007_0007_0007u128);
+        // sqdmulh v0.4s, v1.4s, v2.s[1]: sat((2*a*b) >> 32),
+        // including the INT_MIN * INT_MIN saturation corner.
+        cpu.v[1] = (0x4000_0000u128)
+            | (0x8000_0000u128 << 32)
+            | (0xC000_0000u128 << 64)
+            | (1u128 << 96);
+        cpu.v[2] = 0x4000_0000u128 << 32;
+        run(&mut cpu, &mut mem, 0x4FA2_C020);
+        assert_eq!(
+            cpu.v[0],
+            0x2000_0000u128
+                | (0xC000_0000u128 << 32)
+                | (0xE000_0000u128 << 64)
+                | (0u128 << 96)
+        );
+        // smull v0.2d, v1.2s, v2.s[1] and umull2 (high source)
+        cpu.v[1] = 0xFFFF_FFFEu128 | (3u128 << 32) | (5u128 << 64) | (7u128 << 96);
+        cpu.v[2] = 10u128 << 32;
+        run(&mut cpu, &mut mem, 0x0FA2_A020);
+        assert_eq!(cpu.v[0], (-20i128 as u128 as u64) as u128 | (30u128 << 64));
+        run(&mut cpu, &mut mem, 0x6FA2_A020); // umull2 v0.2d, v1.4s, v2.s[1]
+        assert_eq!(cpu.v[0], 50u128 | (70u128 << 64));
+        // sqdmlal d0, s1, v2.s[1] (scalar long): dest += 2*a*b
+        cpu.v[0] = 100;
+        cpu.v[1] = 3;
+        cpu.v[2] = 4u128 << 32;
+        run(&mut cpu, &mut mem, 0x5FA2_3020);
+        assert_eq!(cpu.v[0], 124);
+    }
+
+    #[test]
+    fn simd_vector_fp_three_same_and_two_reg_misc() {
+        // Vector FP arithmetic and two-register misc were not
+        // decoded at all before this round.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        let s = |v: f32| v.to_bits() as u128;
+        let d = |v: f64| v.to_bits() as u128;
+        cpu.v[1] = s(1.5) | (s(-2.0) << 32) | (s(3.0) << 64) | (s(0.25) << 96);
+        cpu.v[2] = s(0.5) | (s(2.0) << 32) | (s(-3.0) << 64) | (s(4.0) << 96);
+        run(&mut cpu, &mut mem, 0x4E22_D420); // fadd v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(2.0) | (s(0.0) << 32) | (s(0.0) << 64) | (s(4.25) << 96)
+        );
+        run(&mut cpu, &mut mem, 0x6E22_DC20); // fmul v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(0.75) | (s(-4.0) << 32) | (s(-9.0) << 64) | (s(1.0) << 96)
+        );
+        run(&mut cpu, &mut mem, 0x6E22_FC20); // fdiv v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(3.0) | (s(-1.0) << 32) | (s(-1.0) << 64) | (s(0.0625) << 96)
+        );
+        run(&mut cpu, &mut mem, 0x4E22_F420); // fmax v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(1.5) | (s(2.0) << 32) | (s(3.0) << 64) | (s(4.0) << 96)
+        );
+        cpu.v[0] = s(1.0) | (s(1.0) << 32) | (s(1.0) << 64) | (s(1.0) << 96);
+        run(&mut cpu, &mut mem, 0x4E22_CC20); // fmla v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(1.75) | (s(-3.0) << 32) | (s(-8.0) << 64) | (s(2.0) << 96)
+        );
+        run(&mut cpu, &mut mem, 0x4E22_E420); // fcmeq v0.4s
+        assert_eq!(cpu.v[0], 0);
+        run(&mut cpu, &mut mem, 0x6E22_D420); // faddp v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(-0.5) | (s(3.25) << 32) | (s(2.5) << 64) | (s(1.0) << 96)
+        );
+        // fsub v0.2d
+        cpu.v[1] = d(5.0) | (d(1.0) << 64);
+        cpu.v[2] = d(2.0) | (d(4.0) << 64);
+        run(&mut cpu, &mut mem, 0x4EE2_D420);
+        assert_eq!(cpu.v[0], d(3.0) | (d(-3.0) << 64));
+        // fabd s0, s1, s2 and frecps s0, s1, s2 (scalar forms)
+        cpu.v[1] = s(1.0);
+        cpu.v[2] = s(3.5);
+        run(&mut cpu, &mut mem, 0x7EA2_D420);
+        assert_eq!(cpu.v[0], s(2.5));
+        cpu.v[1] = s(0.5);
+        cpu.v[2] = s(2.0);
+        run(&mut cpu, &mut mem, 0x5E22_FC20);
+        assert_eq!(cpu.v[0], s(1.0)); // 2 - 0.5*2
+        // Two-register misc: fabs/fneg/fsqrt/frint/fcvt/cmp-zero
+        cpu.v[1] = s(-1.5) | (s(2.5) << 32) | (s(-0.0) << 64) | (s(4.0) << 96);
+        run(&mut cpu, &mut mem, 0x4EA0_F820); // fabs v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(1.5) | (s(2.5) << 32) | (s(0.0) << 64) | (s(4.0) << 96)
+        );
+        cpu.v[1] = d(1.5) | (d(-2.5) << 64);
+        run(&mut cpu, &mut mem, 0x6EE0_F820); // fneg v0.2d
+        assert_eq!(cpu.v[0], d(-1.5) | (d(2.5) << 64));
+        cpu.v[1] = s(4.0) | (s(2.0) << 32) | (s(0.25) << 64) | (s(1.0) << 96);
+        run(&mut cpu, &mut mem, 0x6EA1_F820); // fsqrt v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(2.0) | (s(2.0f32.sqrt()) << 32) | (s(0.5) << 64) | (s(1.0) << 96)
+        );
+        cpu.v[1] = s(1.5) | (s(2.5) << 32) | (s(-1.5) << 64) | (s(0.4) << 96);
+        run(&mut cpu, &mut mem, 0x4E21_8820); // frintn v0.4s (ties to even)
+        assert_eq!(
+            cpu.v[0],
+            s(2.0) | (s(2.0) << 32) | (s(-2.0) << 64) | (s(0.0) << 96)
+        );
+        cpu.v[1] = d(1.9) | (d(-1.9) << 64);
+        run(&mut cpu, &mut mem, 0x4EE1_9820); // frintz v0.2d
+        assert_eq!(cpu.v[0], d(1.0) | (d(-1.0) << 64));
+        cpu.v[1] = d(1.5) | (d(-2.5) << 64);
+        run(&mut cpu, &mut mem, 0x0E61_6820); // fcvtn v0.2s, v1.2d
+        assert_eq!(cpu.v[0], s(1.5) | (s(-2.5) << 32));
+        cpu.v[1] = s(1.0) | (s(2.0) << 32) | (s(3.0) << 64) | (s(4.0) << 96);
+        run(&mut cpu, &mut mem, 0x4E61_7820); // fcvtl2 v0.2d, v1.4s
+        assert_eq!(cpu.v[0], d(3.0) | (d(4.0) << 64));
+        cpu.v[1] = s(0.0) | (s(1.0) << 32) | (s(-1.0) << 64) | (s(-0.0) << 96);
+        run(&mut cpu, &mut mem, 0x4EA0_D820); // fcmeq v0.4s, #0
+        assert_eq!(
+            cpu.v[0],
+            0xFFFF_FFFFu128 | (0xFFFF_FFFFu128 << 96)
+        );
+        cpu.v[1] = d(1.0) | (d(-1.0) << 64);
+        run(&mut cpu, &mut mem, 0x4EE0_C820); // fcmgt v0.2d, #0
+        assert_eq!(cpu.v[0], u64::MAX as u128);
+        cpu.v[1] = s(2.0) | (s(4.0) << 32) | (s(1.0) << 64) | (s(0.5) << 96);
+        run(&mut cpu, &mut mem, 0x4EA1_D820); // frecpe v0.4s
+        assert_eq!(
+            cpu.v[0],
+            s(0.5) | (s(0.25) << 32) | (s(1.0) << 64) | (s(2.0) << 96)
+        );
+        // Scalar pairwise and reductions
+        cpu.v[1] = s(1.5) | (s(2.5) << 32);
+        run(&mut cpu, &mut mem, 0x7E30_D820); // faddp s0, v1.2s
+        assert_eq!(cpu.v[0], s(4.0));
+        cpu.v[1] = s(1.0) | (s(9.0) << 32) | (s(3.0) << 64) | (s(-2.0) << 96);
+        run(&mut cpu, &mut mem, 0x6E30_F820); // fmaxv s0, v1.4s
+        assert_eq!(cpu.v[0], s(9.0));
+        run(&mut cpu, &mut mem, 0x6EB0_F820); // fminv s0, v1.4s
+        assert_eq!(cpu.v[0], s(-2.0));
+        // FMOV vector immediate
+        run(&mut cpu, &mut mem, 0x4F03_F600); // fmov v0.4s, #1.0
+        assert_eq!(
+            cpu.v[0],
+            s(1.0) | (s(1.0) << 32) | (s(1.0) << 64) | (s(1.0) << 96)
+        );
+        run(&mut cpu, &mut mem, 0x6F00_F400); // fmov v0.2d, #2.0
+        assert_eq!(cpu.v[0], d(2.0) | (d(2.0) << 64));
+    }
+
+    #[test]
+    fn simd_single_structure_ld_st() {
+        // ld1 {v28.s}[1], [x5] (0x0d4090bc) faulted git add;
+        // only the .D lane form existed before.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        let data = base + 512;
+        mem.write_u32(data, 0xDEAD_BEEF).unwrap();
+        cpu.wx(5, data, true);
+        cpu.v[28] = u128::MAX;
+        run(&mut cpu, &mut mem, 0x0D40_90BC); // ld1 {v28.s}[1], [x5]
+        assert_eq!(
+            cpu.v[28],
+            0xFFFF_FFFF_FFFF_FFFF_DEAD_BEEF_FFFF_FFFFu128
+        );
+        // st1 {v0.s}[1], [x1] stores just that lane
+        cpu.v[0] = 0x1111_1111_2222_2222_3333_3333_4444_4444u128;
+        cpu.wx(1, data + 16, true);
+        run(&mut cpu, &mut mem, 0x0D00_9020);
+        assert_eq!(mem.read_u32(data + 16).unwrap(), 0x3333_3333);
+        // ld1 {v0.b}[15], [x1], #1: top lane plus post-index
+        mem.write_u8(data + 32, 0xAB).unwrap();
+        cpu.wx(1, data + 32, true);
+        cpu.v[0] = 0;
+        run(&mut cpu, &mut mem, 0x4DDF_1C20);
+        assert_eq!(cpu.v[0], 0xABu128 << 120);
+        assert_eq!(cpu.rx(1), data + 33);
+        // ld2 {v0.h, v1.h}[3], [x2]: two lanes from memory
+        mem.write_u16(data + 64, 0x1234).unwrap();
+        mem.write_u16(data + 66, 0x5678).unwrap();
+        cpu.wx(2, data + 64, true);
+        cpu.v[0] = 0;
+        cpu.v[1] = 0;
+        run(&mut cpu, &mut mem, 0x0D60_5840);
+        assert_eq!(cpu.v[0], 0x1234u128 << 48);
+        assert_eq!(cpu.v[1], 0x5678u128 << 48);
+        // ld4 {v0.b..v3.b}[1], [x2], #4
+        mem.write_bytes(data + 96, &[10, 20, 30, 40]).unwrap();
+        cpu.wx(2, data + 96, true);
+        for r in 0..4 {
+            cpu.v[r] = 0;
+        }
+        run(&mut cpu, &mut mem, 0x0DFF_2440);
+        assert_eq!(cpu.v[0], 10u128 << 8);
+        assert_eq!(cpu.v[1], 20u128 << 8);
+        assert_eq!(cpu.v[2], 30u128 << 8);
+        assert_eq!(cpu.v[3], 40u128 << 8);
+        assert_eq!(cpu.rx(2), data + 100);
+        // st2 {v0.d, v1.d}[1], [x2]
+        cpu.v[0] = 0xAAAA_AAAA_AAAA_AAAA_1111_1111_1111_1111u128;
+        cpu.v[1] = 0xBBBB_BBBB_BBBB_BBBB_2222_2222_2222_2222u128;
+        cpu.wx(2, data + 128, true);
+        run(&mut cpu, &mut mem, 0x4D20_8440);
+        assert_eq!(mem.read_u64(data + 128).unwrap(), 0xAAAA_AAAA_AAAA_AAAA);
+        assert_eq!(mem.read_u64(data + 136).unwrap(), 0xBBBB_BBBB_BBBB_BBBB);
+    }
+
+    #[test]
+    fn simd_integer_three_same_and_shift_immediate_gaps() {
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        let w = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+            a as u128 | ((b as u128) << 32) | ((c as u128) << 64) | ((d as u128) << 96)
+        };
+        cpu.v[1] = w(10, 0xFFFF_FFF6, 0x7FFF_FFFF, 5); // 10, -10, INT_MAX, 5
+        cpu.v[2] = w(4, 4, 1, 0xFFFF_FFFB); // 4, 4, 1, -5
+        run(&mut cpu, &mut mem, 0x4EA2_0420); // shadd v0.4s
+        assert_eq!(cpu.v[0], w(7, 0xFFFF_FFFD, 0x4000_0000, 0));
+        run(&mut cpu, &mut mem, 0x4EA2_0C20); // sqadd v0.4s (saturates)
+        assert_eq!(cpu.v[0], w(14, 0xFFFF_FFFA, 0x7FFF_FFFF, 0));
+        cpu.v[1] = w(3, 0, 0xFFFF_FFFF, 10);
+        cpu.v[2] = w(5, 1, 1, 3);
+        run(&mut cpu, &mut mem, 0x6EA2_2C20); // uqsub v0.4s
+        assert_eq!(cpu.v[0], w(0, 0, 0xFFFF_FFFE, 7));
+        cpu.v[1] = w(10, 0xFFFF_FFF6, 3, 3);
+        cpu.v[2] = w(4, 4, 9, 3);
+        run(&mut cpu, &mut mem, 0x4EA2_6420); // smax v0.4s
+        assert_eq!(cpu.v[0], w(10, 4, 9, 3));
+        run(&mut cpu, &mut mem, 0x6EA2_7420); // uabd v0.4s
+        assert_eq!(cpu.v[0], w(6, 0xFFFF_FFF2, 6, 0));
+        cpu.v[0] = w(100, 100, 100, 100);
+        run(&mut cpu, &mut mem, 0x4EA2_7C20); // saba v0.4s
+        assert_eq!(cpu.v[0], w(106, 114, 106, 100));
+        // sqdmulh v0.4s, v1.4s, v2.4s
+        cpu.v[1] = w(0x4000_0000, 0x8000_0000, 2, 0xFFFF_FFFF);
+        cpu.v[2] = w(0x4000_0000, 0x8000_0000, 3, 0xFFFF_FFFF);
+        run(&mut cpu, &mut mem, 0x4EA2_B420);
+        assert_eq!(cpu.v[0], w(0x2000_0000, 0x7FFF_FFFF, 0, 0));
+        // sqshl register: shift amounts are signed lanes of v2
+        cpu.v[1] = w(1, 0x4000_0000, 0xFFFF_FFF0, 8);
+        cpu.v[2] = w(4, 2, 0xFFFF_FFFE, 0xFFFF_FFFD); // +4, +2, -2, -3
+        run(&mut cpu, &mut mem, 0x4EA2_4C20); // sqshl v0.4s
+        assert_eq!(cpu.v[0], w(16, 0x7FFF_FFFF, 0xFFFF_FFFC, 1));
+        run(&mut cpu, &mut mem, 0x4EA2_5420); // srshl v0.4s (rounding)
+        assert_eq!(cpu.v[0], w(16, 0, 0xFFFF_FFFC, 1));
+        // Two-register misc integer: suqadd/usqadd/sqabs/saddlp/rbit
+        cpu.v[0] = w(0x7FFF_FFFF, 10, 0x8000_0000, 0);
+        cpu.v[1] = w(1, 5, 1, 0xFFFF_FFFF);
+        run(&mut cpu, &mut mem, 0x4EA0_3820); // suqadd v0.4s
+        assert_eq!(cpu.v[0], w(0x7FFF_FFFF, 15, 0x8000_0001, 0x7FFF_FFFF));
+        cpu.v[0] = w(0, 10, 0xFFFF_FFFF, 5);
+        cpu.v[1] = w(0xFFFF_FFFF, 5, 1, 0xFFFF_FFFB);
+        run(&mut cpu, &mut mem, 0x6EA0_3820); // usqadd v0.4s
+        assert_eq!(cpu.v[0], w(0, 15, 0xFFFF_FFFF, 0));
+        cpu.v[1] = w(0x8000_0000, 0xFFFF_FFFB, 5, 0);
+        run(&mut cpu, &mut mem, 0x4EA0_7820); // sqabs v0.4s
+        assert_eq!(cpu.v[0], w(0x7FFF_FFFF, 5, 5, 0));
+        cpu.v[1] = 0x0002_0001_0004_0003_0006_0005_0008_0007u128;
+        run(&mut cpu, &mut mem, 0x4E60_2820); // saddlp v0.4s, v1.8h
+        assert_eq!(cpu.v[0], w(15, 11, 7, 3));
+        cpu.v[1] = 0x80u128 | (0x01u128 << 8);
+        run(&mut cpu, &mut mem, 0x6E60_5820); // rbit v0.16b
+        assert_eq!(cpu.v[0], 0x01u128 | (0x80u128 << 8));
+        cpu.v[1] = 5 | (7u128 << 64);
+        run(&mut cpu, &mut mem, 0x5EF1_B820); // addp d0, v1.2d
+        assert_eq!(cpu.v[0], 12);
+        // Shift-immediate saturating/narrowing/fixed-point
+        cpu.v[1] = w(1, 0x0100_0000, 0xFFFF_FFFF, 0x4000_0000);
+        run(&mut cpu, &mut mem, 0x4F28_7420); // sqshl v0.4s, #8
+        assert_eq!(cpu.v[0], w(256, 0x7FFF_FFFF, 0xFFFF_FF00, 0x7FFF_FFFF));
+        run(&mut cpu, &mut mem, 0x6F28_7420); // uqshl v0.4s, #8
+        assert_eq!(cpu.v[0], w(256, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+        run(&mut cpu, &mut mem, 0x6F28_6420); // sqshlu v0.4s, #8
+        assert_eq!(cpu.v[0], w(256, 0xFFFF_FFFF, 0, 0xFFFF_FFFF));
+        cpu.v[1] = w(0x0001_0000, 0x7FFF_FFFF, 0x8000_0000, 0x0000_8000);
+        run(&mut cpu, &mut mem, 0x0F18_9420); // sqshrn v0.4h, v1.4s, #8
+        assert_eq!(cpu.v[0], 0x0080_8000_7FFF_0100u128);
+        cpu.v[0] = u128::MAX;
+        run(&mut cpu, &mut mem, 0x6F18_9420); // uqshrn2 v0.8h, v1.4s, #8
+        assert_eq!(
+            cpu.v[0],
+            0x0080_FFFF_FFFF_0100_FFFF_FFFF_FFFF_FFFFu128
+        );
+        cpu.v[1] = w(0x0000_0180, 0x0000_017F, 0xFFFF_FF80, 0);
+        run(&mut cpu, &mut mem, 0x0F18_8C20); // rshrn v0.4h, v1.4s, #8
+        assert_eq!(cpu.v[0], 0x0000_0000_0001_0002u128);
+        // Fixed-point conversions, fbits=8
+        cpu.v[1] = w(256, 0xFFFF_FF00, 128, 0);
+        run(&mut cpu, &mut mem, 0x4F38_E420); // scvtf v0.4s, #8
+        let s = |v: f32| v.to_bits() as u128;
+        assert_eq!(
+            cpu.v[0],
+            s(1.0) | (s(-1.0) << 32) | (s(0.5) << 64) | (s(0.0) << 96)
+        );
+        cpu.v[1] = s(1.5) | (s(-1.5) << 32) | (s(0.5) << 64) | (s(1000.0) << 96);
+        run(&mut cpu, &mut mem, 0x4F38_FC20); // fcvtzs v0.4s, #8
+        assert_eq!(cpu.v[0], w(384, 0xFFFF_FE80, 128, 256_000));
+        cpu.v[1] = 512 | (256u128 << 64);
+        run(&mut cpu, &mut mem, 0x6F78_E420); // ucvtf v0.2d, #8
+        let d = |v: f64| v.to_bits() as u128;
+        assert_eq!(cpu.v[0], d(2.0) | (d(1.0) << 64));
+    }
+
+
+    #[test]
+    fn simd_crypto_encodings_stay_undefined() {
+        // AES/SHA crypto extensions are not implemented and are
+        // not advertised in /proc/cpuinfo or AT_HWCAP; they must
+        // fault as undefined, never be silently claimed by a
+        // neighbouring AdvSIMD handler.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        for (i, insn) in [0x4E28_4820u32, 0x4E28_5820, 0x5E02_4020]
+            .iter()
+            .enumerate()
+        {
+            let pc = base + (i as u64) * 4;
+            mem.write_u32(pc, *insn).unwrap();
+            cpu.pc = pc;
+            assert_eq!(cpu.step(&mut mem), Step::Undefined(*insn, pc));
+        }
+    }
+
+
+    #[test]
+    fn simd_fmov_top_half_and_fcvt_rounding_modes() {
+        // fmov x4, v27.d[1] (0x9eae0364) faulted python3's
+        // hashlib path; fcvtzs v30.2s (0x0ea1bbde, Q clear)
+        // faulted node -- the vcvt mask had Q in it, so only
+        // the 128-bit vector forms decoded.
+        use crate::cpu::Step;
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), Step::Continue, "{insn:#010x}");
+        };
+        cpu.v[27] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        run(&mut cpu, &mut mem, 0x9EAE_0364); // fmov x4, v27.d[1]
+        assert_eq!(cpu.rx(4), 0x1122_3344_5566_7788);
+        cpu.wx(4, 0xAABB_CCDD_EEFF_0011, true);
+        run(&mut cpu, &mut mem, 0x9EAF_009B); // fmov v27.d[1], x4
+        assert_eq!(
+            cpu.v[27],
+            0xAABB_CCDD_EEFF_0011_99AA_BBCC_DDEE_FF00u128
+        );
+        let s = |v: f32| v.to_bits() as u128;
+        cpu.v[30] = s(1.9) | (s(-1.9) << 32) | (u128::MAX << 64);
+        run(&mut cpu, &mut mem, 0x0EA1_BBDE); // fcvtzs v30.2s, v30.2s
+        assert_eq!(cpu.v[30], 1 | (0xFFFF_FFFFu128 << 32));
+        // fcvtns v0.4s, v1.4s: ties to even
+        cpu.v[1] = s(0.5) | (s(1.5) << 32) | (s(2.5) << 64) | (s(-0.5) << 96);
+        run(&mut cpu, &mut mem, 0x4E21_A820);
+        assert_eq!(cpu.v[0], 0 | (2u128 << 32) | (2u128 << 64));
+        // fcvtas v0.2d, v1.2d: ties away from zero
+        let d = |v: f64| v.to_bits() as u128;
+        cpu.v[1] = d(0.5) | (d(-0.5) << 64);
+        run(&mut cpu, &mut mem, 0x4E61_C820);
+        assert_eq!(cpu.v[0], 1 | (u64::MAX as u128) << 64);
+    }
+
+    #[test]
+    fn simd_smax_umax_smin_umin_vector() {
+        // gzip died in the interpreter on UMAX V30.8H (0x6e7f67de)
+        // while the DBT already translated it; pin all four
+        // signed/unsigned max/min three-same forms (opc 12/13).
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let lanes = |vals: [i16; 8]| -> u128 {
+            let mut out = 0u128;
+            for (i, v) in vals.iter().enumerate() {
+                out |= ((*v as u16) as u128) << (i * 16);
+            }
+            out
+        };
+        cpu.v[1] = lanes([-5, 10, -1, 0, 300, -300, 7, -7]);
+        cpu.v[2] = lanes([3, -10, -2, 0, 200, -200, 7, 8]);
+        // smax/umax/smin/umin v0.8h, v1.8h, v2.8h
+        for (insn, want) in [
+            (0x4E62_6420u32, lanes([3, 10, -1, 0, 300, -200, 7, 8])),
+            (0x6E62_6420, lanes([-5, -10, -1, 0, 300, -200, 7, -7])),
+            (0x4E62_6C20, lanes([-5, -10, -2, 0, 200, -300, 7, -7])),
+            (0x6E62_6C20, lanes([3, 10, -2, 0, 200, -300, 7, 8])),
+        ] {
+            mem.write_u32(base, insn).unwrap();
+            cpu.pc = base;
+            assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue, "{insn:#010x}");
+            assert_eq!(cpu.v[0], want, "{insn:#010x}");
+        }
+        // The exact gzip encoding: umax v30.8h, v31.8h, v31.8h.
+        cpu.v[31] = lanes([1, -2, 3, -4, 5, -6, 7, -8]);
+        mem.write_u32(base, 0x6E7F_67DE).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[30], cpu.v[31]);
+    }
+
+    #[test]
+    fn fccmp_high_condition_not_scalar_add() {
+        // FCCMP S4, S3, #1, HI = 0x1e238481. The three-same ADD
+        // mask used to ignore bit 30, so cond=8 FCCMP decoded as
+        // scalar ADD D and clobbered V1 instead of setting NZCV.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        cpu.v[4] = 2.0f32.to_bits() as u128;
+        cpu.v[3] = 1.0f32.to_bits() as u128;
+        cpu.v[1] = 0xDEAD;
+        cpu.pstate.c = true; // HI holds (C=1, Z=0)
+        cpu.pstate.z = false;
+        mem.write_u32(base, 0x1E23_8481).unwrap();
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert!(!cpu.pstate.n && !cpu.pstate.z && cpu.pstate.c && !cpu.pstate.v);
+        assert_eq!(cpu.v[1], 0xDEAD, "fccmp writes no register");
+        // Scalar ADD D31, D31, D30 (0x5efe87ff) still decodes.
+        cpu.v[31] = 40;
+        cpu.v[30] = 2;
+        mem.write_u32(base, 0x5EFE_87FF).unwrap();
+        cpu.pc = base;
+        assert_eq!(cpu.step(&mut mem), crate::cpu::Step::Continue);
+        assert_eq!(cpu.v[31], 42);
+    }
+
+    #[test]
+    fn epoll_pipe_level_and_edge_triggered() {
+        use crate::vfs::{Vfs, EPOLLET, EPOLLIN, EPOLLONESHOT, EPOLLRDHUP};
+        let mut vfs = Vfs::new(PathBuf::from("/tmp"));
+        let (rd, wr) = vfs.pipe();
+        let ep = vfs.epoll_create(0) as i32;
+        assert!(ep >= 0);
+        // ADD/MOD/DEL errors follow the kernel.
+        assert_eq!(vfs.epoll_ctl(ep, 3, rd, EPOLLIN, 7), -2); // ENOENT
+        assert_eq!(vfs.epoll_ctl(ep, 1, rd, EPOLLIN, 0xABCD), 0);
+        assert_eq!(vfs.epoll_ctl(ep, 1, rd, EPOLLIN, 7), -17); // EEXIST
+        assert_eq!(vfs.epoll_ctl(ep, 1, 999, EPOLLIN, 7), -9); // EBADF
+        assert_eq!(vfs.epoll_ctl(rd, 1, wr, EPOLLIN, 7), -22); // EINVAL
+        // Level-triggered: ready while data remains.
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        vfs.write(wr, b"hello");
+        let ready = vfs.epoll_collect(ep, 4).unwrap();
+        assert_eq!(ready, vec![(EPOLLIN, 0xABCD)]);
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap().len(), 1);
+        assert_eq!(vfs.read(rd, 2).unwrap(), b"he");
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap().len(), 1);
+        assert_eq!(vfs.read(rd, 8).unwrap(), b"llo");
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        // Edge-triggered via MOD: one report per arrival, and a
+        // drain+refill between waits is a new edge.
+        assert_eq!(vfs.epoll_ctl(ep, 3, rd, EPOLLIN | EPOLLET, 9), 0);
+        vfs.write(wr, b"x");
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap(), vec![(EPOLLIN, 9)]);
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        assert_eq!(vfs.read(rd, 1).unwrap(), b"x");
+        vfs.write(wr, b"y");
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap(), vec![(EPOLLIN, 9)]);
+        // ONESHOT: disarms after one report until MOD re-arms.
+        assert_eq!(vfs.epoll_ctl(ep, 3, rd, EPOLLIN | EPOLLONESHOT, 11), 0);
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap(), vec![(EPOLLIN, 11)]);
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        assert_eq!(vfs.epoll_ctl(ep, 3, rd, EPOLLIN | EPOLLONESHOT | EPOLLRDHUP, 11), 0);
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap().len(), 1);
+        // DEL then close: no stale interest on the reused number.
+        assert_eq!(vfs.epoll_ctl(ep, 2, rd, 0, 0), 0);
+        assert_eq!(vfs.epoll_ctl(ep, 2, rd, 0, 0), -2);
+        assert_eq!(vfs.epoll_ctl(ep, 1, rd, EPOLLIN | EPOLLRDHUP, 13), 0);
+        vfs.close(wr);
+        let ready = vfs.epoll_collect(ep, 4).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].0 & EPOLLRDHUP != 0);
+        vfs.close(rd);
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn epoll_wait_timeout_and_eventfd_timerfd() {
+        use crate::syscall::SigState;
+        use crate::vfs::{Vfs, EPOLLIN};
+        // poll_block deadline expiry is what epoll_pwait returns 0 on.
+        let mut sigs = SigState::default();
+        let key = 42u64;
+        assert_eq!(
+            sigs.poll_block(key, Some(std::time::Duration::from_millis(5))),
+            crate::syscall::WOULD_BLOCK
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(sigs.poll_block(key, Some(std::time::Duration::from_millis(5))), 0);
+
+        let mut vfs = Vfs::new(PathBuf::from("/tmp"));
+        // eventfd counter + semaphore modes.
+        let efd = vfs.eventfd(0, 0) as i32;
+        assert_eq!(vfs.read(efd, 8), Err(-11));
+        assert_eq!(vfs.write(efd, &5u64.to_le_bytes()), 8);
+        assert_eq!(vfs.write(efd, &3u64.to_le_bytes()), 8);
+        assert_eq!(vfs.read(efd, 8).unwrap(), 8u64.to_le_bytes());
+        assert_eq!(vfs.read(efd, 8), Err(-11));
+        let sem = vfs.eventfd(2, 1) as i32;
+        assert_eq!(vfs.read(sem, 8).unwrap(), 1u64.to_le_bytes());
+        assert_eq!(vfs.read(sem, 8).unwrap(), 1u64.to_le_bytes());
+        assert_eq!(vfs.read(sem, 8), Err(-11));
+        // timerfd expiry through epoll.
+        let tfd = vfs.timerfd_create(1, 0) as i32;
+        assert!(tfd >= 0);
+        let ep = vfs.epoll_create(0) as i32;
+        assert_eq!(vfs.epoll_ctl(ep, 1, tfd, EPOLLIN, 77), 0);
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        vfs.timerfd_settime(tfd, 0, (0, 0), (0, 5_000_000)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap(), vec![(EPOLLIN, 77)]);
+        assert_eq!(vfs.read(tfd, 8).unwrap(), 1u64.to_le_bytes());
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn socketpair_and_inotify_readiness() {
+        use crate::vfs::{Vfs, EPOLLIN, EPOLLRDHUP};
+        let dir = std::env::temp_dir().join(format!("aixodia-epoll-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vfs = Vfs::new(dir.clone());
+        let (a, b) = vfs.socketpair(0);
+        let ep = vfs.epoll_create(0) as i32;
+        assert_eq!(vfs.epoll_ctl(ep, 1, a, EPOLLIN | EPOLLRDHUP, 5), 0);
+        assert!(vfs.epoll_collect(ep, 4).unwrap().is_empty());
+        vfs.write(b, b"ping");
+        assert_eq!(vfs.epoll_collect(ep, 4).unwrap(), vec![(EPOLLIN, 5)]);
+        assert_eq!(vfs.read(a, 4).unwrap(), b"ping");
+        vfs.close(b);
+        let ready = vfs.epoll_collect(ep, 4).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].0 & EPOLLRDHUP != 0);
+        // inotify modify event.
+        std::fs::write(dir.join("watched.txt"), b"one").unwrap();
+        let ifd = vfs.inotify_init(0) as i32;
+        let wd = vfs.inotify_add_watch(ifd, "/watched.txt", 0x2);
+        assert!(wd >= 1);
+        assert_eq!(vfs.read(ifd, 4096), Err(-11));
+        std::fs::write(dir.join("watched.txt"), b"two-two").unwrap();
+        let ev = vfs.read(ifd, 4096).unwrap();
+        assert!(ev.len() >= 16);
+        assert_eq!(i32::from_le_bytes(ev[0..4].try_into().unwrap()), wd as i32);
+        assert!(u32::from_le_bytes(ev[4..8].try_into().unwrap()) & 0x2 != 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -57,26 +57,38 @@ internal object TerminalSelection {
         firstCol: Int,
         lastRow: Int,
         lastCol: Int,
-    ): String {
-        if (buffer.lines.isEmpty()) return ""
-        val first = firstRow.coerceIn(0, buffer.lines.size - 1)
-        val last = lastRow.coerceIn(0, buffer.lines.size - 1)
+    ): String = text(buffer.lines, firstRow, firstCol, lastRow, lastCol)
 
-        cardText(buffer, first, firstCol, last, lastCol)?.let { return it }
+    /**
+     * The same reading over an explicit row list — the whole page, history
+     * included, when the selection was made while scrolled back.
+     */
+    fun text(
+        page: List<TerminalRow>,
+        firstRow: Int,
+        firstCol: Int,
+        lastRow: Int,
+        lastCol: Int,
+    ): String {
+        if (page.isEmpty()) return ""
+        val first = firstRow.coerceIn(0, page.size - 1)
+        val last = lastRow.coerceIn(0, page.size - 1)
+
+        cardText(page, first, firstCol, last, lastCol)?.let { return it }
 
         fun fromOf(r: Int): Int =
             (if (r == first) firstCol else 0)
-                .coerceIn(0, buffer.lines[r].columns - 1)
+                .coerceIn(0, page[r].columns - 1)
 
         fun endOf(r: Int): Int =
-            (if (r == last) lastCol else buffer.lines[r].columns - 1)
-                .coerceIn(0, buffer.lines[r].columns - 1)
+            (if (r == last) lastCol else page[r].columns - 1)
+                .coerceIn(0, page[r].columns - 1)
 
         // The block's left padding, read from the first selected row: even when
         // the selection starts at the text, the cells before it are still there.
         var pad = 0
         run {
-            val head = buffer.lines[first]
+            val head = page[first]
             if (head.lastWritten >= 0) {
                 while (pad < head.columns && head.chars[pad] == TerminalRow.SPACE) pad++
             }
@@ -89,7 +101,7 @@ internal object TerminalSelection {
         // to the next line, the join puts one back.
         val spaceBefore = BooleanArray(last - first + 1)
         for (r in first until last) {
-            if (buffer.lines[r].wrapped) continues[r - first] = true
+            if (page[r].wrapped) continues[r - first] = true
         }
         // A program-wrapped row is only believed inside a padded block:
         // full-bleed output is more likely a table or a long command line.
@@ -97,12 +109,12 @@ internal object TerminalSelection {
             // A line of the block starts where the block's text starts, or one
             // cell further right when the program carried the break space over.
             fun isBlock(r: Int): Boolean {
-                val lead = firstTextCol(buffer.lines[r])
+                val lead = firstTextCol(page[r])
                 return lead == pad || lead == pad + 1
             }
 
             fun rowString(r: Int): String {
-                val row = buffer.lines[r]
+                val row = page[r]
                 return rowText(row, firstTextCol(row), lastTextCol(row))
             }
 
@@ -115,7 +127,7 @@ internal object TerminalSelection {
             fun opensRow(r: Int): Boolean = opensElement(rowString(r))
 
             val block = (first..last).filter { isBlock(it) }
-            val ends = block.map { buffer.lines[it].lastWritten }.filter { it >= 0 }
+            val ends = block.map { page[it].lastWritten }.filter { it >= 0 }
             val maxEnd = ends.maxOrNull() ?: -1
             val full = ends.count { it == maxEnd }
             // Lines cut at the program's text edge stop at one column, and the
@@ -126,10 +138,10 @@ internal object TerminalSelection {
 
             if (!aligned) {
                 for (r in first until last) {
-                    val row = buffer.lines[r]
+                    val row = page[r]
                     if (row.columns == 0 || row.wrapped) continue
                     if (!isBlock(r) || !isBlock(r + 1)) continue
-                    val lead = firstTextCol(buffer.lines[r + 1])
+                    val lead = firstTextCol(page[r + 1])
                     if (lead > endOf(r + 1)) continue
                     if (!isProseRow(r) || !isProseRow(r + 1) || opensRow(r + 1)) continue
                     if (cellCut) {
@@ -149,7 +161,7 @@ internal object TerminalSelection {
         val sb = StringBuilder()
         var previous: String? = null
         for (r in first..last) {
-            val row = buffer.lines[r]
+            val row = page[r]
             if (row.columns == 0) continue
             val end = endOf(r)
             // A wrapped row keeps every cell the shell wrote, including a space
@@ -164,7 +176,7 @@ internal object TerminalSelection {
             // The layout indent of a program-wrapped line is not text. A soft
             // wrap starts at column zero, so only the former can carry it.
             var start = 0
-            if (r > first && continues[r - 1 - first] && !buffer.lines[r - 1].wrapped) {
+            if (r > first && continues[r - 1 - first] && !page[r - 1].wrapped) {
                 while (start < body.length && start < pad && body[start] == ' ') start++
                 if (spaceBefore[r - first] && !isLink(previous.orEmpty(), body)) sb.append(' ')
             }
@@ -184,7 +196,7 @@ internal object TerminalSelection {
      * other row means the selection is not just a card.
      */
     private fun cardText(
-        buffer: TerminalBuffer,
+        page: List<TerminalRow>,
         first: Int,
         firstCol: Int,
         last: Int,
@@ -194,7 +206,7 @@ internal object TerminalSelection {
         val wrapped = ArrayList<Boolean>(last - first + 1)
         var bordered = 0
         for (r in first..last) {
-            val row = buffer.lines[r]
+            val row = page[r]
             val lead = if (row.columns == 0) -1 else firstTextCol(row)
             if (lead < 0) {
                 content += ""
