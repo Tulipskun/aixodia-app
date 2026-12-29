@@ -12,8 +12,14 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.tulipskun.aixodia.data.remote.GitHubLogin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -44,6 +50,18 @@ private val Context.ds by preferencesDataStore(
  * Engine session used for app requests.
  */
 class SettingsStore(private val ctx: Context) {
+    // The store is an app-lifetime singleton, so its hot flows live as long
+    // as it does. Keeping the last real value in a StateFlow is what stops
+    // a revisited screen from painting guessed defaults — a switch thumb at
+    // the wrong edge, a chip selected that is not — for the frames before
+    // DataStore answers, and distinctUntilChanged stops every unrelated
+    // write (engine readings, statuses, clocks) from re-emitting into
+    // screens that never changed, which read as buttons flickering.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun <T> Flow<T>.hot(initial: T): StateFlow<T> =
+        distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, initial)
+
     private val endpoint = stringPreferencesKey("endpoint")
     private val daemonUrl = stringPreferencesKey("daemon_url")
     // The GitHub token the account signed in with, sealed by the Android
@@ -188,13 +206,13 @@ class SettingsStore(private val ctx: Context) {
     // Settings, adopted from a selection, or discovered from the signed-in
     // account — the empty string is the honest answer, and every caller treats
     // it as "no engine yet" instead of dialling a host nobody chose.
-    val endpointFlow: Flow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank).orEmpty() }
-    val daemonUrlFlow: Flow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank).orEmpty() }
+    val endpointFlow: StateFlow<String> = ctx.ds.data.map { it[endpoint]?.takeIf(String::isNotBlank).orEmpty() }.hot("")
+    val daemonUrlFlow: StateFlow<String> = ctx.ds.data.map { it[daemonUrl]?.takeIf(String::isNotBlank).orEmpty() }.hot("")
     internal val roomSessionFlow = ctx.ds.data
         .map { it[daemonUrl].orEmpty() to it[githubAccess].orEmpty() }
         .distinctUntilChanged()
         .map { (base, sealed) -> base to TokenCipher.open(sealed) }
-    val sessionFlow: Flow<String> = ctx.ds.data.map { it[sessionId] ?: "" }
+    val sessionFlow: StateFlow<String> = ctx.ds.data.map { it[sessionId] ?: "" }.hot("")
     /** The folder the file manager opens on: where the reader last was. */
     val filesPathFlow: Flow<String> = ctx.ds.data.map { it[filesPath]?.takeIf(String::isNotBlank) ?: "/" }
 
@@ -223,8 +241,8 @@ class SettingsStore(private val ctx: Context) {
     }
 
     /** How hard key presses and long-presses kick back; light until chosen. */
-    val hapticStrengthFlow: Flow<HapticStrength> =
-        ctx.ds.data.map { HapticStrength.parse(it[hapticStrength]) }
+    val hapticStrengthFlow: StateFlow<HapticStrength> =
+        ctx.ds.data.map { HapticStrength.parse(it[hapticStrength]) }.hot(HapticStrength.LIGHT)
 
     suspend fun hapticStrength(): HapticStrength = hapticStrengthFlow.first()
 
@@ -233,18 +251,18 @@ class SettingsStore(private val ctx: Context) {
     }
 
     /** Terminal cell text size in sp; 13 until the reader picks another. */
-    val terminalFontSizeFlow: Flow<Float> = ctx.ds.data.map {
+    val terminalFontSizeFlow: StateFlow<Float> = ctx.ds.data.map {
         (it[terminalFontSize] ?: 13).coerceIn(10, 24).toFloat()
-    }
+    }.hot(13f)
 
     suspend fun saveTerminalFontSize(sizeSp: Int) {
         ctx.ds.edit { it[terminalFontSize] = sizeSp.coerceIn(10, 24) }
     }
 
     /** 0 block, 1 underline, 2 bar. */
-    val terminalCursorStyleFlow: Flow<Int> = ctx.ds.data.map {
+    val terminalCursorStyleFlow: StateFlow<Int> = ctx.ds.data.map {
         (it[terminalCursorStyle] ?: 0).coerceIn(0, 2)
-    }
+    }.hot(0)
 
     suspend fun saveTerminalCursorStyle(style: Int) {
         ctx.ds.edit { it[terminalCursorStyle] = style.coerceIn(0, 2) }
@@ -486,8 +504,8 @@ class SettingsStore(private val ctx: Context) {
         TokenCipher.open(ctx.ds.data.first()[sessionTokenKey].orEmpty())
 
     /** Whether Refresh shows the discovery debug dialog. On until turned off. */
-    val debugModeFlow: Flow<Boolean> =
-        ctx.ds.data.map { it[debugMode] ?: true }
+    val debugModeFlow: StateFlow<Boolean> =
+        ctx.ds.data.map { it[debugMode] ?: true }.hot(true)
 
     suspend fun saveDebugMode(on: Boolean) {
         ctx.ds.edit { it[debugMode] = on }
@@ -499,8 +517,8 @@ class SettingsStore(private val ctx: Context) {
      * NAT. Off until turned on, because the WebSocket works everywhere and a
      * punched path that fails costs a dial that has to time out first.
      */
-    val p2pDirectFlow: Flow<Boolean> =
-        ctx.ds.data.map { it[p2pDirect] ?: false }.distinctUntilChanged()
+    val p2pDirectFlow: StateFlow<Boolean> =
+        ctx.ds.data.map { it[p2pDirect] ?: false }.hot(false)
 
     suspend fun saveP2pDirect(on: Boolean) {
         ctx.ds.edit { it[p2pDirect] = on }
@@ -624,9 +642,9 @@ class SettingsStore(private val ctx: Context) {
      * session to renew in the background, and nothing about the engine
      * being down can trap a signed-in phone on the login screen.
      */
-    val isSignedInFlow: Flow<Boolean> = ctx.ds.data.map { prefs ->
+    val isSignedInFlow: StateFlow<Boolean> = ctx.ds.data.map { prefs ->
         TokenCipher.open(prefs[githubAccess].orEmpty()).isNotBlank()
-    }.distinctUntilChanged()
+    }.hot(false)
 
     suspend fun saveProvidersCache(daemonUrl: String, json: String) {
         ctx.ds.edit {

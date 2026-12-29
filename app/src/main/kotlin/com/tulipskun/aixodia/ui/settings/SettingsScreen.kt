@@ -122,11 +122,27 @@ fun SettingsScreen(
     topLevel: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
-    val curEndpoint by settings.endpointFlow.collectAsStateWithLifecycle(initialValue = "")
-    val curDaemon by settings.daemonUrlFlow.collectAsStateWithLifecycle(initialValue = "")
-    val curSession by settings.sessionFlow.collectAsStateWithLifecycle(initialValue = "default")
+    // Every settings flow is collected here, unconditionally, and they are
+    // StateFlows holding the last real value: collecting inside a page's
+    // `if` restarted the collection with a guessed initial value on every
+    // page or tab revisit, which painted switches and chips in their
+    // default state for a few frames — the flicker — before DataStore
+    // answered with the truth.
+    val curEndpoint by settings.endpointFlow.collectAsStateWithLifecycle()
+    val curDaemon by settings.daemonUrlFlow.collectAsStateWithLifecycle()
+    val curSession by settings.sessionFlow.collectAsStateWithLifecycle()
+    val hapticStrength by settings.hapticStrengthFlow.collectAsStateWithLifecycle()
+    val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle()
+    val terminalCursorStyle by settings.terminalCursorStyleFlow.collectAsStateWithLifecycle()
+    val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle()
+    val direct by settings.p2pDirectFlow.collectAsStateWithLifecycle()
+    val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle()
     val conn by socket.state.collectAsStateWithLifecycle(initialValue = ConnState.OFFLINE)
-    val tokenFields by settings.tokenFieldsFlow(curEndpoint).collectAsStateWithLifecycle(initialValue = emptyList<TokenField>())
+    // tokenFieldsFlow() builds a new Flow per call; unremembered, every
+    // recomposition restarted its collection and reset the value, which
+    // recomposed again — a self-sustaining flicker loop.
+    val tokenFieldsFlow = remember(curEndpoint) { settings.tokenFieldsFlow(curEndpoint) }
+    val tokenFields by tokenFieldsFlow.collectAsStateWithLifecycle(initialValue = emptyList<TokenField>())
 
     var address by rememberSaveable(curEndpoint) { mutableStateOf(curEndpoint) }
     var connectionMsg by remember { mutableStateOf("") }
@@ -192,9 +208,6 @@ fun SettingsScreen(
             if (page == SettingsPage.Main) {
                 SettingsNavRow("Connection", "") { page = SettingsPage.Connection }
                 SettingsNavRow("About", "") { page = SettingsPage.About }
-                val hapticStrength by settings.hapticStrengthFlow.collectAsStateWithLifecycle(
-                    initialValue = HapticStrength.LIGHT,
-                )
                 val hapticsCtx = LocalContext.current
                 SectionCard(
                     "Haptics",
@@ -226,7 +239,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-                val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle(initialValue = 13f)
                 SectionCard(
                     "Terminal text size",
                     "Cell size for the engine terminal.",
@@ -243,7 +255,6 @@ fun SettingsScreen(
                         ) { Text("Larger") }
                     }
                 }
-                val terminalCursorStyle by settings.terminalCursorStyleFlow.collectAsStateWithLifecycle(initialValue = 0)
                 SectionCard("Terminal cursor", "Shape of the terminal cursor.") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for ((style, label) in listOf(0 to "Block", 1 to "Underline", 2 to "Bar")) {
@@ -255,7 +266,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-                val debugMode by settings.debugModeFlow.collectAsStateWithLifecycle(initialValue = true)
                 SectionCard(
                     "Debug",
                     "Floating panel on every screen with the last announcement fetch, transport and health round-trips.",
@@ -279,7 +289,6 @@ fun SettingsScreen(
             }
 
             if (page == SettingsPage.Connection) {
-                val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle(initialValue = false)
                 if (connectionMsg.isNotBlank()) StatusBanner(connectionMsg, connectionMsgIsError)
                 SectionCard("Account", "") {
                     if (isSignedIn) {
@@ -354,7 +363,6 @@ fun SettingsScreen(
                         },
                     )
                 }
-                val direct by settings.p2pDirectFlow.collectAsStateWithLifecycle(initialValue = false)
                 SectionCard(
                     "Direct connections",
                     "Off unless turned on. When off, every channel rides the engine's WebSocket, " +
@@ -635,7 +643,7 @@ private fun UpdateRow(settings: SettingsStore) {
     // Updating replaces the installed APK, so it is gated behind the same
     // GitHub sign-in the rest of the app uses. A signed-out build cannot
     // fetch or install a newer one.
-    val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle(initialValue = false)
+    val isSignedIn by settings.isSignedInFlow.collectAsStateWithLifecycle()
     val canUpdate = UpdateManager.canUpdate(isSignedIn)
     var msg by rememberSaveable { mutableStateOf("App v" + BuildConfig.VERSION_NAME) }
     var busy by remember { mutableStateOf(false) }
