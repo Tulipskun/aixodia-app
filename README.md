@@ -1,8 +1,7 @@
 # AIxodia
 
 AIxodia is an Android control surface for `Tulipskun/aixodia-engine`: a native
-terminal, remote screen, file browser, and a local Linux runtime, all without
-root. There is no chat or AI-agent screen in the app.
+terminal, remote screen, and file browser. There is no chat or AI-agent screen in the app.
 
 ## Screens
 
@@ -19,9 +18,6 @@ root. There is no chat or AI-agent screen in the app.
 - **Screen** — remote desktop frames over the engine's `/screen` channel with
   touch/pointer input, keyboard bar, and reconnect handling.
 - **Files** — browse, view, and upload files on the selected engine.
-- **Local terminal** — runs unmodified aarch64 Linux binaries on the phone
-  inside the app's own Rust runtime (`libaixodia_runtime.so`), including a TTY
-  with line discipline, termios/winsize ioctls, signals, and clone/execve/wait4.
 - **Settings** — engine address, connection options, direct-channel switching
   per engine, debug tools, and app update checks.
 
@@ -29,31 +25,8 @@ root. There is no chat or AI-agent screen in the app.
 
 ```text
 app/            Android client (Kotlin, Compose Material3, Room, OkHttp WS)
-runtime/        Rust CPU + syscall engine that runs the on-device shell
-scripts/        build-runtime.sh (build .so), release.sh (sign/publish)
+scripts/        release.sh (sign/publish)
 ```
-
-### The on-device runtime
-
-`runtime/` runs unmodified aarch64 Linux binaries inside the app process: an
-ARM64 interpreter plus a Linux syscall layer. It is built as
-`libaixodia_runtime.so` and loaded through JNI by `LocalRuntime.kt`.
-
-The `.so` is **not committed**. `scripts/build-runtime.sh` builds it with
-`cargo-ndk`, and Gradle runs that script before packaging, so the binary in an
-APK matches the source in the same commit.
-
-```sh
-rustup target add aarch64-linux-android
-cargo install cargo-ndk
-export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/<version>"
-
-bash scripts/build-runtime.sh
-cargo test --manifest-path runtime/Cargo.toml
-```
-
-For Kotlin-only work without the Rust/NDK toolchain, pass
-`-PaixodiaSkipRuntime` to reuse the existing `.so` in `jniLibs/`.
 
 ## Setup
 

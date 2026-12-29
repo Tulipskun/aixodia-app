@@ -30,7 +30,6 @@ enum class Place {
     /** One engine's desktop. */
     Screen,
 
-    LocalTerminal,
     Settings,
     Files,
     ;

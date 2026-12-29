@@ -8,9 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
  * The transport behind the one terminal window.
  *
  * The window draws tabs, grids, keys and the composer; it never knows where
- * the bytes go. A tab's shell may live on the engine over a WebSocket
- * ([RemoteTerminalBackend]) or inside this process in the local runtime
- * (LocalTerminalBackend) — either way the window sees the same contract:
+ * the bytes go. A tab's shell lives on the engine over a WebSocket
+ * ([RemoteTerminalBackend]); the window sees one contract:
  * live tab/state flows, one output stream per tab, raw bytes in, resize out.
  */
 interface TerminalBackend {

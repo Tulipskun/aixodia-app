@@ -22,9 +22,3 @@ shots/
 shot.jpg
 target_shots_*.png
 
-# Rust runtime build output
-runtime/target/
-
-# The Rust runtime is built from runtime/ by scripts/build-runtime.sh;
-# the .so is a build product, never committed.
-app/src/main/jniLibs/

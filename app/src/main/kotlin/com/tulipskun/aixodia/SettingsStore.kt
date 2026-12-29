@@ -158,7 +158,6 @@ class SettingsStore(private val ctx: Context) {
     private val hapticStrength = stringPreferencesKey("haptic_strength")
     private val terminalFontSize = intPreferencesKey("terminal_font_size")
     private val terminalCursorStyle = intPreferencesKey("terminal_cursor_style")
-    private val nativeDbt = booleanPreferencesKey("local_native_dbt")
 
     /** The footer format for a provider, falling back to the shared default. */
     fun tokenFieldsFlow(provider: String) = ctx.ds.data.map { prefs ->
@@ -493,22 +492,6 @@ class SettingsStore(private val ctx: Context) {
     suspend fun saveDebugMode(on: Boolean) {
         ctx.ds.edit { it[debugMode] = on }
     }
-
-    /**
-     * Native DBT (tier-2) for the local terminal: guest blocks compiled to
-     * host machine code in an anonymous W^X cache. Off until turned on —
-     * Android W^X behaviour is device-verified by whoever flips this, and
-     * the runtime gate is read once per process, so toggling needs an app
-     * restart to take effect.
-     */
-    val nativeDbtFlow: Flow<Boolean> =
-        ctx.ds.data.map { it[nativeDbt] ?: false }.distinctUntilChanged()
-
-    suspend fun saveNativeDbt(on: Boolean) {
-        ctx.ds.edit { it[nativeDbt] = on }
-    }
-
-    suspend fun nativeDbt(): Boolean = nativeDbtFlow.first()
 
     /**
      * Whether an engine may be reached over a direct (P2P) path: WebRTC data

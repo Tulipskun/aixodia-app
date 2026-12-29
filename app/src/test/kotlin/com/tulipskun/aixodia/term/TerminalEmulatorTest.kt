@@ -542,6 +542,35 @@ class TerminalEmulatorTest {
     }
 
     /**
+     * The device case: the screen is full, the prompt is on the bottom row,
+     * and the keyboard takes four rows. Those four rows are real output
+     * pushed into history, not copies of the prompt — the shell repainting
+     * its prompt after SIGWINCH must not delete them. Closing the keyboard
+     * has to hand back the exact page that was there before it opened.
+     */
+    @Test
+    fun aFullScreenSurvivesTheKeyboardRoundTrip() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        for (i in 1..11) em.send("line $i\r\n")
+        em.send("root@host:~# ")
+        val before = em.buffer.lines.map { it.text() }
+        assertEquals(11, em.buffer.cursorRow)
+
+        em.resize(40, 8)
+        // SIGWINCH: the shell repaints its prompt on the short page.
+        em.send("\rroot@host:~# ")
+        em.resize(40, 12)
+
+        assertEquals(
+            "every line is back where it was, none eaten by the repaint",
+            before,
+            em.buffer.lines.map { it.text() },
+        )
+        assertEquals("no history should have accumulated", 0, em.buffer.scrollback.size)
+        assertEquals("cursor back on the prompt line", 11, em.buffer.cursorRow)
+    }
+
+    /**
      * The coloured prompt in the screenshot loses its colour because the row
      * that survives the round-trip is the stale one, not the freshly repainted
      * one. The surviving prompt must keep the colour the shell painted it with.

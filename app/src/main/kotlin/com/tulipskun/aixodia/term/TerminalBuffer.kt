@@ -314,18 +314,33 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
     private var cursorAboveTop = 0
 
     /**
-     * Rows the last shrink pushed into history and the shell has not repainted
-     * over yet. When it does repaint (SIGWINCH on keyboard open), those rows
-     * have a fresh copy on the short page; keeping both would show the prompt
-     * twice after the keyboard closes. [noteWritten] drops the stale copies.
+     * Rows the last shrink pushed into history. Only one of them can be a
+     * stale copy: the cursor's own row, and only when the shrink pushed the
+     * cursor itself off the top of the page ([cursorAboveTop] > 0) — then
+     * the shell's SIGWINCH repaint paints that line again at the clamped
+     * cursor, and keeping both would show the prompt twice after the
+     * keyboard closes. Every other pushed row is real output that happens
+     * to sit above the short page; dropping those on the first repainted
+     * glyph is what ate the top of a full screen every time the keyboard
+     * opened, so the text was simply gone when it closed again.
      */
     private var pushedRows = 0
 
-    /** The shell painted a cell on the short page: its pushed rows are stale. */
+    /** The shell painted a cell on the short page. */
     fun noteWritten() {
-        if (pushedRows == 0) return
-        repeat(pushedRows) {
-            if (scrollback.isNotEmpty()) scrollback.removeAt(scrollback.lastIndex)
+        if (pushedRows == 0 && cursorAboveTop == 0) return
+        if (cursorAboveTop > 0 && scrollback.isNotEmpty()) {
+            // The cursor's row in history, [cursorAboveTop] from its end,
+            // is the line being repainted. The blank rows between it and
+            // the live page were below the prompt; left in history they
+            // would be pulled back *above* the repainted prompt on the
+            // next grow. Non-blank rows there are content and stay.
+            val cursorIndex = scrollback.size - cursorAboveTop
+            if (cursorIndex in scrollback.indices) {
+                var end = cursorIndex + 1
+                while (end < scrollback.size && scrollback[end].isBlank()) end++
+                scrollback.subList(cursorIndex, end).clear()
+            }
         }
         pushedRows = 0
         cursorAboveTop = 0

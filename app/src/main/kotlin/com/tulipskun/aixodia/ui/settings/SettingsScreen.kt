@@ -223,7 +223,7 @@ fun SettingsScreen(
                 val terminalFontSize by settings.terminalFontSizeFlow.collectAsStateWithLifecycle(initialValue = 13f)
                 SectionCard(
                     "Terminal text size",
-                    "Cell size for both the engine terminal and the local terminal.",
+                    "Cell size for the engine terminal.",
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(
@@ -263,26 +263,6 @@ fun SettingsScreen(
                         Switch(
                             checked = debugMode,
                             onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
-                        )
-                    }
-                }
-                val nativeDbt by settings.nativeDbtFlow.collectAsStateWithLifecycle(initialValue = false)
-                SectionCard(
-                    "Local terminal",
-                    "Native DBT compiles guest blocks to host machine code (W^X cache). " +
-                        "Experimental, off by default; restart the app after toggling. " +
-                        "If the device denies executable anonymous memory, the shell " +
-                        "falls back to tier-1 DBT automatically.",
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Native DBT (experimental)", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = nativeDbt,
-                            onCheckedChange = { on -> scope.launch { settings.saveNativeDbt(on) } },
                         )
                     }
                 }

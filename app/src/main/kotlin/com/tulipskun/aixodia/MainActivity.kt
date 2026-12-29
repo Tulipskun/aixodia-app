@@ -31,7 +31,6 @@ import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.screen.ScreenHost
 import com.tulipskun.aixodia.ui.settings.SettingsScreen
-import com.tulipskun.aixodia.ui.terminal.LocalTerminalScreen
 import com.tulipskun.aixodia.ui.terminal.TerminalHost
 import com.tulipskun.aixodia.ui.theme.AIxodiaTheme
 import kotlinx.coroutines.flow.first
@@ -93,7 +92,7 @@ class MainActivity : ComponentActivity() {
                     // a session, because they all dial the engine.
                     if (!resolved) {
                         Box(Modifier.fillMaxSize()) {}
-                    } else if (!signedIn && nav.current != Place.Settings && nav.current != Place.LocalTerminal) {
+                    } else if (!signedIn && nav.current != Place.Settings) {
                         LoginScreen(
                             onSignedIn = { c.chat.reconnect() },
                             onOpenSettings = { nav.open(Place.Settings) },
@@ -106,7 +105,6 @@ class MainActivity : ComponentActivity() {
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
                             onOpenSettings = { nav.open(Place.Settings) },
-                            onOpenLocal = { nav.open(Place.LocalTerminal) },
                             onRefresh = c.discovery::refreshNow,
                             directChannels = c.room.directChannels,
                         )
@@ -132,10 +130,6 @@ class MainActivity : ComponentActivity() {
                             settings = c.settings,
                             room = c.room,
                             clientToken = c.clientToken,
-                            onBack = { nav.back() },
-                        )
-                        Place.LocalTerminal -> LocalTerminalScreen(
-                            settings = c.settings,
                             onBack = { nav.back() },
                         )
                     Place.Settings -> SettingsScreen(

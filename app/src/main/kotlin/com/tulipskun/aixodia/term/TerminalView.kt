@@ -923,7 +923,20 @@ class TerminalView @JvmOverloads constructor(
         val em = emulator ?: return
         canvas.drawColor(if (em.reverseVideo) em.dynamicFg else em.dynamicBg)
         val buffer = em.buffer
-        val pan = scrollTopPx
+        // While the keyboard animates, the layout has already changed size
+        // but the grid deliberately has not (see onSizeChanged's settle):
+        // the page is taller or shorter than the view for a few frames.
+        // Painting it from the top clips the prompt off the bottom as the
+        // keyboard rises — the text reads as pushed away and gone — and
+        // leaves a blank band under it as the keyboard falls. A reader at
+        // the live bottom is anchored there instead: the page's last row
+        // stays on the view's last pixel until the settled resize lands.
+        val gridHeight = buffer.lines.size * cellHeight
+        val pan = if (scrollTopPx <= 0f && height > 0 && gridHeight > 0f) {
+            scrollTopPx + (height - gridHeight)
+        } else {
+            scrollTopPx
+        }
         val cache = gridCache
         val cacheHit = cache != null && cacheVersion == contentVersion &&
             cacheWidth == width && cacheHeight == height && cachePan == pan
