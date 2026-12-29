@@ -73,6 +73,11 @@ struct SharedMapping {
     len: u64,
     file: File,
     offset: u64,
+    /// Bytes as of last flush/reload. Flush writes only when the
+    /// region differs, so a process that has not touched a SysV
+    /// shm segment cannot clobber another process's writes with
+    /// its stale snapshot at a sync boundary.
+    synced: Vec<u8>,
 }
 
 impl SharedMapping {
@@ -110,6 +115,15 @@ struct Inner {
     /// stores overwhelmingly hit one stack/heap page repeatedly.
     write_page: u64,
     write_page_exec: bool,
+    /// Bumped whenever region backing store may move or the
+    /// mapping set changes. The native DBT region table caches
+    /// host pointers into region data; it rebuilds whenever this
+    /// changes, so a stale pointer can never be dereferenced by
+    /// generated code.
+    generation: u64,
+    /// Unique per address space (never reused, unlike the Rc
+    /// address after execve drops the old memory).
+    uid: u64,
 }
 
 impl Clone for Inner {
@@ -128,6 +142,7 @@ impl Clone for Inner {
                         len: s.len,
                         file,
                         offset: s.offset,
+                        synced: s.synced.clone(),
                     })
                 })
                 .collect(),
@@ -139,8 +154,16 @@ impl Clone for Inner {
             dirty_exec_pages: Vec::new(),
             write_page: u64::MAX,
             write_page_exec: false,
+            generation: self.generation,
+            uid: next_uid(),
         }
     }
+}
+
+fn next_uid() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Guest address space. `clone()` is a deep copy (fork semantics);
@@ -195,8 +218,40 @@ impl GuestMemory {
                 dirty_exec_pages: Vec::new(),
                 write_page: u64::MAX,
                 write_page_exec: false,
+                generation: 0,
+                uid: next_uid(),
             })),
         }
+    }
+
+    /// Identity of the underlying address space (shared across
+    /// CLONE_VM, distinct after fork/exec). Native DBT validation
+    /// keys on (id, generation).
+    pub fn id(&self) -> u64 {
+        self.inner.borrow().uid
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
+    /// Backed region containing `addr`, for the native DBT region
+    /// table: (base, backed_end, host_ptr, exec). Accesses past
+    /// backed_end are the sparse zero tail and deliberately not
+    /// covered, so generated code exits to Rust there and the
+    /// interpreter materializes/faults with exact semantics.
+    pub fn region_info(&self, addr: u64) -> Option<(u64, u64, usize, bool)> {
+        let inner = self.inner.borrow();
+        let (&base, reg) = inner.regions.range(..=addr).next_back()?;
+        if addr >= reg.end() || reg.data.is_empty() {
+            return None;
+        }
+        let backed_end = (base + reg.data.len() as u64).min(reg.end());
+        if addr >= backed_end {
+            return None;
+        }
+        let exec = reg.prot.exec || Self::is_exec(&inner, addr);
+        Some((base, backed_end, reg.data.as_ptr() as usize, exec))
     }
 
     /// Same address space, shared (CLONE_VM thread).
@@ -337,6 +392,7 @@ impl GuestMemory {
                 region.prot = prot;
                 Self::set_exec_range(&mut inner, start, end, prot.exec);
                 inner.cache = [(0, 0, 0); 8];
+                inner.generation += 1;
                 return;
             }
         }
@@ -386,6 +442,7 @@ impl GuestMemory {
         );
         Self::set_exec_range(&mut inner, start, end, prot.exec);
         inner.cache = [(0, 0, 0); 8];
+        inner.generation += 1;
     }
 
     /// Is [addr, addr+len) free of any existing region?
@@ -446,73 +503,132 @@ impl GuestMemory {
         inner
             .shared
             .retain(|s| s.end() <= base || s.base >= base + len);
+        let synced = {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0u8; len as usize];
+            let _ = file.read_at(&mut buf, offset);
+            buf
+        };
         inner.shared.push(SharedMapping {
             base,
             len,
             file,
             offset,
+            synced,
         });
     }
 
-    fn flush_one(inner: &Inner, s: &SharedMapping, lo: u64, hi: u64) {
-        // Bytes come from whichever region now holds them; a range
-        // the guest already unmapped has nothing to write back.
+    fn region_bytes(inner: &Inner, lo: u64, hi: u64) -> Vec<u8> {
+        let mut out = vec![0u8; (hi - lo) as usize];
         let mut addr = lo;
         while addr < hi {
             let Some((&base, reg)) = inner.regions.range(..=addr).next_back() else {
-                return;
+                break;
             };
             if addr >= reg.end() {
-                return;
+                break;
             }
             let chunk_end = hi.min(reg.end());
             let src = (addr - base) as usize..(chunk_end - base) as usize;
-            let file_off = s.offset + (addr - s.base);
-            // Untouched tail past the backing store is zeros.
-            let zeros;
-            let bytes: &[u8] = if src.end <= reg.data.len() {
-                &reg.data[src.clone()]
-            } else if src.start >= reg.data.len() {
-                zeros = vec![0u8; src.len()];
-                &zeros
-            } else {
-                zeros = {
-                    let mut v = reg.data[src.start..].to_vec();
-                    v.resize(src.len(), 0);
-                    v
-                };
-                &zeros
-            };
-            let mut done = 0usize;
-            while done < bytes.len() {
-                match s.file.write_at(&bytes[done..], file_off + done as u64) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => done += n,
-                }
+            let dst = (addr - lo) as usize..(chunk_end - lo) as usize;
+            if src.start < reg.data.len() {
+                let n = src.len().min(reg.data.len() - src.start);
+                out[dst.start..dst.start + n]
+                    .copy_from_slice(&reg.data[src.start..src.start + n]);
             }
             addr = chunk_end;
         }
+        out
     }
 
     /// Write back every shared mapping overlapping [addr, addr+len)
     /// (msync semantics; len 0 flushes to the end of the mapping
     /// containing addr, per POSIX).
     pub fn flush_shared(&mut self, addr: u64, len: u64) {
-        let inner = self.inner.borrow();
-        for s in &inner.shared {
+        use std::os::unix::fs::FileExt;
+        let mut inner = self.inner.borrow_mut();
+        // Collect (record index, lo, bytes) first: regions and
+        // records both live in Inner.
+        let mut writes: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+        for (i, s) in inner.shared.iter().enumerate() {
             let hi = if len == 0 { s.end() } else { addr + len };
             let lo = addr.max(s.base);
             let hi = hi.min(s.end());
             if lo < hi {
-                Self::flush_one(&inner, s, lo, hi);
+                let bytes = Self::region_bytes(&inner, lo, hi);
+                let synced = s
+                    .synced
+                    .get((lo - s.base) as usize..(hi - s.base) as usize)
+                    .unwrap_or(&[]);
+                if bytes != synced {
+                    writes.push((i, lo, bytes));
+                }
+            }
+        }
+        for (i, lo, bytes) in writes {
+            let s = &mut inner.shared[i];
+            let file_off = s.offset + (lo - s.base);
+            let mut done = 0usize;
+            while done < bytes.len() {
+                match s.file.write_at(&bytes[done..], file_off + done as u64) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => done += n,
+                }
+            }
+            let at = (lo - s.base) as usize;
+            if s.synced.len() < at + bytes.len() {
+                s.synced.resize(at + bytes.len(), 0);
+            }
+            s.synced[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+    }
+
+    /// Total mapped guest bytes (cgroup memory accounting input).
+    pub fn total_mapped(&self) -> u64 {
+        self.inner.borrow().regions.values().map(|r| r.len).sum()
+    }
+
+    /// Flush shared mappings to their files, then reload them:
+    /// SysV shm segments are shared files, and in a cooperative
+    /// scheduler a syscall boundary is where another process's
+    /// writes become visible.
+    pub fn sync_shared(&mut self) {
+        self.flush_all_shared();
+        let mut inner = self.inner.borrow_mut();
+        // Collect first: regions and shared records both live in
+        // Inner and the reload mutates region data.
+        let mut reloads: Vec<(u64, Vec<u8>)> = Vec::new();
+        for rec in inner.shared.iter_mut() {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0u8; rec.len as usize];
+            if rec.file.read_at(&mut buf, rec.offset).is_ok() {
+                rec.synced = buf.clone();
+                reloads.push((rec.base, buf));
+            }
+        }
+        for (base, buf) in reloads {
+            for region in inner.regions.values_mut() {
+                if region.base <= base && base + buf.len() as u64 <= region.base + region.len {
+                    let at = (base - region.base) as usize;
+                    if region.data.len() < at + buf.len() {
+                        region.data.resize(at + buf.len(), 0);
+                    }
+                    region.data[at..at + buf.len()].copy_from_slice(&buf);
+                }
             }
         }
     }
 
     pub fn flush_all_shared(&mut self) {
-        let inner = self.inner.borrow();
-        for s in &inner.shared {
-            Self::flush_one(&inner, s, s.base, s.end());
+        let ranges: Vec<(u64, u64)> = self
+            .inner
+            .borrow()
+            .shared
+            .iter()
+            .map(|s| (s.base, s.len))
+            .collect();
+        for (base, len) in ranges {
+            self.flush_shared(base, len);
         }
     }
 
@@ -535,6 +651,7 @@ impl GuestMemory {
                         len: s.end() - end,
                         file,
                         offset: s.offset + (end - s.base),
+                        synced: s.synced[(end - s.base) as usize..].to_vec(),
                     });
                 }
                 s.len = addr - s.base;
@@ -561,6 +678,7 @@ impl GuestMemory {
             if s.base == old {
                 s.base = new;
                 s.len = new_len;
+                s.synced.resize(new_len as usize, 0);
             }
         }
     }
@@ -580,6 +698,7 @@ impl GuestMemory {
         let start = align_down(addr, PAGE_SIZE);
         let end = align_up(addr.saturating_add(size), PAGE_SIZE);
         let mut inner = self.inner.borrow_mut();
+        inner.generation += 1;
         Self::set_exec_range(&mut inner, start, end, false);
         let overlapping: Vec<u64> = inner
             .regions
@@ -646,6 +765,7 @@ impl GuestMemory {
         let start = align_down(addr, PAGE_SIZE);
         let end = align_up(addr.saturating_add(size), PAGE_SIZE);
         let mut inner = self.inner.borrow_mut();
+        inner.generation += 1;
         Self::set_exec_range(&mut inner, start, end, prot.exec);
         for r in inner.regions.values_mut() {
             if r.base < end && r.end() > start {
@@ -664,6 +784,7 @@ impl GuestMemory {
         let mut inner = self.inner.borrow_mut();
         if let Some((&base, reg)) = inner.regions.range_mut(..=addr).next_back() {
             if end <= reg.end() {
+                let ptr_before = reg.data.as_ptr();
                 let off = (addr - base) as usize;
                 // Append without pre-zeroing: resize(off+len, 0)
                 // zero-filled the whole segment and then the copy
@@ -680,7 +801,11 @@ impl GuestMemory {
                 }
                 // A resize above may have moved the backing store
                 // the scalar cache pointer aimed into.
+                let moved = reg.data.as_ptr() != ptr_before;
                 inner.cache = [(0, 0, 0); 8];
+                if moved {
+                    inner.generation += 1;
+                }
                 Self::mark_code_write(&mut inner, addr, src.len() as u64);
                 return Ok(());
             }
@@ -724,6 +849,7 @@ impl GuestMemory {
             }
             reg.data[off + done..off + len].fill(0);
             inner.cache = [(0, 0, 0); 8];
+            inner.generation += 1;
             Self::mark_code_write(&mut inner, addr, done as u64);
             return Ok(done);
         }
@@ -755,6 +881,7 @@ impl GuestMemory {
             Ok(n) => {
                 reg.data.truncate(off + n);
                 inner.cache = [(0, 0, 0); 8];
+                inner.generation += 1;
                 Self::mark_code_write(&mut inner, addr, n as u64);
                 Ok(n)
             }
@@ -773,6 +900,7 @@ impl GuestMemory {
         let inner = self.inner.borrow();
         if let Some((&base, reg)) = inner.regions.range(..=addr).next_back() {
             if end <= reg.end() {
+                let ptr_before = reg.data.as_ptr();
                 let off = (addr - base) as usize;
                 let mut out = vec![0u8; len];
                 if off < reg.data.len() {
@@ -886,6 +1014,7 @@ impl GuestMemory {
         }
         reg.data[off..off + N].copy_from_slice(&bytes);
         inner.cache = [(0, 0, 0); 8];
+        inner.generation += 1;
         Self::mark_code_write(&mut inner, addr, N as u64);
         Ok(())
     }

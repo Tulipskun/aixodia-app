@@ -75,6 +75,8 @@ impl Guest {
         match dispatch(&cpu, &mut self.mem, &mut self.vfs, &mut self.sigs, 1, 1) {
             SysOutcome::Continue(r) => r,
             SysOutcome::Exit(c) => panic!("exit {c}"),
+            SysOutcome::Kill(sig) => panic!("seccomp kill {sig}"),
+            SysOutcome::Trap => panic!("seccomp trap"),
         }
     }
     fn write_str(&mut self, off: u64, s: &str) -> u64 {
@@ -213,9 +215,11 @@ fn prctl_and_capset() {
     assert_eq!(g.call(167, [23, 21, 0, 0, 0, 0]), 1); // CAPBSET_READ SYS_ADMIN
     assert_eq!(g.call(167, [24, 21, 0, 0, 0, 0]), 0); // CAPBSET_DROP
     assert_eq!(g.call(167, [23, 21, 0, 0, 0, 0]), 0);
-    // Unknown prctl option is EINVAL, seccomp ENOSYS.
+    // Unknown prctl option is EINVAL; seccomp is implemented:
+    // PR_GET_SECCOMP reports mode 0 before any filter.
     assert_eq!(g.call(167, [9999, 0, 0, 0, 0, 0]), -22);
-    assert_eq!(g.call(277, [0; 6]), -38);
+    assert_eq!(g.call(167, [21, 0, 0, 0, 0, 0]), 0); // PR_GET_SECCOMP
+    assert_eq!(g.call(277, [99, 0, 0, 0, 0, 0]), -22); // bad operation
 }
 
 #[test]

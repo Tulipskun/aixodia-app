@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::cpu::Cpu;
 use crate::memory::{GuestMemory, Prot};
 use crate::tty::SIGWINCH;
-use crate::vfs::{Vfs, EBADF, EINVAL};
+use crate::vfs::{Vfs, EBADF, EINVAL, ENOENT};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 // Linux aarch64 syscall numbers
@@ -127,6 +127,12 @@ pub const WOULD_BLOCK: i64 = i64::MIN + 2;
 pub enum SysOutcome {
     Continue(i64),
     Exit(i32),
+    /// seccomp KILL: terminate as if by this signal (SIGSYS).
+    Kill(i32),
+    /// seccomp TRAP: queue SIGSYS, syscall does not run, x0 is
+    /// left for the handler/sigreturn path (-ENOSYS convention
+    /// is applied by the caller when no handler runs).
+    Trap,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -188,6 +194,13 @@ pub struct SigState {
     /// the timeout ignored every thread stayed blocked and
     /// `go build` deadlocked at ~3% CPU.
     pub futex_wait: Option<(u64, u32, u64, std::time::Instant)>,
+    /// seccomp mode: 0 none, 1 strict, 2 filter (as /proc status).
+    pub seccomp_mode: u8,
+    /// Installed filters, most restrictive action wins. Inherited
+    /// across fork/clone and preserved across exec, as on Linux.
+    pub seccomp_filters: Vec<crate::seccomp::Filter>,
+    /// SysV shm attachments: (guest addr, len, shmid).
+    pub shm_attachments: Vec<(u64, u64, i32)>,
 }
 
 impl Default for SigState {
@@ -221,6 +234,9 @@ impl Default for SigState {
             altstack: None,
             on_altstack: false,
             futex_wait: None,
+            seccomp_mode: 0,
+            seccomp_filters: Vec::new(),
+            shm_attachments: Vec::new(),
         }
     }
 }
@@ -257,6 +273,9 @@ impl SigState {
             altstack: self.altstack,
             on_altstack: false,
             futex_wait: None,
+            seccomp_mode: self.seccomp_mode,
+            seccomp_filters: self.seccomp_filters.clone(),
+            shm_attachments: self.shm_attachments.clone(),
         }
     }
     pub fn has_cap(&self, cap: u32) -> bool {
@@ -427,6 +446,21 @@ fn read_unix_path(mem: &GuestMemory, ptr: u64, len: u64) -> Option<String> {
     }
 }
 
+/// sockaddr_nl for a kernel netlink reply: family AF_NETLINK,
+/// port 0 (the kernel). libmnl checks the sender port; leaving
+/// msg_name untouched made `ip` discard dump replies and loop.
+fn write_sockaddr_nl(mem: &mut GuestMemory, ptr: u64, len_ptr: u64) {
+    if ptr == 0 {
+        return;
+    }
+    let mut buf = [0u8; 12];
+    buf[0..2].copy_from_slice(&16u16.to_le_bytes());
+    let _ = mem.write_bytes(ptr, &buf);
+    if len_ptr != 0 {
+        let _ = mem.write_u32(len_ptr, 12);
+    }
+}
+
 fn write_sockaddr(mem: &mut GuestMemory, ptr: u64, len_ptr: u64, addr: SocketAddr, cap: u64) -> i64 {
     let (bytes, plen): (Vec<u8>, u64) = match addr {
         SocketAddr::V4(v4) => {
@@ -452,7 +486,105 @@ fn write_sockaddr(mem: &mut GuestMemory, ptr: u64, len_ptr: u64, addr: SocketAdd
     0
 }
 
+/// Host clock reading as a Duration since that clock's epoch,
+/// for converting guest absolute deadlines (futex WAIT_BITSET,
+/// clock_nanosleep TIMER_ABSTIME) into relative waits. Guest
+/// clock_gettime reads the same host clocks, so deadlines the
+/// guest computed from its own readings line up.
+pub fn host_clock_duration(clockid: i32) -> std::time::Duration {
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clockid: i32, tp: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    if unsafe { clock_gettime(clockid, &mut ts) } != 0 || ts.sec < 0 {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::new(ts.sec as u64, ts.nsec.clamp(0, 999_999_999) as u32)
+}
+
 /// `pid`/`tid` are the caller's ids in its own pid namespace.
+
+/// Install strict mode (mode=1) or a BPF filter (mode=2, prog
+/// points at struct sock_fprog { u16 len; pad; filter* }).
+/// Filter install requires no_new_privs or CAP_SYS_ADMIN, as on
+/// Linux. TSYNC is accepted: threads here are separate Procs that
+/// inherit filters at clone; already-running siblings are not
+/// retro-fitted (documented subset).
+fn install_seccomp(
+    mem: &GuestMemory,
+    sigs: &mut SigState,
+    mode: u64,
+    flags: u64,
+    prog: u64,
+) -> i64 {
+    use crate::seccomp::*;
+    if flags & !(SECCOMP_FILTER_FLAG_TSYNC
+        | SECCOMP_FILTER_FLAG_LOG
+        | SECCOMP_FILTER_FLAG_SPEC_ALLOW
+        | SECCOMP_FILTER_FLAG_TSYNC_ESRCH)
+        != 0
+    {
+        // NEW_LISTENER / WAIT_KILLABLE_RECV need a supervisor fd.
+        return ENOSYS;
+    }
+    match mode {
+        1 => {
+            if sigs.seccomp_mode == 2 {
+                return EINVAL; // cannot go filter -> strict
+            }
+            sigs.seccomp_mode = 1;
+            0
+        }
+        2 => {
+            if sigs.seccomp_mode == 1 {
+                return EINVAL;
+            }
+            if !sigs.no_new_privs && !sigs.has_cap(crate::namespace::CAP_SYS_ADMIN) {
+                return EPERM;
+            }
+            if prog == 0 {
+                return EFAULT;
+            }
+            let len = match mem.read_u16(prog) {
+                Ok(l) => l as usize,
+                Err(_) => return EFAULT,
+            };
+            let filter_ptr = match mem.read_u64(prog + 8) {
+                Ok(p) => p,
+                Err(_) => return EFAULT,
+            };
+            if len == 0 || len > 4096 || filter_ptr == 0 {
+                return EINVAL;
+            }
+            let mut insns = Vec::with_capacity(len);
+            for i in 0..len {
+                let at = filter_ptr + (i as u64) * 8;
+                let Ok(b) = mem.read_bytes(at, 8) else {
+                    return EFAULT;
+                };
+                insns.push(BpfInsn {
+                    code: u16::from_le_bytes(b[0..2].try_into().unwrap()),
+                    jt: b[2],
+                    jf: b[3],
+                    k: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                });
+            }
+            if let Err(e) = validate_filter(&insns) {
+                return e;
+            }
+            sigs.seccomp_filters.push(std::rc::Rc::new(insns));
+            sigs.seccomp_mode = 2;
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
 pub fn dispatch(
     cpu: &Cpu,
     mem: &mut GuestMemory,
@@ -466,13 +598,54 @@ pub fn dispatch(
     // listings (validated by mtime as a second line of defence
     // for changes from other processes/host).
     let nr0 = cpu.rx(8);
-    let mutates_dir = matches!(nr0, 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 276)
+    // seccomp applies to every syscall, including seccomp/prctl
+    // themselves once a filter is installed.
+    if sigs.seccomp_mode != 0 {
+        let action = if sigs.seccomp_mode == 1 {
+            crate::seccomp::strict_action(nr0)
+        } else {
+            crate::seccomp::evaluate(
+                &sigs.seccomp_filters,
+                nr0,
+                cpu.pc,
+                [cpu.rx(0), cpu.rx(1), cpu.rx(2), cpu.rx(3), cpu.rx(4), cpu.rx(5)],
+            )
+        };
+        use crate::seccomp::SeccompAction;
+        match action {
+            SeccompAction::Allow => {}
+            SeccompAction::Errno(e) => return SysOutcome::Continue(-(e as i64)),
+            SeccompAction::Trap => return SysOutcome::Trap,
+            SeccompAction::KillThread | SeccompAction::KillProcess => {
+                return SysOutcome::Kill(31) // SIGSYS
+            }
+        }
+    }
+    let mutates_dir = matches!(nr0, 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 51 | 155 | 268 | 276)
         || (nr0 == SYS_OPENAT && cpu.rx(2) & (0o100 | 0o1000) != 0);
     // Per-syscall wall-time accounting lives in runtime.rs
     // (SYSCALL_PROFILE, printed by aixodia-run under
     // AIXODIA_PROFILE); this wrapper only invalidates the
     // directory-listing cache after mutating calls.
+    // SysV shm visibility at syscall boundaries (see
+    // GuestMemory::sync_shared).
+    if !sigs.shm_attachments.is_empty() {
+        mem.sync_shared();
+    }
+    // cgroup memory.max: approximate enforcement at mmap/brk
+    // against total mapped guest bytes.
+    if matches!(nr0, 222 | 214) {
+        if let Some(max) = vfs.ns.cgroup.limits.borrow().memory_max {
+            let want = if nr0 == 222 { cpu.rx(1) } else { 0 };
+            if mem.total_mapped().saturating_add(want) > max {
+                return SysOutcome::Continue(-12); // ENOMEM
+            }
+        }
+    }
     let out = dispatch_inner(cpu, mem, vfs, sigs, pid, tid);
+    if !sigs.shm_attachments.is_empty() {
+        mem.sync_shared();
+    }
     if mutates_dir {
         vfs.clear_dir_cache();
     }
@@ -935,7 +1108,10 @@ fn dispatch_inner(
                 // MSG_PEEK|MSG_TRUNC with a zero-length iov is how
             // libmnl sizes its buffer: report the full message
             // length without consuming it.
-            let peeked = if a2 & 0x2 != 0 {
+            // recvmmsg(fd, msgvec, vlen, flags, timeout): flags
+            // is a3, not a2 (vlen) — testing vlen&MSG_PEEK peeked
+            // or consumed depending on the vector length parity.
+            let peeked = if a3 & 0x2 != 0 {
                 vfs.netlink_peek(fd).map(|d| (d, None))
             } else {
                 None
@@ -1137,7 +1313,9 @@ fn dispatch_inner(
                     if mem.write_bytes(a1, &data).is_err() {
                         return SysOutcome::Continue(EFAULT);
                     }
-                    if let Some(addr) = src {
+                    if vfs.socket_domain(fd) == Some(16) {
+                        write_sockaddr_nl(mem, a4, a5);
+                    } else if let Some(addr) = src {
                         let cap = if a5 != 0 { mem.read_u32(a5).unwrap_or(16) as u64 } else { 16 };
                         let addr = vfs.source_for_domain(fd, addr);
                         write_sockaddr(mem, a4, a5, addr, cap);
@@ -1187,6 +1365,7 @@ fn dispatch_inner(
             // MSG_PEEK|MSG_TRUNC with a zero-length iov is how
             // libmnl sizes its buffer: report the full message
             // length without consuming it.
+            // recvmsg(fd, msg, flags): flags is a2.
             let peeked = if a2 & 0x2 != 0 {
                 vfs.netlink_peek(fd).map(|d| (d, None))
             } else {
@@ -1208,7 +1387,10 @@ fn dispatch_inner(
                         let _ = mem.write_bytes(base, &data[at..at + n]);
                         at += n;
                     }
-                    if let Some(addr) = src {
+                    if vfs.socket_domain(fd) == Some(16) {
+                        let name_ptr = mem.read_u64(a1).unwrap_or(0);
+                        write_sockaddr_nl(mem, name_ptr, a1 + 8);
+                    } else if let Some(addr) = src {
                         let name_ptr = mem.read_u64(a1).unwrap_or(0);
                         if name_ptr != 0 {
                             let cap = mem.read_u32(a1 + 8).unwrap_or(16) as u64;
@@ -1297,7 +1479,9 @@ fn dispatch_inner(
             Ok(b) => {
                 let p = String::from_utf8_lossy(&b);
                 let abs = vfs.guest_abs(a0 as i32, &p);
-                if let Some(r) = vfs.virtual_mkdir(&abs) {
+                if let Some(r) = vfs.overlay_mkdir(&abs) {
+                    r
+                } else if let Some(r) = vfs.virtual_mkdir(&abs) {
                     r
                 } else {
                     let host = vfs.resolve_at(a0 as i32, &p);
@@ -1362,7 +1546,14 @@ fn dispatch_inner(
                 if vfs.is_virtual_path(-100, &String::from_utf8_lossy(&b)) {
                     -30 // EROFS
                 } else {
-                let host = vfs.resolve_at(-100, &String::from_utf8_lossy(&b));
+                let guest = String::from_utf8_lossy(&b).into_owned();
+                let abs = vfs.guest_abs(-100, &guest);
+                if vfs.overlay_for(&abs).is_some() {
+                    if let Err(e) = vfs.overlay_copy_up(&abs) {
+                        return SysOutcome::Continue(e);
+                    }
+                }
+                let host = vfs.resolve_at(-100, &guest);
                 match std::fs::OpenOptions::new().write(true).open(&host) {
                     Ok(f) => if f.set_len(a1).is_ok() { 0 } else { -1 },
                     Err(_) => -2,
@@ -1805,20 +1996,24 @@ fn dispatch_inner(
                                             let dur = if op == 9 {
                                                 // Absolute: convert
                                                 // against host clocks.
+                                                // WAIT_BITSET timeout is
+                                                // absolute: CLOCK_REALTIME
+                                                // with FUTEX_CLOCK_REALTIME
+                                                // (0x100), CLOCK_MONOTONIC
+                                                // otherwise. Go's note
+                                                // sleep parks every idle
+                                                // thread this way; treating
+                                                // the monotonic deadline
+                                                // (seconds since boot) as a
+                                                // relative duration parked
+                                                // them for ~11 days, so go
+                                                // build only advanced when
+                                                // sysmon's nanosleep nudged
+                                                // it (8% CPU).
                                                 let host = if a1 & 0x100 != 0 {
-                                                    std::time::SystemTime::now()
-                                                        .duration_since(
-                                                            std::time::UNIX_EPOCH,
-                                                        )
-                                                        .unwrap_or_default()
+                                                    host_clock_duration(0)
                                                 } else {
-                                                    // Monotonic epoch is
-                                                    // process start here;
-                                                    // Go uses relative
-                                                    // WAIT, so treat the
-                                                    // value as duration
-                                                    // from boot approx.
-                                                    std::time::Duration::ZERO
+                                                    host_clock_duration(1)
                                                 };
                                                 let target =
                                                     std::time::Duration::new(
@@ -2002,10 +2197,9 @@ fn dispatch_inner(
                         _ => EINVAL,
                     }
                 }
-                // PR_SET_SECCOMP(22)/PR_GET_SECCOMP(21): seccomp
-                // is not implemented; say so honestly.
-                21 => 0,
-                22 => ENOSYS,
+                // PR_GET_SECCOMP(21) / PR_SET_SECCOMP(22, mode, prog)
+                21 => sigs.seccomp_mode as i64,
+                22 => install_seccomp(mem, sigs, a1, 0, a2),
                 _ => EINVAL,
             }
         }
@@ -3273,11 +3467,439 @@ fn dispatch_inner(
                 Err(e) => e,
             }
         }
-        // seccomp(277), landlock_*(444-446), SysV IPC
-        // (186-197), io_uring (425-427): not implemented, and
-        // ENOSYS is the honest answer callers fall back from.
-        277 | 444 | 445 | 446 | 186 | 187 | 188 | 189 | 190 | 191 | 192 | 193 | 194
-        | 195 | 196 | 197 | 425 | 426 | 427 => ENOSYS,
+        // seccomp(operation, flags, args)
+        277 => match a0 {
+            crate::seccomp::SECCOMP_SET_MODE_STRICT => {
+                install_seccomp(mem, sigs, 1, a1, 0)
+            }
+            crate::seccomp::SECCOMP_SET_MODE_FILTER => {
+                install_seccomp(mem, sigs, 2, a1, a2)
+            }
+            crate::seccomp::SECCOMP_GET_ACTION_AVAIL => {
+                // args points at a u32 action; 0 if available.
+                match mem.read_u32(a2) {
+                    Ok(action) => match action & 0xffff_0000 {
+                        0x8000_0000 | 0x0000_0000 | 0x0003_0000 | 0x0005_0000
+                        | 0x7ffc_0000 | 0x7fff_0000 => 0,
+                        _ => -95, // EOPNOTSUPP
+                    },
+                    Err(_) => EFAULT,
+                }
+            }
+            _ => EINVAL,
+        },
+
+        // ---- SysV IPC (per IPC namespace) ----
+        // msgget(186) msgsnd(187) msgrcv(188) msgctl(189)
+        // semget(190) semctl(191) semtimedop(192) semop(193)
+        // shmget(194) shmctl(195) shmat(196) shmdt(197)
+        186 | 190 | 194 => {
+            let key = a0 as i32;
+            let size_or_nsems = a1 as usize;
+            let flags = a2 as i32;
+            let create = flags & 0o1000 != 0;
+            let excl = flags & 0o2000 != 0;
+            let mode = (flags & 0o777) as u32;
+            let mut state = vfs.ns.ipc.state.borrow_mut();
+            macro_rules! get_or_create {
+                ($map:ident, $make:expr) => {{
+                    let existing = if key == 0 {
+                        None
+                    } else {
+                        state.$map.iter().find(|(_, o)| o.key == key).map(|(id, _)| *id)
+                    };
+                    match existing {
+                        Some(_) if create && excl => -17, // EEXIST
+                        Some(id) => id as i64,
+                        None if !create && key != 0 => ENOENT,
+                        None => {
+                            let id = state.alloc_id();
+                            let obj = $make;
+                            state.$map.insert(id, obj);
+                            id as i64
+                        }
+                    }
+                }};
+            }
+            match nr {
+                186 => get_or_create!(msg, crate::namespace::MsgQueue {
+                    key,
+                    mode,
+                    messages: Default::default(),
+                }),
+                190 => {
+                    if size_or_nsems == 0 || size_or_nsems > 250 {
+                        EINVAL
+                    } else {
+                        get_or_create!(sem, crate::namespace::SemSet {
+                            key,
+                            values: vec![0; size_or_nsems],
+                            mode,
+                        })
+                    }
+                }
+                _ => {
+                    if size_or_nsems == 0 {
+                        EINVAL
+                    } else {
+                        // Existing segment smaller than requested
+                        // size is EINVAL on Linux.
+                        let too_small = key != 0
+                            && state
+                                .shm
+                                .values()
+                                .any(|o| o.key == key && o.size < size_or_nsems);
+                        if too_small {
+                            EINVAL
+                        } else {
+                            get_or_create!(shm, {
+                                let id_hint = state.next_id + 1;
+                                let path = std::env::temp_dir().join(format!(
+                                    "aixodia-shm-{}-{}-{}",
+                                    std::process::id(),
+                                    vfs.ns.ipc.id,
+                                    id_hint
+                                ));
+                                let f = std::fs::OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .create(true)
+                                    .truncate(true)
+                                    .open(&path);
+                                match f {
+                                    Ok(f) => {
+                                        let _ = f.set_len(size_or_nsems as u64);
+                                    }
+                                    Err(_) => {}
+                                }
+                                crate::namespace::ShmSeg {
+                                    key,
+                                    size: size_or_nsems,
+                                    path,
+                                    mode,
+                                    nattch: 0,
+                                    marked_rm: false,
+                                    cpid: pid,
+                                    lpid: 0,
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        189 => {
+            // msgsnd (aarch64: msgctl=187, msgrcv=188, msgsnd=189)(id, msgp{long mtype; char mtext[]}, msgsz, flags)
+            let mtype = mem.read_u64(a1).unwrap_or(0) as i64;
+            if mtype < 1 {
+                EINVAL
+            } else {
+                match mem.read_bytes(a1 + 8, a2 as usize) {
+                    Ok(data) => {
+                        let mut state = vfs.ns.ipc.state.borrow_mut();
+                        match state.msg.get_mut(&(a0 as i32)) {
+                            Some(q) => {
+                                q.messages.push_back((mtype, data));
+                                0
+                            }
+                            None => EINVAL,
+                        }
+                    }
+                    Err(_) => EFAULT,
+                }
+            }
+        }
+        188 => {
+            // msgrcv(id, msgp, msgsz, msgtyp, flags)
+            let msgtyp = a3 as i64;
+            let nowait = a4 & 0o4000 != 0;
+            let noerror = a4 & 0o10000 != 0;
+            let mut state = vfs.ns.ipc.state.borrow_mut();
+            let Some(q) = state.msg.get_mut(&(a0 as i32)) else {
+                return SysOutcome::Continue(EINVAL);
+            };
+            let pos = if msgtyp == 0 {
+                if q.messages.is_empty() { None } else { Some(0) }
+            } else if msgtyp > 0 {
+                q.messages.iter().position(|(t, _)| *t == msgtyp)
+            } else {
+                // Lowest type <= |msgtyp|.
+                let limit = -msgtyp;
+                q.messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (t, _))| *t <= limit)
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(i, _)| i)
+            };
+            match pos {
+                None => {
+                    if nowait {
+                        -11 // EAGAIN
+                    } else {
+                        WOULD_BLOCK
+                    }
+                }
+                Some(i) => {
+                    if q.messages[i].1.len() > a2 as usize && !noerror {
+                        -7 // E2BIG, message stays queued
+                    } else {
+                        let (t, data) = q.messages.remove(i).unwrap();
+                        let n = data.len().min(a2 as usize);
+                        let _ = mem.write_u64(a1, t as u64);
+                        let _ = mem.write_bytes(a1 + 8, &data[..n]);
+                        n as i64
+                    }
+                }
+            }
+        }
+
+        191 => {
+            // semctl(id, semnum, cmd, arg)
+            let semnum = a1 as usize;
+            // glibc adds IPC_64 (0x100) to ctl commands.
+            let cmd = (a2 as i32) & !0x100;
+            let mut state = vfs.ns.ipc.state.borrow_mut();
+            match cmd {
+                0 => {
+                    if state.sem.remove(&(a0 as i32)).is_some() { 0 } else { EINVAL }
+                }
+                12 => state // GETVAL
+                    .sem
+                    .get(&(a0 as i32))
+                    .and_then(|s| s.values.get(semnum))
+                    .map(|v| *v as i64)
+                    .unwrap_or(EINVAL),
+                16 => match state.sem.get_mut(&(a0 as i32)) {
+                    // SETVAL: arg is int value in a3
+                    Some(s) if semnum < s.values.len() => {
+                        s.values[semnum] = a3 as i32;
+                        0
+                    }
+                    _ => EINVAL,
+                },
+                13 => match state.sem.get(&(a0 as i32)) {
+                    // GETALL: u16 array at a3
+                    Some(s) => {
+                        let mut buf = Vec::new();
+                        for v in &s.values {
+                            buf.extend_from_slice(&(*v as u16).to_le_bytes());
+                        }
+                        match mem.write_bytes(a3, &buf) {
+                            Ok(()) => 0,
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    None => EINVAL,
+                },
+                17 => match state.sem.get_mut(&(a0 as i32)) {
+                    // SETALL
+                    Some(s) => {
+                        let n = s.values.len();
+                        match mem.read_bytes(a3, n * 2) {
+                            Ok(b) => {
+                                for i in 0..n {
+                                    s.values[i] =
+                                        u16::from_le_bytes(b[i * 2..i * 2 + 2].try_into().unwrap())
+                                            as i32;
+                                }
+                                0
+                            }
+                            Err(_) => EFAULT,
+                        }
+                    }
+                    None => EINVAL,
+                },
+                2 | 1 => {
+                    if state.sem.contains_key(&(a0 as i32)) {
+                        if cmd == 2 && a3 != 0 {
+                            let _ = mem.write_bytes(a3, &[0u8; 96]);
+                        }
+                        0
+                    } else {
+                        EINVAL
+                    }
+                }
+                11 | 14 | 15 => 0, // GETPID/GETNCNT/GETZCNT
+                _ => EINVAL,
+            }
+        }
+        187 | 195 => {
+            // msgctl/shmctl(id, cmd, buf); glibc adds IPC_64.
+            let cmd = (a1 as i32) & !0x100;
+            let mut state = vfs.ns.ipc.state.borrow_mut();
+            match (nr, cmd) {
+                (187, 0) => {
+                    if state.msg.remove(&(a0 as i32)).is_some() { 0 } else { EINVAL }
+                }
+                (195, 0) => {
+                    // IPC_RMID: mark; segment dies at last detach.
+                    match state.shm.get_mut(&(a0 as i32)) {
+                        Some(seg) => {
+                            seg.marked_rm = true;
+                            seg.key = 0;
+                            if seg.nattch == 0 {
+                                let path = seg.path.clone();
+                                state.shm.remove(&(a0 as i32));
+                                let _ = std::fs::remove_file(path);
+                            }
+                            0
+                        }
+                        None => EINVAL,
+                    }
+                }
+                (195, 2) => {
+                    // IPC_STAT into struct shmid_ds (approx layout:
+                    // ipc_perm 48B, segsz@48, atime/dtime/ctime,
+                    // cpid@80, lpid@84, nattch@88).
+                    match state.shm.get(&(a0 as i32)) {
+                        Some(seg) => {
+                            let mut buf = [0u8; 112];
+                            buf[0..4].copy_from_slice(&seg.key.to_le_bytes());
+                            buf[16..20].copy_from_slice(&seg.mode.to_le_bytes());
+                            buf[48..56].copy_from_slice(&(seg.size as u64).to_le_bytes());
+                            buf[80..84].copy_from_slice(&seg.cpid.to_le_bytes());
+                            buf[84..88].copy_from_slice(&seg.lpid.to_le_bytes());
+                            buf[88..96].copy_from_slice(&(seg.nattch as u64).to_le_bytes());
+                            match mem.write_bytes(a2, &buf) {
+                                Ok(()) => 0,
+                                Err(_) => EFAULT,
+                            }
+                        }
+                        None => EINVAL,
+                    }
+                }
+                (187, 2) | (187, 1) | (195, 1) => {
+                    // IPC_STAT/IPC_SET for msg/sem: zeroed ds is
+                    // enough for callers checking existence.
+                    let exists = match nr {
+                        187 => state.msg.contains_key(&(a0 as i32)),
+                        _ => state.shm.contains_key(&(a0 as i32)),
+                    };
+                    if !exists {
+                        EINVAL
+                    } else if cmd == 2 && a2 != 0 {
+                        let _ = mem.write_bytes(a2, &[0u8; 96]);
+                        0
+                    } else {
+                        0
+                    }
+                }
+                _ => EINVAL,
+            }
+        }
+        192 | 193 => {
+            // semop/semtimedop(id, sops, nsops[, timeout])
+            let nsops = a2 as usize;
+            let mut ops = Vec::new();
+            for i in 0..nsops.min(64) {
+                let at = a1 + (i as u64) * 6;
+                let Ok(b) = mem.read_bytes(at, 6) else {
+                    return SysOutcome::Continue(EFAULT);
+                };
+                ops.push((
+                    u16::from_le_bytes(b[0..2].try_into().unwrap()) as usize,
+                    i16::from_le_bytes(b[2..4].try_into().unwrap()) as i32,
+                    i16::from_le_bytes(b[4..6].try_into().unwrap()) as i32,
+                ));
+            }
+            let mut state = vfs.ns.ipc.state.borrow_mut();
+            let Some(set) = state.sem.get_mut(&(a0 as i32)) else {
+                return SysOutcome::Continue(EINVAL);
+            };
+            if ops.iter().any(|(num, _, _)| *num >= set.values.len()) {
+                EINVAL
+            } else {
+                // Atomic check: simulate, apply only if all pass.
+                let mut sim = set.values.clone();
+                let mut blocked = false;
+                for (num, op, _flg) in &ops {
+                    if *op > 0 {
+                        sim[*num] += op;
+                    } else if *op < 0 {
+                        if sim[*num] + op < 0 {
+                            blocked = true;
+                        } else {
+                            sim[*num] += op;
+                        }
+                    } else if sim[*num] != 0 {
+                        blocked = true;
+                    }
+                }
+                if blocked {
+                    if ops.iter().any(|(_, _, flg)| flg & 0o4000 != 0) {
+                        -11 // EAGAIN (IPC_NOWAIT)
+                    } else {
+                        WOULD_BLOCK
+                    }
+                } else {
+                    set.values = sim;
+                    0
+                }
+            }
+        }
+        196 => {
+            // shmat(id, addr, flags) -> guest address
+            let (path, size) = {
+                let mut state = vfs.ns.ipc.state.borrow_mut();
+                match state.shm.get_mut(&(a0 as i32)) {
+                    Some(seg) => {
+                        seg.nattch += 1;
+                        seg.lpid = pid;
+                        (seg.path.clone(), seg.size)
+                    }
+                    None => return SysOutcome::Continue(EINVAL),
+                }
+            };
+            let len = (size as u64 + 4095) & !4095;
+            let addr = if a1 != 0 {
+                a1 & !4095
+            } else {
+                mem.map_anon(len, crate::memory::Prot::RW)
+            };
+            if addr == 0 {
+                EINVAL
+            } else {
+                mem.map_fixed(addr, len, crate::memory::Prot::RW);
+                match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                    Ok(f) => {
+                        mem.add_shared(addr, len, f, 0);
+                        mem.sync_shared();
+                        sigs.shm_attachments.push((addr, len, a0 as i32));
+                        addr as i64
+                    }
+                    Err(_) => EINVAL,
+                }
+            }
+        }
+        197 => {
+            // shmdt(addr)
+            let pos = sigs.shm_attachments.iter().position(|(addr, _, _)| *addr == a0);
+            match pos {
+                Some(i) => {
+                    let (addr, len, id) = sigs.shm_attachments.remove(i);
+                    mem.sync_shared();
+                    mem.remove_shared(addr, len);
+                    mem.unmap(addr, len);
+                    let mut state = vfs.ns.ipc.state.borrow_mut();
+                    if let Some(seg) = state.shm.get_mut(&id) {
+                        seg.nattch = seg.nattch.saturating_sub(1);
+                        seg.lpid = pid;
+                        if seg.marked_rm && seg.nattch == 0 {
+                            let path = seg.path.clone();
+                            state.shm.remove(&id);
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    0
+                }
+                None => EINVAL,
+            }
+        }
+        // landlock_*(444-446), io_uring (425-427): not
+        // implemented, ENOSYS is the honest fallback answer.
+        // SysV IPC (186-197) is implemented below via vfs IPC ns.
+        444 | 445 | 446 | 425 | 426 | 427 => ENOSYS,
         _ => {
             let _ = (EBADF, EINVAL);
             ENOSYS

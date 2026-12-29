@@ -154,6 +154,17 @@ pub fn ino_for(path: &str) -> u64 {
 // Mount table
 // ---------------------------------------------------------------------
 
+/// Overlayfs directories (guest-absolute paths). Lower layers
+/// are read-only, writes copy up to upper, deletes create
+/// `.wh.<name>` whiteouts in upper (kernel uses char devices;
+/// files are our on-disk representation, hidden from readdir).
+#[derive(Debug, Clone)]
+pub struct OverlaySpec {
+    pub lower: Vec<String>,
+    pub upper: Option<String>,
+    pub work: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Mount {
     pub id: u64,
@@ -167,6 +178,7 @@ pub struct Mount {
     /// `target`. `None` for fstype mounts (proc, sysfs, tmpfs, ...)
     /// and for the root mount.
     pub backing: Option<String>,
+    pub overlay: Option<OverlaySpec>,
 }
 
 impl Mount {
@@ -224,6 +236,7 @@ impl MountTable {
             flags: MS_NOSUID | MS_NODEV | MS_NOEXEC,
             options: options.to_string(),
             backing: None,
+            overlay: None,
         };
         let mut root = mk(1, 1, "rootfs", "/", "rootfs", "relatime");
         root.flags = 0;
@@ -364,6 +377,7 @@ impl MountTable {
         if flags & MS_MOVE != 0 {
             return Err(EPERM);
         }
+        let mut overlay_spec: Option<OverlaySpec> = None;
         let (source_s, fstype_s, backing) = if flags & MS_BIND != 0 {
             if !source.starts_with('/') {
                 return Err(EINVAL);
@@ -381,6 +395,50 @@ impl MountTable {
             (src.clone(), fstype, Some(src))
         } else {
             match fstype {
+                "overlay" => {
+                    // data: lowerdir=a:b,upperdir=u,workdir=w
+                    let mut lower: Vec<String> = Vec::new();
+                    let mut upper: Option<String> = None;
+                    let mut work: Option<String> = None;
+                    for opt in data.split(',').filter(|o| !o.is_empty()) {
+                        if let Some(v) = opt.strip_prefix("lowerdir=") {
+                            lower = v
+                                .split(':')
+                                .filter(|p| !p.is_empty())
+                                .map(|p| normalize_guest_path("/", p))
+                                .collect();
+                        } else if let Some(v) = opt.strip_prefix("upperdir=") {
+                            upper = Some(normalize_guest_path("/", v));
+                        } else if let Some(v) = opt.strip_prefix("workdir=") {
+                            work = Some(normalize_guest_path("/", v));
+                        } else if matches!(
+                            opt,
+                            "userxattr" | "index=on" | "index=off" | "metacopy=on"
+                                | "metacopy=off" | "redirect_dir=on" | "redirect_dir=off"
+                                | "redirect_dir=follow" | "redirect_dir=nofollow"
+                                | "nfs_export=on" | "nfs_export=off" | "xino=on"
+                                | "xino=off" | "xino=auto" | "volatile" | "uuid=on"
+                                | "uuid=off" | "uuid=null" | "verity=on" | "verity=off"
+                        ) {
+                            // Accepted, no semantic effect in subset.
+                        } else {
+                            return Err(EINVAL);
+                        }
+                    }
+                    if lower.is_empty() || (upper.is_some() != work.is_some()) {
+                        return Err(EINVAL);
+                    }
+                    overlay_spec = Some(OverlaySpec { lower, upper, work });
+                    (
+                        if source.is_empty() {
+                            "overlay".to_string()
+                        } else {
+                            source.to_string()
+                        },
+                        "overlay".to_string(),
+                        None,
+                    )
+                }
                 "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup2" | "mqueue" => (
                     if source.is_empty() {
                         fstype.to_string()
@@ -418,6 +476,7 @@ impl MountTable {
                 format!("relatime,{data}")
             },
             backing,
+            overlay: overlay_spec,
         });
         Ok(())
     }
@@ -648,6 +707,7 @@ pub struct ProcInfo {
     pub cap_bnd: u64,
     pub cap_amb: u64,
     pub no_new_privs: bool,
+    pub seccomp: u8,
     pub ns_ids: NsIds,
     pub user_ns: Rc<UserNs>,
     /// Full namespace bundle + mount namespace object, so
@@ -694,6 +754,7 @@ impl ProcInfo {
             cap_bnd: crate::namespace::CAP_FULL,
             cap_amb: 0,
             no_new_privs: false,
+            seccomp: 0,
             ns_ids: NsIds {
                 mnt: 4026531840,
                 uts: 4026531838,
@@ -817,7 +878,7 @@ pub fn render_status(p: &ProcInfo, reader_user_ns: &UserNs, reader_pid_ns: u64) 
          CapBnd:\t{cap_bnd:016x}\n\
          CapAmb:\t{cap_amb:016x}\n\
          NoNewPrivs:\t{no_new_privs}\n\
-         Seccomp:\t0\n\
+         Seccomp:\t{seccomp}\n\
          Speculation_Store_Bypass:\tthread vulnerable\n\
          Cpus_allowed:\t1\n\
          Cpus_allowed_list:\t0\n\
@@ -841,6 +902,7 @@ pub fn render_status(p: &ProcInfo, reader_user_ns: &UserNs, reader_pid_ns: u64) 
         cap_bnd = p.cap_bnd,
         cap_amb = p.cap_amb,
         no_new_privs = if p.no_new_privs { 1 } else { 0 },
+        seccomp = p.seccomp,
     )
 }
 
@@ -1331,7 +1393,7 @@ fn proc_lookup(
         ["filesystems"] => Ok(file_node(
             path,
             0o100444,
-            "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\trootfs\n",
+            "nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\trootfs\nnodev\toverlay\nnodev\tcgroup2\n",
             false,
         )),
         ["loadavg"] => Ok(file_node(
@@ -1773,6 +1835,16 @@ fn render_net_dev(current: &ProcInfo) -> String {
 /// within it is a no-op, as on a real root-only hierarchy).
 fn cgroup_lookup(ctx: &LookupCtx, path: &str, rel: &str) -> Result<VNode, i64> {
     let comps: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+    let limits = ctx
+        .current
+        .ns_state
+        .as_ref()
+        .map(|ns| ns.cgroup.limits.borrow().clone())
+        .unwrap_or_default();
+    let fmt_max = |v: Option<u64>| match v {
+        Some(n) => format!("{n}\n"),
+        None => "max\n".to_string(),
+    };
     match comps.as_slice() {
         [] => Ok(dir_node(
             path,
@@ -1786,25 +1858,73 @@ fn cgroup_lookup(ctx: &LookupCtx, path: &str, rel: &str) -> Result<VNode, i64> {
                 ("cgroup.stat", DT_REG),
                 ("cgroup.type", DT_REG),
                 ("cpu.max", DT_REG),
+                ("cpu.stat", DT_REG),
                 ("memory.max", DT_REG),
+                ("memory.current", DT_REG),
+                ("memory.events", DT_REG),
                 ("pids.max", DT_REG),
+                ("pids.current", DT_REG),
+                ("pids.events", DT_REG),
             ],
         )),
         ["cgroup.controllers"] => Ok(file_node(path, 0o100444, "cpu memory pids\n", false)),
         ["cgroup.procs"] => Ok(file_node(
             path,
             0o100644,
-            format!("{}\n", ctx.current.ns_pid),
+            ctx.processes
+                .iter()
+                .filter_map(|p| p.pid_in(ctx.current.ns_ids.pid))
+                .map(|pid| format!("{pid}\n"))
+                .collect::<String>(),
             true,
         )),
-        ["cgroup.subtree_control"] => Ok(file_node(path, 0o100644, "\n", true)),
+        ["cgroup.subtree_control"] => Ok(file_node(
+            path,
+            0o100644,
+            if limits.subtree_control.is_empty() {
+                "\n".to_string()
+            } else {
+                format!("{}\n", limits.subtree_control)
+            },
+            true,
+        )),
         ["cgroup.max.depth"] | ["cgroup.max.descendants"] => {
             Ok(file_node(path, 0o100644, "max\n", true))
         }
         ["cgroup.stat"] => Ok(file_node(path, 0o100444, "nr_descendants 0\nnr_dying_descendants 0\n", false)),
         ["cgroup.type"] => Ok(file_node(path, 0o100444, "domain\n", false)),
-        ["cpu.max"] => Ok(file_node(path, 0o100644, "max 100000\n", true)),
-        ["memory.max"] | ["pids.max"] => Ok(file_node(path, 0o100644, "max\n", true)),
+        ["cpu.max"] => Ok(file_node(
+            path,
+            0o100644,
+            if limits.cpu_max.is_empty() {
+                "max 100000\n".to_string()
+            } else {
+                format!("{}\n", limits.cpu_max)
+            },
+            true,
+        )),
+        ["cpu.stat"] => Ok(file_node(
+            path,
+            0o100444,
+            "usage_usec 0\nuser_usec 0\nsystem_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n",
+            false,
+        )),
+        ["memory.max"] => Ok(file_node(path, 0o100644, fmt_max(limits.memory_max), true)),
+        ["pids.max"] => Ok(file_node(path, 0o100644, fmt_max(limits.pids_max), true)),
+        ["pids.current"] => Ok(file_node(
+            path,
+            0o100444,
+            format!("{}\n", ctx.processes.len().max(1)),
+            false,
+        )),
+        ["memory.current"] => Ok(file_node(path, 0o100444, "0\n", false)),
+        ["memory.events"] => Ok(file_node(
+            path,
+            0o100444,
+            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+            false,
+        )),
+        ["pids.events"] => Ok(file_node(path, 0o100444, "max 0\n", false)),
         _ => Err(ENOENT),
     }
 }
@@ -2333,6 +2453,9 @@ impl Vfs {
 
     /// Host path backing a guest path, honouring bind mounts.
     pub fn host_for_guest(&self, guest_abs: &str) -> std::path::PathBuf {
+        if let Some(host) = self.overlay_candidate(guest_abs) {
+            return host;
+        }
         let kernel = self.kernel.borrow();
         if let Some((mount, rel)) = kernel.mounts.resolve(guest_abs) {
             if mount.fstype == "rootfs" {
@@ -2351,6 +2474,347 @@ impl Vfs {
             }
         }
         self.root.join(guest_abs.trim_start_matches('/'))
+    }
+
+
+    // ---- overlayfs -------------------------------------------------
+    /// (spec, rel) when guest_abs lands on an overlay mount.
+    pub fn overlay_for(&self, guest_abs: &str) -> Option<(OverlaySpec, String)> {
+        let kernel = self.kernel.borrow();
+        let (mount, rel) = kernel.mounts.resolve(guest_abs)?;
+        mount.overlay.clone().map(|spec| (spec, rel))
+    }
+
+    fn overlay_base_host(&self, guest_dir: &str, rel: &str) -> std::path::PathBuf {
+        // Spec dirs are guest paths on the rootfs/bind tree; join
+        // directly to avoid recursing into overlay resolution.
+        let mut out = self.root.join(guest_dir.trim_start_matches('/'));
+        if !rel.is_empty() {
+            out.push(rel);
+        }
+        out
+    }
+
+    fn whiteout_path(&self, spec: &OverlaySpec, rel: &str) -> Option<std::path::PathBuf> {
+        let upper = spec.upper.as_ref()?;
+        let (parent, name) = match rel.rfind('/') {
+            Some(i) => (&rel[..i], &rel[i + 1..]),
+            None => ("", rel),
+        };
+        if name.is_empty() {
+            return None;
+        }
+        Some(
+            self.overlay_base_host(upper, parent)
+                .join(format!(".wh.{name}")),
+        )
+    }
+
+    pub fn overlay_whiteouted(&self, spec: &OverlaySpec, rel: &str) -> bool {
+        // Any whiteouted ancestor hides the whole subtree.
+        let mut cur = String::new();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            if let Some(wh) = self.whiteout_path(spec, &cur) {
+                if wh.symlink_metadata().is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Host path that backs a guest path on an overlay: upper if
+    /// present, else first lower containing it, else the upper
+    /// path (create target) or first lower. Whiteouted paths
+    /// resolve to the (nonexistent) upper path so stat/open get
+    /// ENOENT. None when not on an overlay.
+    pub fn overlay_candidate(&self, guest_abs: &str) -> Option<std::path::PathBuf> {
+        let (spec, rel) = self.overlay_for(guest_abs)?;
+        if let Some(upper) = &spec.upper {
+            let up = self.overlay_base_host(upper, &rel);
+            if up.symlink_metadata().is_ok() {
+                return Some(up);
+            }
+            if self.overlay_whiteouted(&spec, &rel) {
+                return Some(up);
+            }
+        }
+        for lower in &spec.lower {
+            let cand = self.overlay_base_host(lower, &rel);
+            if cand.symlink_metadata().is_ok() {
+                return Some(cand);
+            }
+        }
+        Some(match &spec.upper {
+            Some(upper) => self.overlay_base_host(upper, &rel),
+            None => self.overlay_base_host(&spec.lower[0], &rel),
+        })
+    }
+
+    /// Ensure upper parent directories exist (copy-up of the
+    /// directory chain, modes preserved where a lower dir exists).
+    fn overlay_ensure_upper_parents(&self, spec: &OverlaySpec, rel: &str) -> Result<(), i64> {
+        let Some(upper) = &spec.upper else {
+            return Err(EROFS);
+        };
+        let parent = match rel.rfind('/') {
+            Some(i) => &rel[..i],
+            None => return Ok(()),
+        };
+        let mut cur = String::new();
+        for part in parent.split('/').filter(|p| !p.is_empty()) {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(part);
+            let up = self.overlay_base_host(upper, &cur);
+            if up.is_dir() {
+                continue;
+            }
+            std::fs::create_dir(&up).map_err(|e| -(e.raw_os_error().unwrap_or(2) as i64))?;
+            // Copy mode from the lower dir being shadowed.
+            for lower in &spec.lower {
+                let lp = self.overlay_base_host(lower, &cur);
+                if let Ok(md) = lp.metadata() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &up,
+                        std::fs::Permissions::from_mode(md.permissions().mode()),
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy a lower entry up to upper (file content+mode, symlink
+    /// target, or empty dir). Returns the upper host path.
+    pub fn overlay_copy_up(&self, guest_abs: &str) -> Result<Option<std::path::PathBuf>, i64> {
+        let Some((spec, rel)) = self.overlay_for(guest_abs) else {
+            return Ok(None);
+        };
+        let Some(upper) = &spec.upper else {
+            return Err(EROFS);
+        };
+        let up = self.overlay_base_host(upper, &rel);
+        if up.symlink_metadata().is_ok() {
+            return Ok(Some(up));
+        }
+        if self.overlay_whiteouted(&spec, &rel) {
+            return Err(ENOENT);
+        }
+        let mut lower_host = None;
+        for lower in &spec.lower {
+            let cand = self.overlay_base_host(lower, &rel);
+            if cand.symlink_metadata().is_ok() {
+                lower_host = Some(cand);
+                break;
+            }
+        }
+        let Some(lower_host) = lower_host else {
+            return Err(ENOENT);
+        };
+        self.overlay_ensure_upper_parents(&spec, &rel)?;
+        let md = lower_host
+            .symlink_metadata()
+            .map_err(|_| ENOENT)?;
+        if md.file_type().is_symlink() {
+            let target = std::fs::read_link(&lower_host).map_err(|_| ENOENT)?;
+            std::os::unix::fs::symlink(&target, &up)
+                .map_err(|e| -(e.raw_os_error().unwrap_or(2) as i64))?;
+        } else if md.is_dir() {
+            std::fs::create_dir(&up)
+                .map_err(|e| -(e.raw_os_error().unwrap_or(2) as i64))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &up,
+                std::fs::Permissions::from_mode(md.permissions().mode()),
+            );
+        } else {
+            std::fs::copy(&lower_host, &up)
+                .map_err(|e| -(e.raw_os_error().unwrap_or(2) as i64))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &up,
+                std::fs::Permissions::from_mode(md.permissions().mode()),
+            );
+        }
+        Ok(Some(up))
+    }
+
+    /// Upper host path for creating a new entry: parents copied
+    /// up, any whiteout for the name removed.
+    pub fn overlay_create_path(&self, guest_abs: &str) -> Result<Option<std::path::PathBuf>, i64> {
+        let Some((spec, rel)) = self.overlay_for(guest_abs) else {
+            return Ok(None);
+        };
+        let Some(upper) = &spec.upper else {
+            return Err(EROFS);
+        };
+        self.overlay_ensure_upper_parents(&spec, &rel)?;
+        if let Some(wh) = self.whiteout_path(&spec, &rel) {
+            let _ = std::fs::remove_file(wh);
+        }
+        Ok(Some(self.overlay_base_host(upper, &rel)))
+    }
+
+    /// Merged directory entries for an overlay dir, or None when
+    /// not an overlay / not a directory in any layer.
+    pub fn overlay_dir_entries(&self, guest_abs: &str) -> Option<Vec<VEntry>> {
+        let (spec, rel) = self.overlay_for(guest_abs)?;
+        let mut seen: std::collections::BTreeMap<String, u8> = Default::default();
+        let mut any_dir = rel.is_empty();
+        // Upper first (wins), then lowers unless opaque/whiteout.
+        let mut layers: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(upper) = &spec.upper {
+            layers.push(self.overlay_base_host(upper, &rel));
+        }
+        let opaque = spec.upper.as_ref().is_some_and(|upper| {
+            self.overlay_base_host(upper, &rel)
+                .join(".wh..wh..opq")
+                .exists()
+        });
+        if !opaque && !self.overlay_whiteouted(&spec, &rel) {
+            for lower in &spec.lower {
+                layers.push(self.overlay_base_host(lower, &rel));
+            }
+        }
+        for (li, layer) in layers.iter().enumerate() {
+            let Ok(rd) = std::fs::read_dir(layer) else {
+                continue;
+            };
+            any_dir = true;
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".wh.") {
+                    continue;
+                }
+                if li > 0 || spec.upper.is_none() {
+                    // Lower entry hidden by a whiteout in upper?
+                    let child_rel = if rel.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    if self.overlay_whiteouted(&spec, &child_rel) {
+                        continue;
+                    }
+                }
+                let ty = e
+                    .file_type()
+                    .map(|t| {
+                        if t.is_dir() {
+                            DT_DIR
+                        } else if t.is_symlink() {
+                            DT_LNK
+                        } else {
+                            DT_REG
+                        }
+                    })
+                    .unwrap_or(DT_REG);
+                seen.entry(name).or_insert(ty);
+            }
+        }
+        if !any_dir {
+            return None;
+        }
+        let mut entries = vec![
+            VEntry { name: ".".into(), ino: ino_for(guest_abs), dtype: DT_DIR },
+            VEntry { name: "..".into(), ino: ino_for("/"), dtype: DT_DIR },
+        ];
+        for (name, dtype) in seen {
+            entries.push(VEntry {
+                ino: ino_for(&join_guest(guest_abs, &name)),
+                name,
+                dtype,
+            });
+        }
+        Some(entries)
+    }
+
+    /// unlink/rmdir on an overlay: remove upper entry, whiteout
+    /// the lower one. None when not on an overlay.
+    pub fn overlay_unlink(&mut self, guest_abs: &str, remove_dir: bool) -> Option<i64> {
+        let (spec, rel) = self.overlay_for(guest_abs)?;
+        if rel.is_empty() {
+            return Some(EBUSY);
+        }
+        let Some(upper) = &spec.upper else {
+            return Some(EROFS);
+        };
+        // Merged existence / type checks.
+        let cand = self.overlay_candidate(guest_abs)?;
+        let Ok(md) = cand.symlink_metadata() else {
+            return Some(ENOENT);
+        };
+        if remove_dir && !md.is_dir() {
+            return Some(ENOTDIR);
+        }
+        if !remove_dir && md.is_dir() {
+            return Some(EISDIR);
+        }
+        if remove_dir {
+            if let Some(entries) = self.overlay_dir_entries(guest_abs) {
+                if entries.len() > 2 {
+                    return Some(-39); // ENOTEMPTY
+                }
+            }
+        }
+        let up = self.overlay_base_host(upper, &rel);
+        let in_upper = up.symlink_metadata().is_ok();
+        let in_lower = spec.lower.iter().any(|lower| {
+            self.overlay_base_host(lower, &rel)
+                .symlink_metadata()
+                .is_ok()
+        });
+        if in_upper {
+            let r = if remove_dir {
+                std::fs::remove_dir(&up)
+            } else {
+                std::fs::remove_file(&up)
+            };
+            if let Err(e) = r {
+                return Some(-(e.raw_os_error().unwrap_or(2) as i64));
+            }
+        }
+        if in_lower {
+            if let Err(e) = self.overlay_ensure_upper_parents(&spec, &rel) {
+                return Some(e);
+            }
+            if let Some(wh) = self.whiteout_path(&spec, &rel) {
+                if let Err(e) = std::fs::File::create(&wh) {
+                    return Some(-(e.raw_os_error().unwrap_or(2) as i64));
+                }
+            }
+        }
+        Some(0)
+    }
+
+    /// mkdir on an overlay. None when not on an overlay.
+    pub fn overlay_mkdir(&mut self, guest_abs: &str) -> Option<i64> {
+        let (_spec, rel) = self.overlay_for(guest_abs)?;
+        if rel.is_empty() {
+            return Some(-17); // EEXIST mountpoint
+        }
+        if self
+            .overlay_candidate(guest_abs)
+            .is_some_and(|c| c.symlink_metadata().is_ok())
+        {
+            return Some(-17);
+        }
+        match self.overlay_create_path(guest_abs) {
+            Ok(Some(up)) => Some(match std::fs::create_dir(&up) {
+                Ok(()) => 0,
+                Err(e) => -(e.raw_os_error().unwrap_or(2) as i64),
+            }),
+            Ok(None) => None,
+            Err(e) => Some(e),
+        }
     }
 
     /// True when the path lands on a virtual mount (proc/sys/dev/
@@ -2826,6 +3290,84 @@ impl Vfs {
             } else {
                 r
             }
+        } else if path.ends_with("/pids.max")
+            || path.ends_with("/memory.max")
+            || path.ends_with("/cpu.max")
+            || path.ends_with("/cgroup.subtree_control")
+        {
+            let Some(ns) = &self.current.ns_state else {
+                return EINVAL;
+            };
+            let text = text.trim().to_string();
+            let mut limits = ns.cgroup.limits.borrow_mut();
+            let parse_max = |t: &str| -> Option<Option<u64>> {
+                if t == "max" {
+                    Some(None)
+                } else {
+                    t.parse::<u64>().ok().map(Some)
+                }
+            };
+            let r = if path.ends_with("/pids.max") {
+                match parse_max(&text) {
+                    Some(v) => {
+                        limits.pids_max = v;
+                        0
+                    }
+                    None => EINVAL,
+                }
+            } else if path.ends_with("/memory.max") {
+                match parse_max(&text) {
+                    Some(v) => {
+                        limits.memory_max = v;
+                        0
+                    }
+                    None => EINVAL,
+                }
+            } else if path.ends_with("/cpu.max") {
+                // "$MAX $PERIOD" or "max $PERIOD"
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                let ok = parts.len() == 2
+                    && (parts[0] == "max" || parts[0].parse::<u64>().is_ok())
+                    && parts[1].parse::<u64>().is_ok();
+                if ok {
+                    limits.cpu_max = text.clone();
+                    0
+                } else {
+                    EINVAL
+                }
+            } else {
+                // subtree_control: +cpu +memory +pids / -cpu ...
+                let mut cur: Vec<String> = limits
+                    .subtree_control
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                let mut ok = true;
+                for tok in text.split_whitespace() {
+                    if let Some(name) = tok.strip_prefix('+') {
+                        if !matches!(name, "cpu" | "memory" | "pids") {
+                            ok = false;
+                        } else if !cur.iter().any(|c| c == name) {
+                            cur.push(name.to_string());
+                        }
+                    } else if let Some(name) = tok.strip_prefix('-') {
+                        cur.retain(|c| c != name);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    limits.subtree_control = cur.join(" ");
+                    0
+                } else {
+                    EINVAL
+                }
+            };
+            if r == 0 {
+                bytes.len() as i64
+            } else {
+                r
+            }
         } else if path.ends_with("cgroup.procs") {
             // Single root cgroup: writing an existing pid is a
             // no-op move; anything else is ESRCH/EINVAL.
@@ -3127,6 +3669,44 @@ impl Vfs {
         if std::env::var_os("AIXODIA_TRACE").is_some() {
             eprintln!("[mount-resolved] src={source:?} tgt={target_abs:?} fs={fstype:?} flags={flags:#x}");
         }
+        // Overlay option paths may be relative to the caller's cwd.
+        let data_owned;
+        let data = if fstype == "overlay" {
+            let mut parts = Vec::new();
+            for opt in data.split(',').filter(|o| !o.is_empty()) {
+                if let Some(v) = opt.strip_prefix("lowerdir=") {
+                    let dirs: Vec<String> = v
+                        .split(':')
+                        .map(|d| self.guest_abs(-100, d))
+                        .collect();
+                    parts.push(format!("lowerdir={}", dirs.join(":")));
+                } else if let Some(v) = opt.strip_prefix("upperdir=") {
+                    parts.push(format!("upperdir={}", self.guest_abs(-100, v)));
+                } else if let Some(v) = opt.strip_prefix("workdir=") {
+                    parts.push(format!("workdir={}", self.guest_abs(-100, v)));
+                } else {
+                    parts.push(opt.to_string());
+                }
+            }
+            // lower/upper/work must exist as directories.
+            for part in &parts {
+                for key in ["lowerdir=", "upperdir=", "workdir="] {
+                    if let Some(v) = part.strip_prefix(key) {
+                        for d in v.split(':') {
+                            match self.stat_at(-100, d, true) {
+                                Ok(st) if st.mode & 0o170000 == 0o040000 => {}
+                                Ok(_) => return ENOTDIR,
+                                Err(e) => return e,
+                            }
+                        }
+                    }
+                }
+            }
+            data_owned = parts.join(",");
+            &data_owned
+        } else {
+            data
+        };
         let mut kernel = self.kernel.borrow_mut();
         match kernel.mounts.mount(source, &target_abs, fstype, flags, data) {
             Ok(()) => {

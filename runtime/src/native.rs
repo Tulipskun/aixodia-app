@@ -79,6 +79,13 @@ pub enum Exit {
     Fallback { pc: u64, insn: u32 },
     /// Guest load/store outside the arena at this address.
     Fault(u64),
+    /// Table-mode load/store whose region is not in the
+    /// [`MemTable`] (or a store to an executable region, which
+    /// must go through Rust for SMC invalidation). Nothing was
+    /// committed; caller inserts the region and re-enters, or
+    /// runs one tier-1/interpreter step for exact fault /
+    /// zero-tail / SMC semantics.
+    MemMiss { pc: u64, addr: u64, write: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +99,9 @@ pub enum Error {
     CacheFull,
     /// Empty block, or arena length does not match compile time.
     BadInput,
+    /// aarch64 emitter declined this block (reserved guest
+    /// registers); caller runs tier-1 for it.
+    Declined,
 }
 
 /// Guest CPU state, layout fixed for emitted code. Offsets:
@@ -164,6 +174,75 @@ impl Arena {
             guest_base,
             len: buf.len(),
         }
+    }
+}
+
+/// One region-table entry, layout fixed for generated code:
+/// base 0, backed_end 8, bias (host_ptr - base) 16, exec 24.
+/// Empty entries are base=u64::MAX so every address misses.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RegionEntry {
+    base: u64,
+    end: u64,
+    bias: u64,
+    exec: u64,
+}
+
+pub const MEM_TABLE_ENTRIES: usize = 1024;
+
+/// Direct-mapped guest-region table for table-mode blocks: the
+/// production memory model over the runtime's existing sparse
+/// `GuestMemory` regions (guest addresses span ~2^47, so a flat
+/// arena cannot cover a real process). Generated code hashes the
+/// address, validates [base, end) and computes host = addr+bias;
+/// a miss exits to Rust, which inserts the region (or falls back
+/// for unmapped / zero-tail / exec-store) and re-enters. Entries
+/// hold raw host pointers into region backing store, so the
+/// caller must clear the table whenever the memory generation
+/// changes (mapping change or backing-store move).
+pub struct MemTable {
+    entries: Box<[RegionEntry; MEM_TABLE_ENTRIES]>,
+}
+
+impl Default for MemTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemTable {
+    pub fn new() -> Self {
+        Self {
+            entries: Box::new(
+                [RegionEntry { base: u64::MAX, end: 0, bias: 0, exec: 0 };
+                    MEM_TABLE_ENTRIES],
+            ),
+        }
+    }
+    pub fn clear(&mut self) {
+        for e in self.entries.iter_mut() {
+            e.base = u64::MAX;
+            e.end = 0;
+        }
+    }
+    fn slot(addr: u64) -> usize {
+        (((addr >> 12) ^ (addr >> 22) ^ (addr >> 32)) & 1023) as usize
+    }
+    /// Insert the backed region [base, backed_end) at host_ptr.
+    /// Keyed by the faulting address's slot; other pages of the
+    /// same region miss once and insert their own entry.
+    pub fn insert(&mut self, addr: u64, base: u64, backed_end: u64, host_ptr: usize, exec: bool) {
+        let slot = Self::slot(addr);
+        self.entries[slot] = RegionEntry {
+            base,
+            end: backed_end,
+            bias: (host_ptr as u64).wrapping_sub(base),
+            exec: u64::from(exec),
+        };
+    }
+    pub fn ptr(&mut self) -> *mut u8 {
+        self.entries.as_mut_ptr() as *mut u8
     }
 }
 
@@ -639,6 +718,7 @@ fn decode(insn: u32, pc: u64) -> Op {
 }
 
 /// Static guest-register use counts for pinning decisions.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn reg_freq(ops: &[Op]) -> [u32; 31] {
     let mut f = [0u32; 31];
     let mut bump = |r: u8| {
@@ -758,6 +838,8 @@ mod x64 {
     pub const X_BRK: u32 = 3;
     pub const X_FALLBACK: u32 = 4;
     pub const X_FAULT: u32 = 5;
+    pub const X_MEMMISS_R: u32 = 6;
+    pub const X_MEMMISS_W: u32 = 7;
 
     pub struct E {
         pub buf: Vec<u8>,
@@ -835,6 +917,14 @@ mod x64 {
                 self.b(0x0C);
                 self.imm32(disp as u32);
             }
+        }
+        /// opcode reg, [rcx + disp32] (table mode: rcx is the
+        /// checked host address).
+        pub fn r_host(&mut self, op: &[u8], reg: u8, disp: i32, is64: bool) {
+            self.rex(is64, reg, RCX);
+            self.bytes(op);
+            self.modrm(2, reg, RCX);
+            self.imm32(disp as u32);
         }
         pub fn push(&mut self, r: u8) {
             if r >= 8 {
@@ -976,6 +1066,7 @@ mod compile_x64 {
         pinned: [Option<u8>; 31],
         pinned_list: Vec<(u8, u8)>,
         arena_len: u64,
+        table_mode: bool,
         start_pc: u64,
         end_pc: u64,
     }
@@ -983,7 +1074,7 @@ mod compile_x64 {
     const PIN_HOSTS: [u8; 6] = [RSI, RDI, R8, R9, R10, R11];
 
     impl Compiler {
-        pub fn new(start_pc: u64, ops: &[Op], arena_len: u64) -> Self {
+        pub fn new(start_pc: u64, ops: &[Op], arena_len: u64, table_mode: bool) -> Self {
             let freq = reg_freq(ops);
             let mut order: Vec<u8> = (0..31).collect();
             order.sort_by_key(|&r| std::cmp::Reverse(freq[r as usize]));
@@ -1003,6 +1094,7 @@ mod compile_x64 {
                 pinned,
                 pinned_list,
                 arena_len,
+                table_mode,
                 start_pc,
                 end_pc: start_pc + (ops.len() as u64) * 4,
             }
@@ -1214,7 +1306,50 @@ mod compile_x64 {
         /// on success rcx = guest offset. Fault exits with
         /// info = faulting address. `pushed` = a saved base is on
         /// the stack and must be popped on the fault path.
-        fn check_addr(&mut self, pc: u64, total: u64, pushed: bool) {
+        fn check_addr(&mut self, pc: u64, total: u64, pushed: bool, write: bool) {
+            if self.table_mode {
+                // rcx = slot offset; r12 = MemTable base.
+                self.e.mov_rr(RCX, RAX, true);
+                self.e.shift_ri(5, RCX, 12, true);
+                self.e.mov_rr(RDX, RAX, true);
+                self.e.shift_ri(5, RDX, 22, true);
+                self.e.rr(&[0x31], RDX, RCX, true); // xor rcx, rdx
+                self.e.mov_rr(RDX, RAX, true);
+                self.e.shift_ri(5, RDX, 32, true);
+                self.e.rr(&[0x31], RDX, RCX, true);
+                self.e.alu_ri(4, RCX, 1023, true); // and rcx, 1023
+                self.e.shift_ri(4, RCX, 5, true); // shl rcx, 5
+                let mut misses = Vec::new();
+                self.e.r_arena(&[0x8B], RDX, 0, true); // rdx = base
+                self.e.rr(&[0x39], RDX, RAX, true); // cmp rax, rdx
+                misses.push(self.e.jcc_fwd(0x2)); // jb miss
+                self.e.r_arena(&[0x8B], RDX, 8, true); // rdx = end
+                self.e.alu_ri(5, RDX, total as i64, true); // sub rdx, total
+                self.e.rr(&[0x39], RDX, RAX, true); // cmp rax, rdx
+                misses.push(self.e.jcc_fwd(0x7)); // ja miss
+                if write {
+                    // cmp byte [r12+rcx+24], 0 ; jne miss (exec store)
+                    self.e.bytes(&[0x41, 0x80, 0x7C, 0x0C, 24, 0]);
+                    misses.push(self.e.jcc_fwd(0x5));
+                }
+                self.e.r_arena(&[0x8B], RCX, 16, true); // rcx = bias
+                self.e.rr(&[0x01], RAX, RCX, true); // add rcx, rax
+                let done = self.e.jmp_fwd();
+                for m in misses {
+                    self.e.patch_fwd(m);
+                }
+                self.e.mov_rr(RDX, RAX, true); // miss addr -> info
+                if pushed {
+                    self.e.pop(RCX);
+                }
+                self.jmp_stub(
+                    if write { X_MEMMISS_W } else { X_MEMMISS_R },
+                    StubPc::Imm(pc),
+                    StubInfo::Rdx,
+                );
+                self.e.patch_fwd(done);
+                return;
+            }
             self.e.mov_rr(RCX, RAX, true);
             self.e.rr(&[0x29], R13, RCX, true); // sub rcx, r13
             let limit = self.arena_len.saturating_sub(total);
@@ -1235,14 +1370,19 @@ mod compile_x64 {
 
         /// rax = arena[rcx + disp] loaded per size/sign.
         fn arena_load(&mut self, disp: i32, size: u8, sign: bool) {
-            match (size, sign) {
-                (1, false) => self.e.r_arena(&[0x0F, 0xB6], RAX, disp, false),
-                (1, true) => self.e.r_arena(&[0x0F, 0xBE], RAX, disp, true),
-                (2, false) => self.e.r_arena(&[0x0F, 0xB7], RAX, disp, false),
-                (2, true) => self.e.r_arena(&[0x0F, 0xBF], RAX, disp, true),
-                (4, false) => self.e.r_arena(&[0x8B], RAX, disp, false),
-                (4, true) => self.e.r_arena(&[0x63], RAX, disp, true),
-                _ => self.e.r_arena(&[0x8B], RAX, disp, true),
+            let (op, is64): (&[u8], bool) = match (size, sign) {
+                (1, false) => (&[0x0F, 0xB6], false),
+                (1, true) => (&[0x0F, 0xBE], true),
+                (2, false) => (&[0x0F, 0xB7], false),
+                (2, true) => (&[0x0F, 0xBF], true),
+                (4, false) => (&[0x8B], false),
+                (4, true) => (&[0x63], true),
+                _ => (&[0x8B], true),
+            };
+            if self.table_mode {
+                self.e.r_host(op, RAX, disp, is64);
+            } else {
+                self.e.r_arena(op, RAX, disp, is64);
             }
         }
         /// arena[rcx + disp] = guest reg rt (low `size` bytes).
@@ -1267,7 +1407,17 @@ mod compile_x64 {
                 self.e.b(0x66);
             }
             let op: &[u8] = if size == 1 { &[0x88] } else { &[0x89] };
-            self.e.r_arena(op, reg, disp, size == 8);
+            if self.table_mode {
+                // Byte store from sil/dil needs a REX prefix or
+                // the encoding means ah/bh; r_host only emits REX
+                // for extended regs / 64-bit operands.
+                if size == 1 && (4..8).contains(&reg) {
+                    self.e.b(0x40);
+                }
+                self.e.r_host(op, reg, disp, size == 8);
+            } else {
+                self.e.r_arena(op, reg, disp, size == 8);
+            }
         }
     }
 
@@ -1714,7 +1864,7 @@ mod compile_x64 {
                 }
                 Op::Load { rt, rn, offset, rm, opt, scaled, mode, size, sign, dst64 } => {
                     self.ls_addr(rn, offset, rm, opt, scaled, mode, size);
-                    self.check_addr(pc, u64::from(size), mode == 1 || mode == 3);
+                    self.check_addr(pc, u64::from(size), mode == 1 || mode == 3, false);
                     self.arena_load(0, size, sign);
                     self.store_guest(rt, RAX, dst64, false);
                     if mode == 1 || mode == 3 {
@@ -1723,7 +1873,7 @@ mod compile_x64 {
                 }
                 Op::Store { rt, rn, offset, rm, opt, scaled, mode, size } => {
                     self.ls_addr(rn, offset, rm, opt, scaled, mode, size);
-                    self.check_addr(pc, u64::from(size), mode == 1 || mode == 3);
+                    self.check_addr(pc, u64::from(size), mode == 1 || mode == 3, true);
                     self.arena_store(0, size, rt);
                     if mode == 1 || mode == 3 {
                         self.ls_writeback(rn, offset);
@@ -1731,7 +1881,7 @@ mod compile_x64 {
                 }
                 Op::LoadLit { rt, addr, is64 } => {
                     self.e.mov_imm64(RAX, addr);
-                    self.check_addr(pc, if is64 { 8 } else { 4 }, false);
+                    self.check_addr(pc, if is64 { 8 } else { 4 }, false, false);
                     self.arena_load(0, if is64 { 8 } else { 4 }, false);
                     self.store_guest(rt, RAX, is64, false);
                 }
@@ -1743,7 +1893,7 @@ mod compile_x64 {
                     if mode != 1 && offset != 0 {
                         self.e.alu_ri(0, RAX, offset, true);
                     }
-                    self.check_addr(pc, u64::from(size) * 2, mode == 1 || mode == 3);
+                    self.check_addr(pc, u64::from(size) * 2, mode == 1 || mode == 3, !load);
                     if load {
                         self.arena_load(0, size, sign);
                         self.e.mov_rr(RDX, RAX, true);
@@ -1831,7 +1981,7 @@ mod compile_x64 {
             self.e.patch_fwd(done);
         }
 
-        fn emit_entry(&mut self) {
+        fn emit_entry(&mut self, entry_pc: u64) {
             for r in [RBX, RBP, R12, R13, R14, R15] {
                 self.e.push(r);
             }
@@ -1843,7 +1993,7 @@ mod compile_x64 {
             // budget <= 0: exit before running anything
             self.e.alu_ri(7, RBP, 0, true);
             let ok = self.e.jcc_fwd(0xF); // jg
-            self.jmp_stub(X_BUDGET, StubPc::Imm(self.start_pc), StubInfo::Imm(0));
+            self.jmp_stub(X_BUDGET, StubPc::Imm(entry_pc), StubInfo::Imm(0));
             self.e.patch_fwd(ok);
             // NZCV (bits31..28) -> r15 x86 layout
             self.e.r_state(&[0x8B], RAX, OFF_NZCV, false);
@@ -1910,14 +2060,30 @@ mod compile_x64 {
             self.e.b(0xC3); // ret
         }
 
-        pub fn compile(mut self, ops: &[Op]) -> Vec<u8> {
-            self.emit_entry();
+        /// Returns code + entry trampolines (pc, code offset) for
+        /// load/store instructions: a MemMiss/Fault exit leaves pc
+        /// mid-block, and re-entry must resume exactly there with
+        /// pinned registers reloaded, not restart the block.
+        pub fn compile(mut self, ops: &[Op]) -> (Vec<u8>, Vec<(u64, usize)>) {
+            self.emit_entry(self.start_pc);
             for (i, &op) in ops.iter().enumerate() {
                 let pc = self.start_pc + (i as u64) * 4;
                 self.labels.insert(pc, self.e.buf.len());
                 self.emit_op(op, pc);
             }
             self.jmp_stub(X_BRANCH, StubPc::Imm(self.end_pc), StubInfo::Imm(0));
+            let mut entries = Vec::new();
+            for (i, &op) in ops.iter().enumerate() {
+                if matches!(
+                    op,
+                    Op::Load { .. } | Op::Store { .. } | Op::Pair { .. } | Op::LoadLit { .. }
+                ) {
+                    let pc = self.start_pc + (i as u64) * 4;
+                    entries.push((pc, self.e.buf.len()));
+                    self.emit_entry(pc);
+                    self.e.jmp_fix(Fix::Label(pc));
+                }
+            }
             let mut stub_offsets = Vec::new();
             for i in 0..self.stubs.len() {
                 stub_offsets.push(self.e.buf.len());
@@ -1933,10 +2099,1203 @@ mod compile_x64 {
                 let rel = target as i64 - (*pos as i64 + 4);
                 self.e.buf[*pos..*pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
             }
-            self.e.buf
+            (self.e.buf, entries)
         }
     }
 }
+
+// ------------------------------------------------------------------
+// aarch64 emitter (device host).
+//
+// Guest and host ISA match, so this is mostly 1:1 re-encoding of
+// the shared `Op` decoder with register renaming:
+//
+//   guest x0-x15, x19-x25, x29, x30 -> same host registers
+//   guest x18 (platform register on Android: never touched)
+//     -> memory-backed in NativeState, staged through x16
+//   guest SP -> memory-backed in NativeState (like x64)
+//   host x26 = remaining budget, x27 = &NativeState,
+//        x28 = arena host base, x16/x17 = temps
+//
+// A block whose ops reference guest x16/x17/x26/x27/x28 in any
+// operand (including rd) is DECLINED: `compile` returns
+// `Error::Declined` and the caller runs tier-1 for that block.
+// That keeps the hot path free of staging for the reserved
+// registers; blocks touching them are rare in compiled code
+// (x16/x17 are intra-procedure scratch, x26-x28 callee-saved).
+//
+// Host NZCV *is* guest NZCV (msr on entry, mrs in every exit
+// stub), so flag-setting forms, b.cond, csel and ccmp map 1:1.
+// The two places that must not clobber NZCV are the budget
+// charge (flag-free `sub` + tbz/cbnz sign/zero test) and the
+// memory bounds check (mrs/msr save-restore around the compare,
+// isolated in `check_addr` so the region-table memory model can
+// replace that one helper).
+//
+// Entry saves host callee-saved x19-x30 in a 128-byte frame
+// (plus guest_base / nzcv-save / writeback slots), loads guest
+// registers, installs NZCV, and exits Budget immediately if the
+// budget is already exhausted. Every exit stub stores guest
+// registers + NZCV + pc/info/exit/budget_left, restores host
+// x19-x30 and returns — same Exit semantics as the x64 emitter.
+//
+// This module is compiled unconditionally (pure byte
+// generation) so encoding/decline tests run on x86_64;
+// `NativeCache::compile` only dispatches to it on aarch64.
+// ------------------------------------------------------------------
+
+/// Pure aarch64 instruction encoders. Kept separate (and
+/// unconditional) so unit tests can pin known encodings on any
+/// host. Register operands are raw numbers 0..=31 (31 = xzr/sp
+/// per instruction); immediates are the encoded fields unless
+/// noted.
+pub mod arm64_enc {
+    fn sf(is64: bool) -> u32 {
+        if is64 { 1 << 31 } else { 0 }
+    }
+    /// ADD (immediate): imm12 optionally shifted left 12.
+    pub fn add_imm(is64: bool, rd: u8, rn: u8, imm12: u32, shift12: bool) -> u32 {
+        sf(is64) | 0x1100_0000 | u32::from(shift12) << 22 | (imm12 & 0xFFF) << 10
+            | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// SUB (immediate).
+    pub fn sub_imm(is64: bool, rd: u8, rn: u8, imm12: u32, shift12: bool) -> u32 {
+        sf(is64) | 0x5100_0000 | u32::from(shift12) << 22 | (imm12 & 0xFFF) << 10
+            | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// SUBS (immediate); rd=31 is CMP.
+    pub fn subs_imm(is64: bool, rd: u8, rn: u8, imm12: u32, shift12: bool) -> u32 {
+        sf(is64) | 0x7100_0000 | u32::from(shift12) << 22 | (imm12 & 0xFFF) << 10
+            | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// ADDS (immediate); rd=31 is CMN.
+    pub fn adds_imm(is64: bool, rd: u8, rn: u8, imm12: u32, shift12: bool) -> u32 {
+        sf(is64) | 0x3100_0000 | u32::from(shift12) << 22 | (imm12 & 0xFFF) << 10
+            | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// CMP rn, #imm12 (SUBS xzr).
+    pub fn cmp_imm(is64: bool, rn: u8, imm12: u32, shift12: bool) -> u32 {
+        subs_imm(is64, 31, rn, imm12, shift12)
+    }
+    /// ADD/SUB (shifted register), shift: 0 lsl, 1 lsr, 2 asr, 3 ror.
+    pub fn addsub_reg(
+        is64: bool, sub: bool, flags: bool, rd: u8, rn: u8, rm: u8, shift: u8, amount: u8,
+    ) -> u32 {
+        sf(is64) | u32::from(sub) << 30 | u32::from(flags) << 29 | 0x0B00_0000
+            | u32::from(shift & 3) << 22 | u32::from(rm) << 16
+            | u32::from(amount & 63) << 10 | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// AND/ORR/EOR/ANDS (shifted register); opc 0..3, invert =
+    /// BIC/ORN/EON/BICS.
+    pub fn logic_reg(
+        is64: bool, opc: u8, invert: bool, rd: u8, rn: u8, rm: u8, shift: u8, amount: u8,
+    ) -> u32 {
+        sf(is64) | u32::from(opc & 3) << 29 | 0x0A00_0000 | u32::from(shift & 3) << 22
+            | u32::from(invert) << 21 | u32::from(rm) << 16
+            | u32::from(amount & 63) << 10 | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// AND/ORR/EOR/ANDS (bitmask immediate), pre-encoded fields.
+    pub fn logic_imm(is64: bool, opc: u8, rd: u8, rn: u8, n: u32, immr: u32, imms: u32) -> u32 {
+        sf(is64) | u32::from(opc & 3) << 29 | 0x1200_0000 | (n & 1) << 22
+            | (immr & 63) << 16 | (imms & 63) << 10 | u32::from(rn) << 5 | u32::from(rd)
+    }
+    /// MOVN/MOVZ/MOVK: kind 0/2/3 (the opc field), hw = shift/16.
+    pub fn mov_wide(is64: bool, kind: u8, rd: u8, imm16: u32, hw: u8) -> u32 {
+        sf(is64) | u32::from(kind & 3) << 29 | 0x1280_0000 | u32::from(hw & 3) << 21
+            | (imm16 & 0xFFFF) << 5 | u32::from(rd)
+    }
+    pub fn movz(is64: bool, rd: u8, imm16: u32, hw: u8) -> u32 {
+        mov_wide(is64, 2, rd, imm16, hw)
+    }
+    pub fn movk(is64: bool, rd: u8, imm16: u32, hw: u8) -> u32 {
+        mov_wide(is64, 3, rd, imm16, hw)
+    }
+    pub fn movn(is64: bool, rd: u8, imm16: u32, hw: u8) -> u32 {
+        mov_wide(is64, 0, rd, imm16, hw)
+    }
+    /// MOV rd, rm (ORR rd, xzr, rm).
+    pub fn mov_reg(is64: bool, rd: u8, rm: u8) -> u32 {
+        sf(is64) | 0x2A00_03E0 | u32::from(rm) << 16 | u32::from(rd)
+    }
+    /// B with signed byte offset (multiple of 4).
+    pub fn b(byte_off: i32) -> u32 {
+        0x1400_0000 | ((byte_off >> 2) as u32 & 0x03FF_FFFF)
+    }
+    /// B.cond with signed byte offset.
+    pub fn b_cond(cond: u8, byte_off: i32) -> u32 {
+        0x5400_0000 | (((byte_off >> 2) as u32 & 0x7_FFFF) << 5) | u32::from(cond & 0xF)
+    }
+    pub fn cbz(is64: bool, rt: u8, byte_off: i32) -> u32 {
+        sf(is64) | 0x3400_0000 | (((byte_off >> 2) as u32 & 0x7_FFFF) << 5) | u32::from(rt)
+    }
+    pub fn cbnz(is64: bool, rt: u8, byte_off: i32) -> u32 {
+        sf(is64) | 0x3500_0000 | (((byte_off >> 2) as u32 & 0x7_FFFF) << 5) | u32::from(rt)
+    }
+    pub fn tbz(rt: u8, bit: u8, byte_off: i32) -> u32 {
+        0x3600_0000 | u32::from(bit >> 5) << 31 | u32::from(bit & 31) << 19
+            | (((byte_off >> 2) as u32 & 0x3FFF) << 5) | u32::from(rt)
+    }
+    pub fn tbnz(rt: u8, bit: u8, byte_off: i32) -> u32 {
+        tbz(rt, bit, byte_off) | 1 << 24
+    }
+    pub fn svc(imm16: u32) -> u32 {
+        0xD400_0001 | (imm16 & 0xFFFF) << 5
+    }
+    pub fn ret(rn: u8) -> u32 {
+        0xD65F_0000 | u32::from(rn) << 5
+    }
+    pub fn nop() -> u32 {
+        0xD503_201F
+    }
+    /// LDR x rt, [rn, #imm12*8].
+    pub fn ldr_x(rt: u8, rn: u8, imm12: u32) -> u32 {
+        0xF940_0000 | (imm12 & 0xFFF) << 10 | u32::from(rn) << 5 | u32::from(rt)
+    }
+    /// STR x rt, [rn, #imm12*8].
+    pub fn str_x(rt: u8, rn: u8, imm12: u32) -> u32 {
+        0xF900_0000 | (imm12 & 0xFFF) << 10 | u32::from(rn) << 5 | u32::from(rt)
+    }
+    /// LDP x rt, rt2, [rn, #imm7*8] (signed offset).
+    pub fn ldp_off(rt: u8, rt2: u8, rn: u8, imm7: i32) -> u32 {
+        0xA940_0000 | ((imm7 as u32 & 0x7F) << 15) | u32::from(rt2) << 10
+            | u32::from(rn) << 5 | u32::from(rt)
+    }
+    /// STP x rt, rt2, [rn, #imm7*8] (signed offset).
+    pub fn stp_off(rt: u8, rt2: u8, rn: u8, imm7: i32) -> u32 {
+        0xA900_0000 | ((imm7 as u32 & 0x7F) << 15) | u32::from(rt2) << 10
+            | u32::from(rn) << 5 | u32::from(rt)
+    }
+    /// LDP x rt, rt2, [rn], #imm7*8 (post-index).
+    pub fn ldp_post(rt: u8, rt2: u8, rn: u8, imm7: i32) -> u32 {
+        0xA8C0_0000 | ((imm7 as u32 & 0x7F) << 15) | u32::from(rt2) << 10
+            | u32::from(rn) << 5 | u32::from(rt)
+    }
+    /// STP x rt, rt2, [rn, #imm7*8]! (pre-index).
+    pub fn stp_pre(rt: u8, rt2: u8, rn: u8, imm7: i32) -> u32 {
+        0xA980_0000 | ((imm7 as u32 & 0x7F) << 15) | u32::from(rt2) << 10
+            | u32::from(rn) << 5 | u32::from(rt)
+    }
+    pub fn mrs_nzcv(rd: u8) -> u32 {
+        0xD53B_4200 | u32::from(rd)
+    }
+    pub fn msr_nzcv(rn: u8) -> u32 {
+        0xD51B_4200 | u32::from(rn)
+    }
+}
+
+pub mod compile_arm64 {
+    use super::arm64_enc as enc;
+    use super::{decode, Error, Op};
+    use std::collections::HashMap;
+
+    const BUDGET: u8 = 26;
+    const STATE: u8 = 27;
+    const ARENA: u8 = 28;
+    const T0: u8 = 16;
+    const T1: u8 = 17;
+    /// Guest x18: host platform register, memory-backed.
+    const PLAT: u8 = 18;
+    const SP: u8 = 31;
+
+    const OFF_SP: u32 = 248;
+    const OFF_PC: u32 = 256;
+    const OFF_NZCV: u32 = 264;
+    const OFF_EXIT: u32 = 268;
+    const OFF_INFO: u32 = 272;
+    const OFF_BUDGET: u32 = 280;
+
+    // Exit-kind codes, same numbering as the x64 emitter.
+    const X_BRANCH: u32 = 0;
+    const X_BUDGET: u32 = 1;
+    const X_SVC: u32 = 2;
+    const X_BRK: u32 = 3;
+    const X_FALLBACK: u32 = 4;
+    const X_FAULT: u32 = 5;
+    const X_MEMMISS_R: u32 = 6;
+    const X_MEMMISS_W: u32 = 7;
+
+    // Frame slots (128-byte frame; x19-x30 saved at +32..+128).
+    const SLOT_GUEST_BASE: u32 = 0;
+    const SLOT_NZCV: u32 = 8;
+    const SLOT_WB: u32 = 16;
+
+    #[derive(Clone, Copy)]
+    enum StubPc {
+        Imm(u64),
+        Reg16,
+    }
+    #[derive(Clone, Copy)]
+    enum StubInfo {
+        Imm(u64),
+        Reg17,
+    }
+    #[derive(Clone, Copy)]
+    struct Stub {
+        kind: u32,
+        pc: StubPc,
+        info: StubInfo,
+    }
+    #[derive(Clone, Copy)]
+    enum Fix {
+        Label(u64),
+        Stub(usize),
+        Offset(usize),
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum FixKind {
+        B26,
+        Cond19,
+    }
+
+    /// Guest registers this backend declines (reserved hosts).
+    fn reserved(g: u8) -> bool {
+        matches!(g, 16 | 17 | 26 | 27 | 28)
+    }
+
+    /// True if any operand of `op` references a reserved guest
+    /// register. Unused fields (ccmp immediate, non-register
+    /// load/store rm) do not count; implicit x30 link is fine.
+    fn op_declines(op: &Op) -> bool {
+        let any = |regs: &[u8]| regs.iter().any(|&r| reserved(r));
+        match *op {
+            Op::Nop | Op::Svc(_) | Op::Brk(_) | Op::Fallback(_) => false,
+            Op::MovWide { rd, .. } | Op::Adr { rd, .. } | Op::LoadLit { rt: rd, .. } => {
+                reserved(rd)
+            }
+            Op::AddImm { rd, rn, .. }
+            | Op::LogicImm { rd, rn, .. }
+            | Op::OneSrc { rd, rn, .. }
+            | Op::Bitfield { rd, rn, .. } => any(&[rd, rn]),
+            Op::AddReg { rd, rn, rm, .. }
+            | Op::LogicReg { rd, rn, rm, .. }
+            | Op::Div { rd, rn, rm, .. }
+            | Op::ShiftVar { rd, rn, rm, .. }
+            | Op::Csel { rd, rn, rm, .. }
+            | Op::AddExt { rd, rn, rm, .. }
+            | Op::Extr { rd, rn, rm, .. } => any(&[rd, rn, rm]),
+            Op::Madd { rd, rn, rm, ra, .. } | Op::MaddLong { rd, rn, rm, ra, .. } => {
+                any(&[rd, rn, rm, ra])
+            }
+            Op::Ccmp { rn, rm, imm, .. } => reserved(rn) || (!imm && reserved(rm)),
+            Op::Load { rt, rn, rm, mode, .. } | Op::Store { rt, rn, rm, mode, .. } => {
+                any(&[rt, rn]) || (mode == 2 && reserved(rm))
+            }
+            Op::Pair { rt, rt2, rn, .. } => any(&[rt, rt2, rn]),
+            Op::Branch { .. } => false,
+            Op::BranchCond { .. } => false,
+            Op::Cbz { rt, .. } | Op::Tbz { rt, .. } => reserved(rt),
+            Op::BranchReg { rn, .. } => reserved(rn),
+        }
+    }
+
+    /// Re-encode a decoded logical-immediate bitmask into
+    /// (N, immr, imms). Inverse of `decode_bitmask`; None only
+    /// for values that are not a valid bitmask immediate.
+    fn encode_bitmask(imm: u64, is64: bool) -> Option<(u32, u32, u32)> {
+        let width = if is64 { 64 } else { 32 };
+        let imm = if is64 { imm } else { imm & 0xFFFF_FFFF };
+        if imm == 0 || (!is64 && imm == 0xFFFF_FFFF) || (is64 && imm == u64::MAX) {
+            return None;
+        }
+        for esize in [2u32, 4, 8, 16, 32, 64] {
+            if esize > width {
+                break;
+            }
+            let mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+            let elem = imm & mask;
+            // Replication check.
+            let mut rep = 0u64;
+            let mut shift = 0;
+            while shift < 64 {
+                rep |= elem << shift;
+                shift += esize;
+            }
+            if (if is64 { rep } else { rep & 0xFFFF_FFFF }) != imm {
+                continue;
+            }
+            // elem must be a rotation of `ones` contiguous 1s.
+            let ones = elem.count_ones();
+            if ones == 0 || ones >= esize {
+                continue;
+            }
+            let run = if ones == 64 { u64::MAX } else { (1u64 << ones) - 1 };
+            for r in 0..esize {
+                let rotated = if esize == 64 {
+                    run.rotate_right(r)
+                } else if r == 0 {
+                    run
+                } else {
+                    ((run >> r) | (run << (esize - r))) & mask
+                };
+                if rotated == elem {
+                    let len = esize.trailing_zeros();
+                    let n = u32::from(esize == 64);
+                    let imms = if esize == 64 {
+                        ones - 1
+                    } else {
+                        (0x3F ^ ((1u32 << (len + 1)) - 1)) | (ones - 1)
+                    };
+                    return Some((n, r, imms));
+                }
+            }
+        }
+        None
+    }
+
+    struct Compiler {
+        buf: Vec<u8>,
+        fixups: Vec<(usize, Fix, FixKind)>,
+        labels: HashMap<u64, usize>,
+        stubs: Vec<Stub>,
+        arena_len: u64,
+        table_mode: bool,
+        start_pc: u64,
+        end_pc: u64,
+    }
+
+    impl Compiler {
+        fn new(start_pc: u64, n_ops: usize, arena_len: u64, table_mode: bool) -> Self {
+            Self {
+                buf: Vec::with_capacity(1024),
+                fixups: Vec::new(),
+                labels: HashMap::new(),
+                stubs: Vec::new(),
+                arena_len,
+                table_mode,
+                start_pc,
+                end_pc: start_pc + (n_ops as u64) * 4,
+            }
+        }
+
+        fn w(&mut self, word: u32) {
+            self.buf.extend_from_slice(&word.to_le_bytes());
+        }
+        fn here(&self) -> usize {
+            self.buf.len()
+        }
+        fn emit_fix(&mut self, base: u32, kind: FixKind, fix: Fix) {
+            let pos = self.here();
+            self.w(base);
+            self.fixups.push((pos, fix, kind));
+        }
+        fn b_fix(&mut self, fix: Fix) {
+            self.emit_fix(enc::b(0), FixKind::B26, fix);
+        }
+        fn b_stub(&mut self, stub: usize) {
+            self.b_fix(Fix::Stub(stub));
+        }
+        fn fwd_b(&mut self) -> usize {
+            let pos = self.here();
+            self.w(enc::b(0));
+            self.fixups.push((pos, Fix::Offset(usize::MAX), FixKind::B26));
+            self.fixups.len() - 1
+        }
+        fn fwd_bcond(&mut self, cond: u8) -> usize {
+            let pos = self.here();
+            self.w(enc::b_cond(cond, 0));
+            self.fixups.push((pos, Fix::Offset(usize::MAX), FixKind::Cond19));
+            self.fixups.len() - 1
+        }
+        fn fwd_cbnz(&mut self, rt: u8) -> usize {
+            let pos = self.here();
+            self.w(enc::cbnz(true, rt, 0));
+            self.fixups.push((pos, Fix::Offset(usize::MAX), FixKind::Cond19));
+            self.fixups.len() - 1
+        }
+        fn patch_fwd(&mut self, idx: usize) {
+            let here = self.here();
+            self.fixups[idx].1 = Fix::Offset(here);
+        }
+        fn stub(&mut self, kind: u32, pc: StubPc, info: StubInfo) -> usize {
+            self.stubs.push(Stub { kind, pc, info });
+            self.stubs.len() - 1
+        }
+        fn jmp_stub(&mut self, kind: u32, pc: StubPc, info: StubInfo) {
+            let s = self.stub(kind, pc, info);
+            self.b_stub(s);
+        }
+        fn internal(&self, target: u64) -> bool {
+            target >= self.start_pc && target < self.end_pc && target % 4 == 0
+        }
+
+        /// Materialise a 64-bit constant (movz/movk chunks).
+        fn imm64(&mut self, reg: u8, v: u64) {
+            let mut first = true;
+            for hw in 0..4u8 {
+                let chunk = ((v >> (hw * 16)) & 0xFFFF) as u32;
+                if chunk == 0 && !first {
+                    continue;
+                }
+                if first {
+                    self.w(enc::movz(true, reg, chunk, hw));
+                    first = false;
+                } else {
+                    self.w(enc::movk(true, reg, chunk, hw));
+                }
+            }
+            if first {
+                self.w(enc::movz(true, reg, 0, 0));
+            }
+        }
+        /// dst = src + val (i64). `scratch` may equal dst when
+        /// dst != src; must not be live otherwise.
+        fn add_const(&mut self, dst: u8, src: u8, val: i64, scratch: u8) {
+            if (0..4096).contains(&val) {
+                self.w(enc::add_imm(true, dst, src, val as u32, false));
+            } else if val > 0 && val % 4096 == 0 && val >> 12 < 4096 {
+                self.w(enc::add_imm(true, dst, src, (val >> 12) as u32, true));
+            } else if (-4096..0).contains(&val) {
+                self.w(enc::sub_imm(true, dst, src, (-val) as u32, false));
+            } else if val < 0 && val % 4096 == 0 && (-val) >> 12 < 4096 {
+                self.w(enc::sub_imm(true, dst, src, ((-val) >> 12) as u32, true));
+            } else {
+                self.imm64(scratch, val as u64);
+                self.w(enc::addsub_reg(true, false, false, dst, src, scratch, 0, 0));
+            }
+        }
+        fn ldr_state(&mut self, reg: u8, off: u32) {
+            self.w(enc::ldr_x(reg, STATE, off / 8));
+        }
+        fn str_state(&mut self, reg: u8, off: u32) {
+            self.w(enc::str_x(reg, STATE, off / 8));
+        }
+        /// Host register standing in for a guest register:
+        /// identity except guest x18 -> x16 (staged).
+        fn map(g: u8) -> u8 {
+            if g == PLAT { T0 } else { g }
+        }
+        fn preload18(&mut self, sources: &[u8]) {
+            if sources.contains(&PLAT) {
+                self.ldr_state(T0, u32::from(PLAT) * 8);
+            }
+        }
+        fn commit18(&mut self, rd: u8) {
+            if rd == PLAT {
+                self.str_state(T0, u32::from(PLAT) * 8);
+            }
+        }
+
+        /// Charge budget for a taken back-edge; exit Budget
+        /// (pc = target) when exhausted. Flag-free: guest NZCV
+        /// in the host flags register must survive.
+        fn charge_back_edge(&mut self, pc: u64, target: u64) {
+            let body = ((pc - target) / 4 + 1) as i64;
+            self.add_const(BUDGET, BUDGET, -body, T1);
+            let s = self.stub(X_BUDGET, StubPc::Imm(target), StubInfo::Imm(0));
+            self.w(enc::tbz(BUDGET, 63, 8)); // sign clear: not negative
+            self.b_stub(s);
+            self.w(enc::cbnz(true, BUDGET, 8)); // nonzero: budget left
+            self.b_stub(s);
+        }
+        fn branch_always(&mut self, pc: u64, target: u64) {
+            if self.internal(target) {
+                if target <= pc {
+                    self.charge_back_edge(pc, target);
+                }
+                self.b_fix(Fix::Label(target));
+            } else {
+                self.jmp_stub(X_BRANCH, StubPc::Imm(target), StubInfo::Imm(0));
+            }
+        }
+        /// Conditional branch; `taken`/`not_taken` are the base
+        /// encodings (offset field zero) for the two senses,
+        /// both Cond19/Tbz14-shaped. Layout keeps the conditional
+        /// offset tiny (+8) and puts range on the unconditional b.
+        fn branch_cond_base(
+            &mut self, taken: u32, not_taken: u32, pc: u64, target: u64,
+        ) {
+            if self.internal(target) && target > pc {
+                self.w(not_taken | (2 << 5)); // skip the b
+                self.b_fix(Fix::Label(target));
+            } else if self.internal(target) {
+                self.w(taken | (2 << 5)); // skip the b done
+                let done = self.fwd_b();
+                self.charge_back_edge(pc, target);
+                self.b_fix(Fix::Label(target));
+                self.patch_fwd(done);
+            } else {
+                self.w(not_taken | (2 << 5));
+                self.jmp_stub(X_BRANCH, StubPc::Imm(target), StubInfo::Imm(0));
+            }
+        }
+        fn branch_bcond(&mut self, cond: u8, pc: u64, target: u64) {
+            if cond >= 14 {
+                // AL/NV: always taken (tier-1 semantics).
+                self.branch_always(pc, target);
+                return;
+            }
+            self.branch_cond_base(
+                enc::b_cond(cond, 0),
+                enc::b_cond(cond ^ 1, 0),
+                pc,
+                target,
+            );
+        }
+        fn branch_cbz(&mut self, is64: bool, rt: u8, nonzero: bool, pc: u64, target: u64) {
+            let (taken, not_taken) = if nonzero {
+                (enc::cbnz(is64, rt, 0), enc::cbz(is64, rt, 0))
+            } else {
+                (enc::cbz(is64, rt, 0), enc::cbnz(is64, rt, 0))
+            };
+            self.branch_cond_base(taken, not_taken, pc, target);
+        }
+        fn branch_tbz(&mut self, rt: u8, bit: u8, nonzero: bool, pc: u64, target: u64) {
+            let (taken, not_taken) = if nonzero {
+                (enc::tbnz(rt, bit, 0), enc::tbz(rt, bit, 0))
+            } else {
+                (enc::tbz(rt, bit, 0), enc::tbnz(rt, bit, 0))
+            };
+            self.branch_cond_base(taken, not_taken, pc, target);
+        }
+
+        /// Bounds-check guest address in x16 for `total` bytes;
+        /// on success x16 = host pointer. Fault exit reports
+        /// pc + faulting address, NZCV preserved, nothing
+        /// committed. ISOLATED memory-model seam: the
+        /// region-table model replaces this helper (and the
+        /// x28 meaning) without touching op emission.
+        fn check_addr(&mut self, pc: u64, total: u64, write: bool) {
+            if self.table_mode {
+                // x16 = guest addr, x28 = MemTable, x17 = temp.
+                // Save NZCV, hash to entry, validate, x16 = host.
+                self.w(enc::mrs_nzcv(T1));
+                self.w(enc::str_x(T1, SP, SLOT_NZCV / 8));
+                // x17 = (addr>>12)^(addr>>22)^(addr>>32), &255, <<5
+                self.w(0xD340_0000 | 12 << 16 | 63 << 10 | u32::from(T0) << 5 | u32::from(T1)); // ubfm x17,x16,12,51 = lsr 12
+                self.w(enc::logic_reg(true, 2, false, T1, T1, T0, 1, 22)); // eor x17,x17,x16,lsr22
+                self.w(enc::logic_reg(true, 2, false, T1, T1, T0, 1, 32)); // eor x17,x17,x16,lsr32
+                self.w(enc::logic_imm(true, 0, T1, T1, 0, 0, 9)); // and x17,x17,#1023
+                self.w(0xD340_0000 | 59 << 16 | 58 << 10 | u32::from(T1) << 5 | u32::from(T1)); // lsl x17,#5
+                self.w(enc::addsub_reg(true, false, false, T1, ARENA, T1, 0, 0)); // entry ptr
+                // Preserve entry ptr in frame slot 24 (unused).
+                self.w(enc::str_x(T1, SP, 3));
+                let mut misses = Vec::new();
+                self.w(enc::ldr_x(T1, T1, 0)); // base
+                self.w(enc::addsub_reg(true, true, true, 31, T0, T1, 0, 0)); // cmp addr,base
+                misses.push(self.fwd_bcond(3)); // b.lo miss
+                self.w(enc::ldr_x(T1, SP, 3));
+                self.w(enc::ldr_x(T1, T1, 1)); // end
+                self.add_const(T1, T1, -(total as i64), T1);
+                self.w(enc::addsub_reg(true, true, true, 31, T0, T1, 0, 0)); // cmp addr,end-total
+                misses.push(self.fwd_bcond(8)); // b.hi miss
+                if write {
+                    self.w(enc::ldr_x(T1, SP, 3));
+                    self.w(enc::ldr_x(T1, T1, 3)); // exec flag
+                    misses.push(self.fwd_cbnz(T1));
+                }
+                self.w(enc::ldr_x(T1, SP, 3));
+                self.w(enc::ldr_x(T1, T1, 2)); // bias
+                self.w(enc::addsub_reg(true, false, false, T0, T0, T1, 0, 0)); // host ptr
+                self.w(enc::ldr_x(T1, SP, SLOT_NZCV / 8));
+                self.w(enc::msr_nzcv(T1));
+                let done = self.fwd_b();
+                for m in misses { self.patch_fwd(m); }
+                self.w(enc::ldr_x(T1, SP, SLOT_NZCV / 8));
+                self.w(enc::msr_nzcv(T1));
+                self.w(enc::mov_reg(true, T1, T0)); // miss addr -> info
+                self.jmp_stub(if write { X_MEMMISS_W } else { X_MEMMISS_R }, StubPc::Imm(pc), StubInfo::Reg17);
+                self.patch_fwd(done);
+                return;
+            }
+            self.w(enc::ldr_x(T1, SP, SLOT_GUEST_BASE / 8));
+            self.w(enc::addsub_reg(true, true, false, T0, T0, T1, 0, 0)); // offset
+            self.w(enc::mrs_nzcv(T1));
+            self.w(enc::str_x(T1, SP, SLOT_NZCV / 8));
+            let limit = self.arena_len.saturating_sub(total);
+            if limit < 4096 {
+                self.w(enc::cmp_imm(true, T0, limit as u32, false));
+            } else if limit % 4096 == 0 && limit >> 12 < 4096 {
+                self.w(enc::cmp_imm(true, T0, (limit >> 12) as u32, true));
+            } else {
+                self.imm64(T1, limit);
+                // cmp x16, x17 = subs xzr, x16, x17
+                self.w(enc::addsub_reg(true, true, true, 31, T0, T1, 0, 0));
+            }
+            // b.ls ok (unsigned offset <= limit); fault path is
+            // 5 instructions, so ok is +24 bytes.
+            self.w(enc::b_cond(9, 24));
+            self.w(enc::ldr_x(T1, SP, SLOT_NZCV / 8));
+            self.w(enc::msr_nzcv(T1));
+            self.w(enc::ldr_x(T1, SP, SLOT_GUEST_BASE / 8));
+            self.w(enc::addsub_reg(true, false, false, T1, T1, T0, 0, 0)); // fault addr
+            self.jmp_stub(X_FAULT, StubPc::Imm(pc), StubInfo::Reg17);
+            self.w(enc::ldr_x(T1, SP, SLOT_NZCV / 8));
+            self.w(enc::msr_nzcv(T1));
+            self.w(enc::addsub_reg(true, false, false, T0, T0, ARENA, 0, 0)); // host ptr
+        }
+
+        /// x16 = base guest register value (rn=31 is SP).
+        fn base_to_t0(&mut self, rn: u8) {
+            match rn {
+                31 => self.ldr_state(T0, OFF_SP),
+                PLAT => self.ldr_state(T0, u32::from(PLAT) * 8),
+                g => self.w(enc::mov_reg(true, T0, g)),
+            }
+        }
+        /// Single load/store address into x16; writeback value
+        /// (modes 1/3) saved to the frame slot, committed by
+        /// `ls_writeback` only after a successful access.
+        fn ls_addr(&mut self, rn: u8, offset: i64, rm: u8, opt: u8, scaled: bool, mode: u8, size: u8) {
+            self.base_to_t0(rn);
+            match mode {
+                1 => {
+                    // post: addr = base, wb = base + offset
+                    self.add_const(T1, T0, offset, T1);
+                    self.w(enc::str_x(T1, SP, SLOT_WB / 8));
+                }
+                2 => {
+                    match rm {
+                        PLAT => self.ldr_state(T1, u32::from(PLAT) * 8),
+                        31 => self.w(enc::mov_reg(true, T1, 31)),
+                        g => self.w(enc::mov_reg(true, T1, g)),
+                    }
+                    match opt {
+                        2 => self.w(enc::mov_reg(false, T1, T1)), // uxtw
+                        6 => {
+                            // sxtw x17, w17 = sbfm x17, x17, #0, #31
+                            self.w(0x9340_0000 | 31 << 10 | u32::from(T1) << 5 | u32::from(T1));
+                        }
+                        _ => {} // lsl (uxtx)
+                    }
+                    if scaled && size > 1 {
+                        let sh = u32::from(size.trailing_zeros());
+                        // lsl x17, x17, #sh = ubfm immr=64-sh, imms=63-sh
+                        self.w(
+                            0xD340_0000 | (64 - sh) << 16 | (63 - sh) << 10
+                                | u32::from(T1) << 5 | u32::from(T1),
+                        );
+                    }
+                    self.w(enc::addsub_reg(true, false, false, T0, T0, T1, 0, 0));
+                }
+                3 => {
+                    self.add_const(T0, T0, offset, T1);
+                    self.w(enc::str_x(T0, SP, SLOT_WB / 8));
+                }
+                _ => self.add_const(T0, T0, offset, T1),
+            }
+        }
+        fn ls_writeback(&mut self, rn: u8) {
+            self.w(enc::ldr_x(T1, SP, SLOT_WB / 8));
+            match rn {
+                31 => self.str_state(T1, OFF_SP),
+                PLAT => self.str_state(T1, u32::from(PLAT) * 8),
+                g => self.w(enc::mov_reg(true, g, T1)),
+            }
+        }
+        /// Load [x16 + byte_off] per size/sign into `reg`
+        /// (unsigned-offset encoding; byte_off is 0 or size).
+        fn arena_load(&mut self, reg: u8, size: u8, sign: bool, dst64: bool, byte_off: u32) {
+            let base = match (size, sign, dst64) {
+                (1, false, _) => 0x3940_0000, // ldrb w
+                (1, true, true) => 0x3980_0000, // ldrsb x
+                (1, true, false) => 0x39C0_0000, // ldrsb w
+                (2, false, _) => 0x7940_0000, // ldrh w
+                (2, true, true) => 0x7980_0000, // ldrsh x
+                (2, true, false) => 0x79C0_0000, // ldrsh w
+                (4, false, _) => 0xB940_0000, // ldr w
+                (4, true, _) => 0xB980_0000, // ldrsw x
+                _ => 0xF940_0000,             // ldr x
+            };
+            let imm12 = byte_off >> size.trailing_zeros();
+            self.w(base | imm12 << 10 | u32::from(T0) << 5 | u32::from(reg));
+        }
+        fn arena_store(&mut self, reg: u8, size: u8, byte_off: u32) {
+            let base = match size {
+                1 => 0x3900_0000, // strb
+                2 => 0x7900_0000, // strh
+                4 => 0xB900_0000, // str w
+                _ => 0xF900_0000, // str x
+            };
+            let imm12 = byte_off >> size.trailing_zeros();
+            self.w(base | imm12 << 10 | u32::from(T0) << 5 | u32::from(reg));
+        }
+        /// Commit a loaded element (in x17) to guest rt.
+        fn commit_load(&mut self, rt: u8) {
+            match rt {
+                PLAT => self.str_state(T1, u32::from(PLAT) * 8),
+                31 => {}
+                g => self.w(enc::mov_reg(true, g, T1)),
+            }
+        }
+        fn load_elem(&mut self, rt: u8, size: u8, sign: bool, dst64: bool, byte_off: u32) {
+            if rt == PLAT || rt == 31 {
+                self.arena_load(T1, size, sign, dst64, byte_off);
+                self.commit_load(rt);
+            } else {
+                self.arena_load(rt, size, sign, dst64, byte_off);
+            }
+        }
+        fn store_elem(&mut self, rt: u8, size: u8, byte_off: u32) {
+            match rt {
+                PLAT => {
+                    self.ldr_state(T1, u32::from(PLAT) * 8);
+                    self.arena_store(T1, size, byte_off);
+                }
+                g => self.arena_store(g, size, byte_off), // 31 = xzr/wzr
+            }
+        }
+
+        fn emit_op(&mut self, op: Op, pc: u64) {
+            match op {
+                Op::Nop => self.w(enc::nop()),
+                Op::MovWide { rd, imm, shift, kind, is64 } => {
+                    if !is64 && shift >= 32 {
+                        // Unallocated encoding; tier-1/x64 semantics:
+                        // movz -> 0, movn -> all-ones, movk -> zero-extend.
+                        match (kind, rd) {
+                            (_, 31) => {}
+                            (2, PLAT) => {
+                                self.w(enc::movz(true, T0, 0, 0));
+                                self.commit18(rd);
+                            }
+                            (2, g) => self.w(enc::mov_reg(false, g, 31)),
+                            (0, PLAT) => {
+                                self.w(enc::movn(true, T0, 0, 0));
+                                self.commit18(rd);
+                            }
+                            (0, g) => self.w(enc::movn(false, g, 0, 0)),
+                            (_, PLAT) => {
+                                self.preload18(&[PLAT]);
+                                self.w(enc::mov_reg(false, T0, T0));
+                                self.commit18(rd);
+                            }
+                            (_, g) => self.w(enc::mov_reg(false, g, g)),
+                        }
+                        return;
+                    }
+                    if kind == 3 {
+                        self.preload18(&[rd]); // movk reads rd
+                    }
+                    self.w(enc::mov_wide(is64, kind, Self::map(rd), imm as u32, shift / 16));
+                    self.commit18(rd);
+                }
+                Op::Adr { rd, value } => {
+                    if rd != 31 {
+                        self.imm64(Self::map(rd), value);
+                        self.commit18(rd);
+                    }
+                }
+                Op::AddImm { rd, rn, imm, sub, flags, is64 } => {
+                    // rd/rn = 31 encode SP (or xzr for flags rd)
+                    // architecturally, matching tier-1 exactly.
+                    self.preload18(&[rn]);
+                    let (sh, imm12) = if imm >= 4096 { (true, (imm >> 12) as u32) } else { (false, imm as u32) };
+                    let word = if sub && flags {
+                        enc::subs_imm(is64, Self::map(rd), Self::map(rn), imm12, sh)
+                    } else if sub {
+                        enc::sub_imm(is64, Self::map(rd), Self::map(rn), imm12, sh)
+                    } else if flags {
+                        enc::adds_imm(is64, Self::map(rd), Self::map(rn), imm12, sh)
+                    } else {
+                        enc::add_imm(is64, Self::map(rd), Self::map(rn), imm12, sh)
+                    };
+                    self.w(word);
+                    self.commit18(rd);
+                }
+                Op::LogicImm { rd, rn, imm, opc, is64 } => {
+                    let (n, immr, imms) =
+                        encode_bitmask(imm, is64).expect("validated in compile_block");
+                    self.preload18(&[rn]);
+                    self.w(enc::logic_imm(is64, opc, Self::map(rd), Self::map(rn), n, immr, imms));
+                    self.commit18(rd);
+                }
+                Op::AddReg { rd, rn, rm, shift, amount, sub, flags, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    if !is64 && amount >= 32 && shift != 3 {
+                        self.shifted_w_operand(rm, shift);
+                        self.w(enc::addsub_reg(is64, sub, flags, Self::map(rd), Self::map(rn), T1, 0, 0));
+                    } else {
+                        let amt = if is64 { amount } else { amount & 31 };
+                        self.w(enc::addsub_reg(
+                            is64, sub, flags, Self::map(rd), Self::map(rn), Self::map(rm), shift, amt,
+                        ));
+                    }
+                    self.commit18(rd);
+                }
+                Op::LogicReg { rd, rn, rm, shift, amount, opc, invert, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    if !is64 && amount >= 32 && shift != 3 {
+                        self.shifted_w_operand(rm, shift);
+                        self.w(enc::logic_reg(is64, opc, invert, Self::map(rd), Self::map(rn), T1, 0, 0));
+                    } else {
+                        let amt = if is64 { amount } else { amount & 31 };
+                        self.w(enc::logic_reg(
+                            is64, opc, invert, Self::map(rd), Self::map(rn), Self::map(rm), shift, amt,
+                        ));
+                    }
+                    self.commit18(rd);
+                }
+                Op::Madd { rd, rn, rm, ra, sub, is64 } => {
+                    self.preload18(&[rn, rm, ra]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | 0x1B00_0000 | u32::from(Self::map(rm)) << 16
+                            | u32::from(sub) << 15 | u32::from(Self::map(ra)) << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::MaddLong { rd, rn, rm, ra, op, sub } => {
+                    self.preload18(&[rn, rm, ra]);
+                    // SMULH/UMULH: ra/sub fields are opcode bits;
+                    // tier-1 ignores them, force the valid form.
+                    let (ra, sub) = if op == 2 || op == 6 { (31, false) } else { (Self::map(ra), sub) };
+                    self.w(
+                        0x9B00_0000 | u32::from(op) << 21 | u32::from(Self::map(rm)) << 16
+                            | u32::from(sub) << 15 | u32::from(ra) << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Div { rd, rn, rm, signed, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    let opcode = if signed { 3u32 } else { 2 };
+                    self.w(
+                        sf | 0x1AC0_0000 | u32::from(Self::map(rm)) << 16 | opcode << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::ShiftVar { rd, rn, rm, kind, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | 0x1AC0_0000 | u32::from(Self::map(rm)) << 16
+                            | u32::from(8 + kind) << 10 | u32::from(Self::map(rn)) << 5
+                            | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Csel { rd, rn, rm, cond, op, o2, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | u32::from(op) << 30 | 0x1A80_0000 | u32::from(Self::map(rm)) << 16
+                            | u32::from(cond) << 12 | u32::from(o2) << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Ccmp { rn, rm, cond, nzcv, is64, sub, imm } => {
+                    if imm {
+                        self.preload18(&[rn]);
+                    } else {
+                        self.preload18(&[rn, rm]);
+                    }
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    let rm_field = if imm { u32::from(rm) } else { u32::from(Self::map(rm)) };
+                    self.w(
+                        sf | u32::from(sub) << 30 | 0x1A40_0000 | rm_field << 16
+                            | u32::from(cond) << 12 | u32::from(imm) << 11
+                            | u32::from(Self::map(rn)) << 5 | u32::from(nzcv & 0xF),
+                    );
+                }
+                Op::AddExt { rd, rn, rm, option, imm3, sub, flags, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | u32::from(sub) << 30 | u32::from(flags) << 29 | 0x0B20_0000
+                            | u32::from(Self::map(rm)) << 16 | u32::from(option) << 13
+                            | u32::from(imm3) << 10 | u32::from(Self::map(rn)) << 5
+                            | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Extr { rd, rn, rm, lsb, is64 } => {
+                    self.preload18(&[rn, rm]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    let lsb = if is64 { lsb } else { lsb & 31 };
+                    self.w(
+                        sf | 0x1380_0000 | if is64 { 1 << 22 } else { 0 }
+                            | u32::from(Self::map(rm)) << 16 | u32::from(lsb) << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::OneSrc { rd, rn, op, is64 } => {
+                    self.preload18(&[rn]);
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | 0x5AC0_0000 | u32::from(op) << 10
+                            | u32::from(Self::map(rn)) << 5 | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Bitfield { rd, rn, immr, imms, opc, is64 } => {
+                    // BFM (opc 1) also reads rd.
+                    if opc == 1 {
+                        self.preload18(&[rn, rd]);
+                    } else {
+                        self.preload18(&[rn]);
+                    }
+                    let sf = if is64 { 1u32 << 31 } else { 0 };
+                    self.w(
+                        sf | u32::from(opc) << 29 | 0x1300_0000
+                            | if is64 { 1 << 22 } else { 0 } | u32::from(immr) << 16
+                            | u32::from(imms) << 10 | u32::from(Self::map(rn)) << 5
+                            | u32::from(Self::map(rd)),
+                    );
+                    self.commit18(rd);
+                }
+                Op::Load { rt, rn, offset, rm, opt, scaled, mode, size, sign, dst64 } => {
+                    self.ls_addr(rn, offset, rm, opt, scaled, mode, size);
+                    self.check_addr(pc, u64::from(size), false);
+                    self.load_elem(rt, size, sign, dst64, 0);
+                    if mode == 1 || mode == 3 {
+                        self.ls_writeback(rn);
+                    }
+                }
+                Op::Store { rt, rn, offset, rm, opt, scaled, mode, size } => {
+                    self.ls_addr(rn, offset, rm, opt, scaled, mode, size);
+                    self.check_addr(pc, u64::from(size), true);
+                    self.store_elem(rt, size, 0);
+                    if mode == 1 || mode == 3 {
+                        self.ls_writeback(rn);
+                    }
+                }
+                Op::LoadLit { rt, addr, is64 } => {
+                    self.imm64(T0, addr);
+                    self.check_addr(pc, if is64 { 8 } else { 4 }, false);
+                    self.load_elem(rt, if is64 { 8 } else { 4 }, false, is64, 0);
+                }
+                Op::Pair { rt, rt2, rn, offset, mode, load, size, sign } => {
+                    self.base_to_t0(rn);
+                    match mode {
+                        1 => {
+                            self.add_const(T1, T0, offset, T1);
+                            self.w(enc::str_x(T1, SP, SLOT_WB / 8));
+                        }
+                        3 => {
+                            self.add_const(T0, T0, offset, T1);
+                            self.w(enc::str_x(T0, SP, SLOT_WB / 8));
+                        }
+                        _ => self.add_const(T0, T0, offset, T1),
+                    }
+                    // Whole pair checked as one range: no partial
+                    // pair access on fault.
+                    self.check_addr(pc, u64::from(size) * 2, !load);
+                    if load {
+                        // Sequential commit matches tier-1 order
+                        // (rt2 wins when rt == rt2; writeback last).
+                        let dst64 = sign || size == 8;
+                        self.load_elem(rt, size, sign, dst64, 0);
+                        self.load_elem(rt2, size, sign, dst64, u32::from(size));
+                    } else {
+                        self.store_elem(rt, size, 0);
+                        self.store_elem(rt2, size, u32::from(size));
+                    }
+                    if mode == 1 || mode == 3 {
+                        self.ls_writeback(rn);
+                    }
+                }
+                Op::Branch { target, link } => {
+                    if link {
+                        self.imm64(30, pc + 4);
+                    }
+                    self.branch_always(pc, target);
+                }
+                Op::BranchCond { target, cond } => self.branch_bcond(cond, pc, target),
+                Op::Cbz { rt, target, nonzero, is64 } => {
+                    self.preload18(&[rt]);
+                    self.branch_cbz(is64, Self::map(rt), nonzero, pc, target);
+                }
+                Op::Tbz { rt, bit, target, nonzero } => {
+                    self.preload18(&[rt]);
+                    self.branch_tbz(Self::map(rt), bit, nonzero, pc, target);
+                }
+                Op::BranchReg { rn, link } => {
+                    // Copy target to x16 first: BLR x30 must read
+                    // the old x30 before the link write.
+                    match rn {
+                        PLAT => self.ldr_state(T0, u32::from(PLAT) * 8),
+                        31 => self.w(enc::mov_reg(true, T0, 31)),
+                        g => self.w(enc::mov_reg(true, T0, g)),
+                    }
+                    if link {
+                        self.imm64(30, pc + 4);
+                    }
+                    self.jmp_stub(X_BRANCH, StubPc::Reg16, StubInfo::Imm(0));
+                }
+                Op::Svc(imm) => {
+                    self.jmp_stub(X_SVC, StubPc::Imm(pc + 4), StubInfo::Imm(u64::from(imm)));
+                }
+                Op::Brk(imm) => {
+                    self.jmp_stub(X_BRK, StubPc::Imm(pc + 4), StubInfo::Imm(u64::from(imm)));
+                }
+                Op::Fallback(insn) => {
+                    self.jmp_stub(X_FALLBACK, StubPc::Imm(pc), StubInfo::Imm(u64::from(insn)));
+                }
+            }
+        }
+
+        /// w17 = w(rm) shifted by >= 32 (unallocated imm6 in
+        /// 32-bit shifted-register forms; tier-1 semantics).
+        /// Caller has preloaded guest x18 into x16 if needed.
+        fn shifted_w_operand(&mut self, rm: u8, shift: u8) {
+            match shift {
+                2 => {
+                    // asr w17, wRm, #31 = sbfm w17, wRm, #31, #31
+                    self.w(0x1300_0000 | 31 << 16 | 31 << 10 | u32::from(Self::map(rm)) << 5 | u32::from(T1));
+                }
+                _ => self.w(enc::mov_reg(false, T1, 31)), // lsl/lsr -> 0
+            }
+        }
+
+        fn emit_entry(&mut self, entry_pc: u64) {
+            // Frame: slots + saved host x19-x30.
+            self.w(enc::sub_imm(true, SP, SP, 128, false));
+            for (i, (a, b)) in [(19u8, 20u8), (21, 22), (23, 24), (25, 26), (27, 28), (29, 30)]
+                .iter()
+                .enumerate()
+            {
+                self.w(enc::stp_off(*a, *b, SP, 4 + (i as i32) * 2));
+            }
+            // Args: x0 state, x1 arena host, x2 guest base,
+            // x3 arena len (baked), x4 budget.
+            self.w(enc::str_x(2, SP, SLOT_GUEST_BASE / 8));
+            self.w(enc::mov_reg(true, STATE, 0));
+            self.w(enc::mov_reg(true, ARENA, 1));
+            self.w(enc::mov_reg(true, BUDGET, 4));
+            // Load guest registers (x18/x26/x27/x28 stay in state).
+            for (a, b, off) in [
+                (0u8, 1u8, 0u32), (2, 3, 16), (4, 5, 32), (6, 7, 48), (8, 9, 64),
+                (10, 11, 80), (12, 13, 96), (14, 15, 112), (19, 20, 152), (21, 22, 168),
+                (23, 24, 184), (29, 30, 232),
+            ] {
+                self.w(enc::ldp_off(a, b, STATE, (off / 8) as i32));
+            }
+            self.ldr_state(25, 200);
+            // Install guest NZCV, then flag-free budget test so
+            // the Budget stub stores the guest flags unchanged.
+            self.w(0xB940_0000 | (OFF_NZCV / 4) << 10 | u32::from(STATE) << 5 | u32::from(T0)); // ldr w16
+            self.w(enc::msr_nzcv(T0));
+            let s = self.stub(X_BUDGET, StubPc::Imm(entry_pc), StubInfo::Imm(0));
+            self.w(enc::tbz(BUDGET, 63, 8));
+            self.b_stub(s);
+            self.w(enc::cbnz(true, BUDGET, 8));
+            self.b_stub(s);
+        }
+
+        fn emit_stub(&mut self, stub: Stub) {
+            // Dynamic pc/info first (temps hold them), then NZCV
+            // before anything that could set flags.
+            if let StubPc::Reg16 = stub.pc {
+                self.str_state(T0, OFF_PC);
+            }
+            if let StubInfo::Reg17 = stub.info {
+                self.str_state(T1, OFF_INFO);
+            }
+            self.w(enc::mrs_nzcv(T0));
+            self.w(0xB900_0000 | (OFF_NZCV / 4) << 10 | u32::from(STATE) << 5 | u32::from(T0)); // str w16
+            for (a, b, off) in [
+                (0u8, 1u8, 0u32), (2, 3, 16), (4, 5, 32), (6, 7, 48), (8, 9, 64),
+                (10, 11, 80), (12, 13, 96), (14, 15, 112), (19, 20, 152), (21, 22, 168),
+                (23, 24, 184), (29, 30, 232),
+            ] {
+                self.w(enc::stp_off(a, b, STATE, (off / 8) as i32));
+            }
+            self.str_state(25, 200);
+            if let StubPc::Imm(pc) = stub.pc {
+                self.imm64(T0, pc);
+                self.str_state(T0, OFF_PC);
+            }
+            if let StubInfo::Imm(info) = stub.info {
+                self.imm64(T0, info);
+                self.str_state(T0, OFF_INFO);
+            }
+            self.w(enc::movz(false, T0, stub.kind, 0));
+            self.w(0xB900_0000 | (OFF_EXIT / 4) << 10 | u32::from(STATE) << 5 | u32::from(T0)); // str w16
+            self.str_state(BUDGET, OFF_BUDGET);
+            for (i, (a, b)) in [(19u8, 20u8), (21, 22), (23, 24), (25, 26), (27, 28), (29, 30)]
+                .iter()
+                .enumerate()
+            {
+                self.w(enc::ldp_off(*a, *b, SP, 4 + (i as i32) * 2));
+            }
+            self.w(enc::add_imm(true, SP, SP, 128, false));
+            self.w(enc::ret(30));
+        }
+
+        fn compile(mut self, ops: &[Op]) -> (Vec<u8>, Vec<(u64, usize)>) {
+            self.emit_entry(self.start_pc);
+            for (i, &op) in ops.iter().enumerate() {
+                let pc = self.start_pc + (i as u64) * 4;
+                self.labels.insert(pc, self.here());
+                self.emit_op(op, pc);
+            }
+            self.jmp_stub(X_BRANCH, StubPc::Imm(self.end_pc), StubInfo::Imm(0));
+            // Mid-block entry trampolines for load/store insns
+            // (MemMiss resume), same contract as the x64 emitter.
+            let mut entries = Vec::new();
+            for (i, &op) in ops.iter().enumerate() {
+                if matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Pair { .. } | Op::LoadLit { .. }) {
+                    let pc = self.start_pc + (i as u64) * 4;
+                    entries.push((pc, self.here()));
+                    self.emit_entry(pc);
+                    self.b_fix(Fix::Label(pc));
+                }
+            }
+            let mut stub_offsets = Vec::new();
+            for i in 0..self.stubs.len() {
+                stub_offsets.push(self.here());
+                let stub = self.stubs[i];
+                self.emit_stub(stub);
+            }
+            for (pos, fix, kind) in &self.fixups {
+                let target = match fix {
+                    Fix::Label(pc) => *self.labels.get(pc).expect("internal label"),
+                    Fix::Stub(i) => stub_offsets[*i],
+                    Fix::Offset(o) => *o,
+                };
+                let rel = target as i64 - *pos as i64;
+                debug_assert_eq!(rel % 4, 0);
+                let field = match kind {
+                    FixKind::B26 => (rel >> 2) as u32 & 0x03FF_FFFF,
+                    FixKind::Cond19 => ((rel >> 2) as u32 & 0x7_FFFF) << 5,
+                };
+                let mut word = u32::from_le_bytes(self.buf[*pos..*pos + 4].try_into().unwrap());
+                word |= field;
+                self.buf[*pos..*pos + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            (self.buf, entries)
+        }
+    }
+
+    /// Compile decoded ops; `Error::Declined` when the block
+    /// references reserved guest registers (caller: tier-1).
+    pub(super) fn compile_block(pc: u64, ops: &[Op], arena_len: u64, table_mode: bool) -> Result<(Vec<u8>, Vec<(u64, usize)>), Error> {
+        for op in ops {
+            if op_declines(op) {
+                return Err(Error::Declined);
+            }
+            if let Op::LogicImm { imm, is64, .. } = *op {
+                if encode_bitmask(imm, is64).is_none() {
+                    return Err(Error::Declined);
+                }
+            }
+        }
+        Ok(Compiler::new(pc, ops.len(), arena_len, table_mode).compile(ops))
+    }
+
+    /// Decode + compile a guest block. Public so encoding and
+    /// decline behaviour are testable on non-aarch64 hosts.
+    pub fn compile_words(pc: u64, words: &[u32], arena_len: usize) -> Result<Vec<u8>, Error> {
+        compile_words_mode(pc, words, arena_len, false)
+    }
+    pub fn compile_words_table(pc: u64, words: &[u32]) -> Result<Vec<u8>, Error> {
+        compile_words_mode(pc, words, 0, true)
+    }
+    fn compile_words_mode(pc: u64, words: &[u32], arena_len: usize, table_mode: bool) -> Result<Vec<u8>, Error> {
+        let ops: Vec<Op> = words
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| decode(w, pc + (i as u64) * 4))
+            .collect();
+        compile_block(pc, &ops, arena_len as u64, table_mode).map(|(code, _)| code)
+    }
+}
+
 
 // ------------------------------------------------------------------
 // Code cache + public API.
@@ -1946,6 +3305,9 @@ struct BlockInfo {
     code_off: usize,
     guest_len: u64,
     arena_len: usize,
+    table_mode: bool,
+    /// Source words, for shared-cache adoption validation.
+    words: Vec<u32>,
 }
 
 /// mmap'd native code cache. Blocks are keyed by guest start PC.
@@ -1958,6 +3320,8 @@ pub struct NativeCache {
     cap: usize,
     used: usize,
     blocks: HashMap<u64, BlockInfo>,
+    /// Mid-block entry trampolines: guest pc -> (block start, code off).
+    entries: HashMap<u64, (u64, usize)>,
     pub stats_compiled: u64,
     pub stats_code_bytes: u64,
 }
@@ -1976,6 +3340,7 @@ impl NativeCache {
             cap,
             used: 0,
             blocks: HashMap::new(),
+            entries: HashMap::new(),
             stats_compiled: 0,
             stats_code_bytes: 0,
         })
@@ -1987,6 +3352,14 @@ impl NativeCache {
     pub fn contains(&self, pc: u64) -> bool {
         self.blocks.contains_key(&pc)
     }
+    /// Block start for a block-start or mid-block entry pc.
+    pub fn entry_block(&self, pc: u64) -> Option<u64> {
+        if self.blocks.contains_key(&pc) {
+            Some(pc)
+        } else {
+            self.entries.get(&pc).map(|&(start, _)| start)
+        }
+    }
 
     /// Translate `words` (the guest block starting at `pc`) into
     /// native code. `arena_len` is baked into bounds checks, so a
@@ -1997,39 +3370,80 @@ impl NativeCache {
     /// boundary; a loop body including its back-edge is the
     /// profitable unit here).
     pub fn compile(&mut self, pc: u64, words: &[u32], arena_len: usize) -> Result<(), Error> {
-        if words.is_empty() || arena_len < 16 {
+        self.compile_mode(pc, words, arena_len, false)
+    }
+
+    /// Compile a table-mode block (region table instead of flat
+    /// arena; see [`MemTable`]). Run with [`NativeCache::run_table`].
+    pub fn compile_table(&mut self, pc: u64, words: &[u32]) -> Result<(), Error> {
+        self.compile_mode(pc, words, 0, true)
+    }
+
+    /// Source words of the cached block at `pc`, for adoption
+    /// validation against a different address space.
+    pub fn block_words(&self, pc: u64) -> Option<&[u32]> {
+        self.blocks.get(&pc).map(|b| b.words.as_slice())
+    }
+
+    fn compile_mode(
+        &mut self,
+        pc: u64,
+        words: &[u32],
+        arena_len: usize,
+        table_mode: bool,
+    ) -> Result<(), Error> {
+        if words.is_empty() || (!table_mode && arena_len < 16) {
             return Err(Error::BadInput);
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let _ = (pc, words, arena_len);
+            let _ = (pc, words, arena_len, table_mode);
             return Err(Error::UnsupportedHost);
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let ops: Vec<Op> = words
                 .iter()
                 .enumerate()
                 .map(|(i, &w)| decode(w, pc + (i as u64) * 4))
                 .collect();
-            let code = compile_x64::Compiler::new(pc, &ops, arena_len as u64).compile(&ops);
+            #[cfg(target_arch = "x86_64")]
+            let (code, entries) =
+                compile_x64::Compiler::new(pc, &ops, arena_len as u64, table_mode).compile(&ops);
+            #[cfg(target_arch = "aarch64")]
+            let (code, entries) =
+                compile_arm64::compile_block(pc, &ops, arena_len as u64, table_mode)?;
             let off = self.used.next_multiple_of(16);
             if off + code.len() > self.cap {
                 return Err(Error::CacheFull);
             }
+            // Flip only the pages being written, not the whole
+            // cache: mprotect over a multi-MB range per block
+            // compile dominated spawn-path native cost (TLB /
+            // page-table work under load). Cooperative single
+            // host thread: nothing executes from the cache while
+            // compiling, so a writable page holding older blocks
+            // is never executed in that state.
+            let page_start = off & !4095;
+            let page_len = (off + code.len()).next_multiple_of(4096) - page_start;
             unsafe {
-                host_mprotect(self.ptr, self.cap, PROT_READ | PROT_WRITE)?;
+                host_mprotect(self.ptr.add(page_start), page_len, PROT_READ | PROT_WRITE)?;
                 core::ptr::copy_nonoverlapping(code.as_ptr(), self.ptr.add(off), code.len());
                 flush_icache(self.ptr.add(off), code.len());
-                host_mprotect(self.ptr, self.cap, PROT_READ | PROT_EXEC)?;
+                host_mprotect(self.ptr.add(page_start), page_len, PROT_READ | PROT_EXEC)?;
             }
             self.used = off + code.len();
+            for (epc, eoff) in entries {
+                self.entries.insert(epc, (pc, off + eoff));
+            }
             self.blocks.insert(
                 pc,
                 BlockInfo {
                     code_off: off,
                     guest_len: (words.len() as u64) * 4,
                     arena_len,
+                    table_mode,
+                    words: words.to_vec(),
                 },
             );
             self.stats_compiled += 1;
@@ -2045,11 +3459,11 @@ impl NativeCache {
     /// back-edges; `state.budget_left` reports the remainder
     /// before the caller's final-pass charge.
     pub fn run(&mut self, state: &mut NativeState, arena: &Arena, budget: i64) -> Option<Exit> {
-        let block = self.blocks.get(&state.pc)?;
-        if block.arena_len != arena.len {
+        let (block, entry_off) = self.lookup(state.pc)?;
+        if block.table_mode || block.arena_len != arena.len {
             return None;
         }
-        let entry = unsafe { self.ptr.add(block.code_off) };
+        let entry = unsafe { self.ptr.add(entry_off) };
         type Entry = unsafe extern "C" fn(*mut NativeState, *mut u8, u64, u64, i64);
         let f: Entry = unsafe { core::mem::transmute(entry) };
         unsafe {
@@ -2070,8 +3484,48 @@ impl NativeCache {
                 pc: state.pc,
                 insn: state.info as u32,
             },
+            6 => Exit::MemMiss { pc: state.pc, addr: state.info, write: false },
+            7 => Exit::MemMiss { pc: state.pc, addr: state.info, write: true },
             _ => Exit::Fault(state.info),
         })
+    }
+
+    /// Run the cached table-mode block at `state.pc` against
+    /// `table`. `None` when no table-mode block is cached there.
+    pub fn run_table(
+        &mut self,
+        state: &mut NativeState,
+        table: &mut MemTable,
+        budget: i64,
+    ) -> Option<Exit> {
+        let (block, entry_off) = self.lookup(state.pc)?;
+        if !block.table_mode {
+            return None;
+        }
+        let entry = unsafe { self.ptr.add(entry_off) };
+        type Entry = unsafe extern "C" fn(*mut NativeState, *mut u8, u64, u64, i64);
+        let f: Entry = unsafe { core::mem::transmute(entry) };
+        unsafe {
+            f(state as *mut NativeState, table.ptr(), 0, 0, budget);
+        }
+        Some(match state.exit {
+            0 => Exit::Branch,
+            1 => Exit::Budget,
+            2 => Exit::Syscall(state.info as u16),
+            3 => Exit::Brk(state.info as u16),
+            4 => Exit::Fallback { pc: state.pc, insn: state.info as u32 },
+            6 => Exit::MemMiss { pc: state.pc, addr: state.info, write: false },
+            7 => Exit::MemMiss { pc: state.pc, addr: state.info, write: true },
+            _ => Exit::Fault(state.info),
+        })
+    }
+
+    fn lookup(&self, pc: u64) -> Option<(&BlockInfo, usize)> {
+        if let Some(block) = self.blocks.get(&pc) {
+            return Some((block, block.code_off));
+        }
+        let &(start, off) = self.entries.get(&pc)?;
+        self.blocks.get(&start).map(|b| (b, off))
     }
 
     /// Drop cached blocks overlapping `[addr, addr+len)` (SMC /
@@ -2081,11 +3535,13 @@ impl NativeCache {
         let end = addr.saturating_add(len);
         self.blocks
             .retain(|&pc, b| pc + b.guest_len <= addr || pc >= end);
+        self.entries.retain(|&pc, _| pc < addr || pc >= end);
     }
 
     /// Drop everything and reclaim code space (execve).
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.entries.clear();
         self.used = 0;
     }
 }

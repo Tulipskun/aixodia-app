@@ -6,8 +6,10 @@ pub mod elf;
 pub mod jni;
 pub mod memory;
 pub mod namespace;
+pub mod native;
 pub mod procfs;
 pub mod runtime;
+pub mod seccomp;
 pub mod syscall;
 pub mod tty;
 pub mod vfs;
@@ -352,6 +354,7 @@ mod tests {
             match dispatch(cpu, mem, vfs, sigs, 1, 1) {
                 SysOutcome::Continue(r) => r,
                 SysOutcome::Exit(_) => panic!("unexpected exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
             }
         };
         // TIOCGWINSZ default 80x24
@@ -943,6 +946,7 @@ mod tests {
         match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
         }
         let st = mem.read_bytes(base + 256, 64).unwrap();
         let mode = u16::from_le_bytes(st[28..30].try_into().unwrap());
@@ -953,6 +957,7 @@ mod tests {
         match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
         }
         let _ = std::fs::remove_dir_all(vfs.root());
     }
@@ -999,6 +1004,7 @@ mod tests {
             match dispatch(cpu, mem, vfs, sigs, 1, 1) {
                 SysOutcome::Continue(r) => r,
                 SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
             }
         };
         // coreutils cp loops until 0; NULL-as-0 never reached it.
@@ -1052,10 +1058,54 @@ mod tests {
             match dispatch(cpu, mem, vfs, sigs, 1, 1) {
                 SysOutcome::Continue(r) => r,
                 SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
             }
         };
         assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 128), WOULD_BLOCK);
         assert_eq!(call(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 64), -110);
+        // FUTEX_WAIT_BITSET (9): timeout is an absolute
+        // CLOCK_MONOTONIC deadline (Go's note sleep). A deadline
+        // in the past expires at once; treating it as a relative
+        // duration parked Go threads for the host's uptime.
+        let mono = crate::syscall::host_clock_duration(1);
+        let write_ts = |mem: &mut GuestMemory, at: u64, d: std::time::Duration| {
+            let mut ts = [0u8; 16];
+            ts[0..8].copy_from_slice(&(d.as_secs() as i64).to_le_bytes());
+            ts[8..16].copy_from_slice(&(d.subsec_nanos() as i64).to_le_bytes());
+            mem.write_bytes(at, &ts).unwrap();
+        };
+        write_ts(&mut mem, base + 192, std::time::Duration::from_secs(1));
+        write_ts(
+            &mut mem,
+            base + 256,
+            mono + std::time::Duration::from_secs(60),
+        );
+        let call_bitset = |cpu: &mut crate::cpu::Cpu,
+                           mem: &mut GuestMemory,
+                           vfs: &mut Vfs,
+                           sigs: &mut SigState,
+                           timeout: u64|
+         -> i64 {
+            cpu.wx(8, 98, true);
+            cpu.wx(0, base, true);
+            cpu.wx(1, 9, true); // FUTEX_WAIT_BITSET, monotonic
+            cpu.wx(2, 0, true);
+            cpu.wx(3, timeout, true);
+            cpu.wx(5, u64::MAX, true);
+            match dispatch(cpu, mem, vfs, sigs, 1, 1) {
+                SysOutcome::Continue(r) => r,
+                SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
+            }
+        };
+        assert_eq!(
+            call_bitset(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 256),
+            WOULD_BLOCK
+        );
+        assert_eq!(
+            call_bitset(&mut cpu, &mut mem, &mut vfs, &mut sigs, base + 192),
+            -110
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1126,6 +1176,7 @@ mod tests {
         match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
         }
         let st = mem.read_bytes(base + 256, 64).unwrap();
         let size = i64::from_le_bytes(st[40..48].try_into().unwrap());
@@ -1299,6 +1350,7 @@ mod tests {
         match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, 0),
             SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
         }
         assert_eq!(mem.read_u8(base + 0x1000).unwrap(), 1);
         // Unmapped page -> ENOMEM (-12), so grep's address scan terminates.
@@ -1306,6 +1358,7 @@ mod tests {
         match dispatch(&cpu, &mut mem, &mut vfs, &mut sigs, 1, 1) {
             SysOutcome::Continue(r) => assert_eq!(r, -12),
             SysOutcome::Exit(_) => panic!("exit"),
+                SysOutcome::Kill(_) | SysOutcome::Trap => panic!("seccomp kill/trap"),
         }
     }
 
@@ -1548,6 +1601,34 @@ mod tests {
         assert!(fd >= 3);
         assert_eq!(vfs.read(fd, 4).unwrap(), b"k");
         assert!(vfs.stat_at(dirfd, "missing", true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_cache_sees_symlink_retarget_after_clear() {
+        use crate::vfs::Vfs;
+
+        let root = std::env::temp_dir().join(format!("aixodia-rescache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a/f"), b"a").unwrap();
+        std::fs::write(root.join("b/f"), b"bb").unwrap();
+        std::os::unix::fs::symlink("/a", root.join("link")).unwrap();
+
+        let mut vfs = Vfs::new(root.clone());
+        // First resolve populates the cache; second is served
+        // from it and must agree.
+        assert_eq!(vfs.resolve_follow(-100, "/link/f"), root.join("a/f"));
+        assert_eq!(vfs.resolve_follow(-100, "/link/f"), root.join("a/f"));
+        // Retarget the link; the syscall layer clears the cache
+        // on symlink/unlink, so the new target is seen.
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink("/b", root.join("link")).unwrap();
+        vfs.clear_dir_cache();
+        assert_eq!(vfs.resolve_follow(-100, "/link/f"), root.join("b/f"));
+        let fd = vfs.openat("/link/f", 0) as i32;
+        assert_eq!(vfs.read(fd, 4).unwrap(), b"bb");
         let _ = std::fs::remove_dir_all(&root);
     }
 

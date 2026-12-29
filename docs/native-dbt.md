@@ -195,7 +195,40 @@ before threaded guests run native), RBIT (no single x86 insn),
 system instructions. Fallback is per-instruction and exact, so
 coverage can grow form by form behind differential tests.
 
-## Integration plan into `step_dbt`
+## Integration into `step_dbt` (landed, opt-in)
+
+`AIXODIA_NATIVE=1` enables tier-2 in `Proc::try_native`
+(default OFF until Android device W^X verification;
+`AIXODIA_NATIVE_HOT` tunes the hotness threshold, default 8
+entries). The flat-arena model above cannot cover a real
+process (guest addresses span ~2^47: PIE, ld.so, brk, mmap,
+stack), so production blocks use **table mode**: a 256-entry
+direct-mapped region table (`MemTable`) over the existing
+sparse `GuestMemory` regions. Generated code hashes the
+address, validates [base, backed_end), computes
+host = addr + bias; a miss exits `MemMiss` to Rust, which
+inserts the region and re-enters, or falls through to tier-1
+for unmapped / sparse-zero-tail / exec-store (SMC) so fault
+and invalidation semantics stay exact. Table entries hold raw
+host pointers, so the table clears whenever the memory
+generation changes (mapping change or backing-store move;
+`GuestMemory::generation`). The code cache + hotness counts
+are thread-local shared like the tier-1 pool, so blocks
+survive fork/exec for spawn reuse and are adopted only after
+every source word validates against the current address
+space (re-validated when memory id/generation changes).
+Invalidation hooks (dirty exec pages, munmap/mprotect/mmap/
+mremap/brk) forward to the native cache alongside tier-1.
+Blocks starting with an uncovered instruction are declined
+permanently; mid-block fallback exits to tier-1 with exact
+state. Budget: back-edge charges exact, final partial pass
+estimated from exit PC (slice scheduling magnitude).
+
+Still required before default-on: Android device W^X/policy
+verification, aarch64 differential fuzz on device, SIMD/FP
+and atomics coverage (currently fallback).
+
+## Original integration plan into `step_dbt`
 
 1. Declare `pub mod native;` in `lib.rs`; delete the prototype
    decoder, consume `dbt::Op` (one decode, three backends:

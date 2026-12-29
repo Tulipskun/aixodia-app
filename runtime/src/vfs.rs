@@ -509,6 +509,13 @@ pub struct Vfs {
     /// `clear_dir_cache` (syscall layer), so create/delete/
     /// rename between listings is always seen.
     dir_cache: BTreeMap<PathBuf, (u64, i64, i64, u64, Rc<Vec<(u64, u8, Vec<u8>)>>)>,
+    /// Guest-absolute path -> host path after guest-side symlink
+    /// resolution. resolve_follow otherwise stats every ancestor
+    /// component on the host for every openat/stat (Go's package
+    /// loading stats thousands of deep paths). Cleared with the
+    /// dir cache on any guest mutation (create/unlink/rename/
+    /// symlink/mount/chroot/setns), so a changed link is seen.
+    resolve_cache: std::cell::RefCell<BTreeMap<String, PathBuf>>,
 }
 
 impl Vfs {
@@ -545,6 +552,7 @@ impl Vfs {
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
             dir_cache: BTreeMap::new(),
+            resolve_cache: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -553,6 +561,7 @@ impl Vfs {
     /// rare next to traversals, and the cache rebuilds lazily.
     pub fn clear_dir_cache(&mut self) {
         self.dir_cache.clear();
+        self.resolve_cache.borrow_mut().clear();
     }
 
     /// Feed host input through the tty line discipline; echo lands in
@@ -604,6 +613,7 @@ impl Vfs {
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
             dir_cache: self.dir_cache.clone(),
+            resolve_cache: std::cell::RefCell::new(self.resolve_cache.borrow().clone()),
         }
     }
 
@@ -642,6 +652,10 @@ impl Vfs {
     /// rename and readlink must keep using resolve_at.
     pub fn resolve_follow(&self, dirfd: i32, guest_path: &str) -> PathBuf {
         let mut guest = self.guest_abs(dirfd, guest_path);
+        if let Some(host) = self.resolve_cache.borrow().get(&guest) {
+            return host.clone();
+        }
+        let cache_key = guest.clone();
         for _ in 0..40 {
             let parts: Vec<String> = guest
                 .split('/')
@@ -684,7 +698,13 @@ impl Vfs {
                 break;
             }
             if !restarted {
-                return self.host_for_guest(&guest);
+                let host = self.host_for_guest(&guest);
+                let mut cache = self.resolve_cache.borrow_mut();
+                if cache.len() >= 8192 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, host.clone());
+                return host;
             }
         }
         self.host_for_guest(&guest)
@@ -831,6 +851,61 @@ impl Vfs {
                 self.nonblock.insert(fd);
             }
             return fd as i64;
+        }
+        // Overlay mount: merged dirs, copy-up on write/create.
+        if self.overlay_for(&guest_abs).is_some() {
+            let write = flags & 3 != 0 || flags & 0o100 != 0 || flags & 0o1000 != 0;
+            if !write {
+                if let Some(entries) = self.overlay_dir_entries(&guest_abs) {
+                    if flags & 0o100 != 0 && flags & 0o200 != 0 {
+                        return -17; // EEXIST
+                    }
+                    let fd = self.next_free_fd();
+                    self.fds.insert(
+                        fd,
+                        Fd::VirtualDir {
+                            path: guest_abs.clone(),
+                            entries,
+                            cursor: Rc::new(RefCell::new(0)),
+                        },
+                    );
+                    if flags & 0x80000 != 0 {
+                        self.cloexec.insert(fd);
+                    }
+                    return fd as i64;
+                }
+                let host = if flags & 0x20000 != 0 {
+                    self.resolve_at(dirfd, guest_path)
+                } else {
+                    self.resolve_follow(dirfd, guest_path)
+                };
+                return self.open_host(host, flags);
+            }
+            // Write path: existing entry copies up, new entry is
+            // created in upper (whiteout removed).
+            let exists = self
+                .overlay_candidate(&guest_abs)
+                .is_some_and(|c| c.symlink_metadata().is_ok());
+            if exists && flags & 0o100 != 0 && flags & 0o200 != 0 {
+                return -17;
+            }
+            let host = if exists {
+                match self.overlay_copy_up(&guest_abs) {
+                    Ok(Some(h)) => h,
+                    Ok(None) => self.resolve_at(dirfd, guest_path),
+                    Err(e) => return e,
+                }
+            } else {
+                match self.overlay_create_path(&guest_abs) {
+                    Ok(Some(h)) => h,
+                    Ok(None) => self.resolve_at(dirfd, guest_path),
+                    Err(e) => return e,
+                }
+            };
+            if host.is_dir() && flags & 3 != 0 {
+                return EISDIR;
+            }
+            return self.open_host(host, flags);
         }
         // Virtual mounts (proc/sys/dev/tmpfs) generate their nodes;
         // everything else is host-backed under the rootfs/bind backing.
@@ -1297,6 +1372,22 @@ impl Vfs {
 
     pub fn symlinkat(&mut self, target: &str, dirfd: i32, linkpath: &str) -> i64 {
         let abs = self.guest_abs(dirfd, linkpath);
+        if self.overlay_for(&abs).is_some() {
+            if self
+                .overlay_candidate(&abs)
+                .is_some_and(|c| c.symlink_metadata().is_ok())
+            {
+                return -17;
+            }
+            return match self.overlay_create_path(&abs) {
+                Ok(Some(host)) => match std::os::unix::fs::symlink(target, &host) {
+                    Ok(()) => 0,
+                    Err(e) => -(e.raw_os_error().unwrap_or(22) as i64),
+                },
+                Ok(None) => EINVAL,
+                Err(e) => e,
+            };
+        }
         if let Some(r) = self.virtual_symlink(&abs, target) {
             return r;
         }
@@ -1823,6 +1914,9 @@ impl Vfs {
 
     pub fn unlinkat(&mut self, dirfd: i32, guest_path: &str, flags: i32) -> i64 {
         let abs = self.guest_abs(dirfd, guest_path);
+        if let Some(r) = self.overlay_unlink(&abs, flags & 0x200 != 0) {
+            return r;
+        }
         if let Some(r) = self.virtual_unlink(&abs, flags & 0x200 != 0) {
             return r;
         }
@@ -1965,6 +2059,63 @@ impl Vfs {
     }
 
     pub fn renameat(&mut self, olddir: i32, old: &str, newdir: i32, new: &str) -> i64 {
+        let old_abs = self.guest_abs(olddir, old);
+        let new_abs = self.guest_abs(newdir, new);
+        if self.overlay_for(&old_abs).is_some() || self.overlay_for(&new_abs).is_some() {
+            // Copy source up (recursively for dirs), rename within
+            // upper, whiteout the lower source name.
+            fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+                let md = src.symlink_metadata()?;
+                if md.file_type().is_symlink() {
+                    let t = std::fs::read_link(src)?;
+                    std::os::unix::fs::symlink(&t, dst)
+                } else if md.is_dir() {
+                    std::fs::create_dir_all(dst)?;
+                    for e in std::fs::read_dir(src)?.flatten() {
+                        copy_tree(&e.path(), &dst.join(e.file_name()))?;
+                    }
+                    Ok(())
+                } else {
+                    std::fs::copy(src, dst).map(|_| ())
+                }
+            }
+            let src_cand = self.overlay_candidate(&old_abs);
+            let Some(src_cand) = src_cand.filter(|c| c.symlink_metadata().is_ok()) else {
+                return ENOENT;
+            };
+            let dst = match self.overlay_create_path(&new_abs) {
+                Ok(Some(h)) => h,
+                Ok(None) => self.resolve_at(newdir, new),
+                Err(e) => return e,
+            };
+            // Stage through upper when source is in a lower layer.
+            let staged = match self.overlay_copy_up(&old_abs) {
+                Ok(Some(h)) => h,
+                Ok(None) => src_cand.clone(),
+                Err(e) => return e,
+            };
+            if staged.is_dir() && src_cand.is_dir() && staged != src_cand {
+                // copy_up made an empty dir; fill it from lower.
+                if let Err(e) = copy_tree(&src_cand, &staged) {
+                    return -(e.raw_os_error().unwrap_or(2) as i64);
+                }
+            }
+            if dst.symlink_metadata().is_ok() {
+                if dst.is_dir() {
+                    let _ = std::fs::remove_dir(&dst);
+                } else {
+                    let _ = std::fs::remove_file(&dst);
+                }
+            }
+            return match std::fs::rename(&staged, &dst) {
+                Ok(()) => {
+                    // Whiteout lower source if it still shows.
+                    let _ = self.overlay_unlink(&old_abs, staged.is_dir());
+                    0
+                }
+                Err(e) => -(e.raw_os_error().unwrap_or(2) as i64),
+            };
+        }
         if self.is_virtual_path(olddir, old) || self.is_virtual_path(newdir, new) {
             return -30; // EROFS: rename across/inside virtual mounts unsupported
         }
@@ -3654,8 +3805,18 @@ impl Vfs {
         let msg_type = u16::from_le_bytes(data[4..6].try_into().unwrap());
         let flags = u16::from_le_bytes(data[6..8].try_into().unwrap());
         let seq = u32::from_le_bytes(data[8..12].try_into().unwrap());
-        let net = match self.fds.get(&fd) {
-            Some(Fd::Socket(s)) => Rc::clone(&s.net),
+        let (net, port) = match self.fds.get(&fd) {
+            Some(Fd::Socket(s)) => (
+                Rc::clone(&s.net),
+                // Kernel replies carry nlmsg_pid = recipient
+                // portid; libmnl discards replies addressed to
+                // another port (0 included) and recvmsg-loops.
+                if s.netlink_port != 0 {
+                    s.netlink_port
+                } else {
+                    self.current.ns_pid as u32
+                },
+            ),
             _ => return Err(EBADF),
         };
         const RTM_NEWLINK: u16 = 16;
@@ -3672,56 +3833,110 @@ impl Vfs {
             m.extend_from_slice(&2u16.to_le_bytes()); // NLMSG_ERROR
             m.extend_from_slice(&0u16.to_le_bytes());
             m.extend_from_slice(&seq.to_le_bytes());
-            m.extend_from_slice(&0u32.to_le_bytes());
+            m.extend_from_slice(&port.to_le_bytes());
             m.extend_from_slice(&errno.to_le_bytes());
             m.extend_from_slice(&data[..16]);
             m
         };
+        // Request family byte (ifinfomsg/ifaddrmsg/rtmsg first
+        // byte): AF_UNSPEC dumps everything, AF_INET/AF_INET6
+        // filter, AF_PACKET is how `ip link` asks.
+        let family = data.get(16).copied().unwrap_or(0);
         match msg_type {
             RTM_GETLINK => {
-                replies.push(self.rtm_link_msg(seq, 1, "lo", net.lo_up.get(), true));
+                replies.push(self.rtm_link_msg(seq, port, 1, "lo", net.lo_up.get(), true));
                 if net.initial {
-                    replies.push(self.rtm_link_msg(seq, 2, "eth0", true, false));
+                    replies.push(self.rtm_link_msg(seq, port, 2, "eth0", net.eth_up.get(), false));
                 }
-                replies.push(nlmsg_done(seq));
+                replies.push(nlmsg_done(seq, port));
             }
             RTM_GETADDR => {
-                if net.lo_up.get() {
-                    replies.push(rtm_addr_msg(seq, 1, [127, 0, 0, 1], 8));
+                if family == 0 || family == 2 {
+                    if net.lo_up.get() {
+                        replies.push(rtm_addr_msg(seq, port, 1, &[127, 0, 0, 1], 8));
+                    }
+                    if net.initial {
+                        replies.push(rtm_addr_msg(seq, port, 2, &[192, 168, 0, 2], 24));
+                    }
                 }
-                if net.initial {
-                    replies.push(rtm_addr_msg(seq, 2, [192, 168, 0, 2], 24));
+                if family == 0 || family == 10 {
+                    if net.lo_up.get() {
+                        let mut lo6 = [0u8; 16];
+                        lo6[15] = 1;
+                        replies.push(rtm_addr_msg(seq, port, 1, &lo6, 128));
+                    }
                 }
-                replies.push(nlmsg_done(seq));
+                for (index, addr, prefix) in net.addrs.borrow().iter() {
+                    let fam = if addr.len() == 16 { 10 } else { 2 };
+                    if family == 0 || family == fam {
+                        replies.push(rtm_addr_msg(seq, port, *index, addr, *prefix));
+                    }
+                }
+                replies.push(nlmsg_done(seq, port));
             }
             RTM_GETROUTE => {
-                if net.initial {
-                    replies.push(rtm_route_msg(seq));
+                if net.initial && (family == 0 || family == 2) {
+                    replies.push(rtm_route_msg(seq, port));
                 }
-                replies.push(nlmsg_done(seq));
+                replies.push(nlmsg_done(seq, port));
             }
             RTM_NEWLINK => {
-                // ifinfomsg { u8 family; u8 pad; u16 type; i32
-                // index; u32 flags; u32 change }
                 if data.len() < 16 + 16 {
                     return Err(EINVAL);
                 }
                 let index = i32::from_le_bytes(data[16 + 4..16 + 8].try_into().unwrap());
                 let ifflags = u32::from_le_bytes(data[16 + 8..16 + 12].try_into().unwrap());
                 let change = u32::from_le_bytes(data[16 + 12..16 + 16].try_into().unwrap());
-                if index == 1 && change & 0x1 != 0 {
-                    net.lo_up.set(ifflags & 0x1 != 0);
+                let known = index == 1 || (index == 2 && net.initial);
+                if known && change & 0x1 != 0 {
+                    if index == 1 {
+                        net.lo_up.set(ifflags & 0x1 != 0);
+                    } else {
+                        net.eth_up.set(ifflags & 0x1 != 0);
+                    }
                     if flags & NLM_F_ACK != 0 {
                         replies.push(ack(0));
                     }
                 } else if flags & NLM_F_ACK != 0 {
-                    replies.push(ack(-19)); // ENODEV
+                    replies.push(ack(if known { 0 } else { -19 })); // ENODEV
                 }
             }
-            RTM_NEWADDR => {
-                // Adding addresses is not modelled; say so.
-                if flags & NLM_F_ACK != 0 {
-                    replies.push(ack(-95)); // EOPNOTSUPP
+            RTM_NEWADDR | 21 => {
+                // RTM_NEWADDR(20) / RTM_DELADDR(21): ifaddrmsg
+                // {family,prefixlen,flags,scope,index} + IFA_LOCAL.
+                if data.len() < 16 + 8 {
+                    return Err(EINVAL);
+                }
+                let fam = data[16];
+                let prefix = data[17];
+                let index = u32::from_le_bytes(data[20..24].try_into().unwrap());
+                let want = if fam == 10 { 16 } else { 4 };
+                let mut addr: Option<Vec<u8>> = None;
+                let mut off = 24;
+                while off + 4 <= data.len() {
+                    let alen = u16::from_le_bytes(data[off..off + 2].try_into().unwrap()) as usize;
+                    let kind = u16::from_le_bytes(data[off + 2..off + 4].try_into().unwrap());
+                    if alen < 4 || off + alen > data.len() {
+                        break;
+                    }
+                    if kind == 2 && alen - 4 >= want {
+                        addr = Some(data[off + 4..off + 4 + want].to_vec());
+                    }
+                    off += (alen + 3) & !3;
+                }
+                match addr {
+                    Some(addr) => {
+                        let mut addrs = net.addrs.borrow_mut();
+                        addrs.retain(|(i, a, _)| !(*i == index && *a == addr));
+                        if msg_type == RTM_NEWADDR {
+                            addrs.push((index, addr, prefix));
+                        }
+                        if flags & NLM_F_ACK != 0 {
+                            replies.push(ack(0));
+                        }
+                    }
+                    None if flags & NLM_F_ACK != 0 => replies.push(ack(EINVAL as i32)),
+                    None => {}
                 }
             }
             _ => {
@@ -3730,13 +3945,22 @@ impl Vfs {
                 }
             }
         }
-        if let Some(Fd::Socket(s)) = self.fds.get_mut(&fd) {
-            s.netlink_queue.extend(replies);
+        if !replies.is_empty() {
+            // The kernel packs a whole dump (entries + NLMSG_DONE)
+            // into as few datagrams as the receive buffer allows;
+            // libmnl/ip iterate messages within one datagram and
+            // stop at NLMSG_DONE. Queueing one message per
+            // datagram left `ip` waiting for more after DONE in
+            // some paths, so pack the dump into a single datagram.
+            let packed: Vec<u8> = replies.concat();
+            if let Some(Fd::Socket(s)) = self.fds.get_mut(&fd) {
+                s.netlink_queue.push_back(packed);
+            }
         }
         Ok(data.len())
     }
 
-    fn rtm_link_msg(&self, seq: u32, index: i32, name: &str, up: bool, is_lo: bool) -> Vec<u8> {
+    fn rtm_link_msg(&self, seq: u32, port: u32, index: i32, name: &str, up: bool, is_lo: bool) -> Vec<u8> {
         let mut body = Vec::new();
         // ifinfomsg
         body.push(0u8); // AF_UNSPEC
@@ -3767,7 +3991,9 @@ impl Vfs {
             if is_lo { &[0, 0, 0, 0, 0, 0] } else { &[2, 0, 0, 0, 0, 1] },
         );
         attr(&mut body, 16, &[if up { 6 } else { 2 }]);
-        nlmsg(16, seq, &body) // RTM_NEWLINK
+        attr(&mut body, 6, b"noqueue\0"); // IFLA_QDISC
+        attr(&mut body, 23, &[0u8; 192]); // IFLA_STATS64 (24 u64 counters)
+        nlmsg(16, seq, port, &body) // RTM_NEWLINK
     }
 
     pub fn is_tty(&self, fd: i32) -> bool {
@@ -3797,13 +4023,13 @@ impl Vfs {
 }
 
 
-fn nlmsg(msg_type: u16, seq: u32, body: &[u8]) -> Vec<u8> {
+fn nlmsg(msg_type: u16, seq: u32, port: u32, body: &[u8]) -> Vec<u8> {
     let mut m = Vec::new();
     m.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
     m.extend_from_slice(&msg_type.to_le_bytes());
     m.extend_from_slice(&2u16.to_le_bytes()); // NLM_F_MULTI
     m.extend_from_slice(&seq.to_le_bytes());
-    m.extend_from_slice(&0u32.to_le_bytes());
+    m.extend_from_slice(&port.to_le_bytes());
     m.extend_from_slice(body);
     while m.len() % 4 != 0 {
         m.push(0);
@@ -3811,13 +4037,13 @@ fn nlmsg(msg_type: u16, seq: u32, body: &[u8]) -> Vec<u8> {
     m
 }
 
-fn nlmsg_done(seq: u32) -> Vec<u8> {
-    nlmsg(3, seq, &0i32.to_le_bytes()) // NLMSG_DONE
+fn nlmsg_done(seq: u32, port: u32) -> Vec<u8> {
+    nlmsg(3, seq, port, &0i32.to_le_bytes()) // NLMSG_DONE
 }
 
-fn rtm_addr_msg(seq: u32, index: u32, addr: [u8; 4], prefix: u8) -> Vec<u8> {
+fn rtm_addr_msg(seq: u32, port: u32, index: u32, addr: &[u8], prefix: u8) -> Vec<u8> {
     let mut body = Vec::new();
-    body.push(2u8); // AF_INET
+    body.push(if addr.len() == 16 { 10u8 } else { 2u8 });
     body.push(prefix);
     body.push(0); // flags
     body.push(0); // scope host/universe
@@ -3830,12 +4056,12 @@ fn rtm_addr_msg(seq: u32, index: u32, addr: [u8; 4], prefix: u8) -> Vec<u8> {
             body.push(0);
         }
     };
-    attr(&mut body, 1, &addr); // IFA_ADDRESS
-    attr(&mut body, 2, &addr); // IFA_LOCAL
-    nlmsg(20, seq, &body) // RTM_NEWADDR
+    attr(&mut body, 1, addr); // IFA_ADDRESS
+    attr(&mut body, 2, addr); // IFA_LOCAL
+    nlmsg(20, seq, port, &body) // RTM_NEWADDR
 }
 
-fn rtm_route_msg(seq: u32) -> Vec<u8> {
+fn rtm_route_msg(seq: u32, port: u32) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(2u8); // AF_INET
     body.push(0); // dst_len: default
@@ -3856,7 +4082,7 @@ fn rtm_route_msg(seq: u32) -> Vec<u8> {
     };
     attr(&mut body, 5, &[192, 168, 0, 1]); // RTA_GATEWAY
     attr(&mut body, 4, &2u32.to_le_bytes()); // RTA_OIF eth0
-    nlmsg(24, seq, &body) // RTM_NEWROUTE
+    nlmsg(24, seq, port, &body) // RTM_NEWROUTE
 }
 
 fn out_dirent_count(buf: &[u8]) -> usize {

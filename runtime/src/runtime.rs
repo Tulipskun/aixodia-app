@@ -8,6 +8,7 @@ use crate::cpu::{Cpu, Step};
 use crate::dbt::{Dbt, Exit as DbtExit, GuestMem, State as DbtState, Stats as DbtStats};
 use crate::elf::{build_stack, load_elf64, ElfError};
 use crate::memory::GuestMemory;
+use crate::native::{Exit as NativeExit, MemTable, NativeCache, NativeState};
 use crate::procfs::ProcInfo;
 use crate::syscall::{dispatch, SigState, SysOutcome, WOULD_BLOCK};
 use crate::tty::SIGCHLD;
@@ -76,6 +77,22 @@ const SIGFRAME_PSTATE: u64 = SIGFRAME_UC + 440;
 /// parent busy-polling (ppoll with a zero timeout, a spin on a pipe)
 /// must not starve the child it is waiting for.
 const SLICE_STEPS: usize = 100_000;
+
+/// Scheduler slice in guest instructions, overridable for
+/// measurement (AIXODIA_SLICE). Smaller slices cut wakeup latency
+/// between cooperatively scheduled processes; larger slices cut
+/// per-slice scheduler/segment overhead. Go builds (many threads
+/// and compile subprocesses) are the workload that cares.
+fn slice_steps() -> usize {
+    static SLICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SLICE.get_or_init(|| {
+        std::env::var("AIXODIA_SLICE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 1_000)
+            .unwrap_or(SLICE_STEPS)
+    })
+}
 /// Budget charged for one 1 ms host wait when every process is blocked
 /// (network data or a poll timeout still in flight). Bounds how long a
 /// single run() call sleeps: a 200k-step Android slice waits at most
@@ -162,6 +179,10 @@ pub struct Profile {
     pub dbt_segment_ns: u64,
     pub dbt_insns: u64,
     pub slices: u64,
+    pub blocked_slices: u64,
+    pub budget_slices: u64,
+    pub skipped_slices: u64,
+    pub host_sleep_n: u64,
 }
 
 thread_local! {
@@ -169,6 +190,7 @@ thread_local! {
         execve_n: 0, execve_ns: 0, clone_n: 0, clone_ns: 0,
         syscall_n: 0, syscall_ns: 0, dbt_segment_n: 0,
         dbt_segment_ns: 0, dbt_insns: 0, slices: 0,
+        blocked_slices: 0, budget_slices: 0, skipped_slices: 0, host_sleep_n: 0,
     }) };
 }
 
@@ -241,6 +263,66 @@ fn read_exec_file(host: &std::path::Path) -> Option<Rc<Vec<u8>>> {
     Some(data)
 }
 
+/// Native DBT (tier-2) gate: opt-in only until Android device
+/// W^X is verified. AIXODIA_NATIVE=1 enables; default OFF.
+fn native_enabled_by_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("AIXODIA_NATIVE").as_deref(), Ok("1") | Ok("true"))
+    })
+}
+
+fn native_hot_threshold() -> u32 {
+    static HOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *HOT.get_or_init(|| {
+        std::env::var("AIXODIA_NATIVE_HOT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
+
+/// Shared native code cache + hotness counts, thread-local like
+/// the tier-1 shared pool: blocks survive fork/exec (spawn reuse)
+/// and are adopted only after every source word validates
+/// against the current address space. `validated` records the
+/// (memory id, generation) a block was last validated for, so
+/// steady-state entry skips re-validation until mappings change.
+struct NativeShared {
+    cache: NativeCache,
+    hot: std::collections::HashMap<u64, u32>,
+    declined: std::collections::HashSet<u64>,
+    validated: std::collections::HashMap<u64, u64>,
+    pub segments: u64,
+    pub insns: u64,
+    pub misses: u64,
+    pub fallbacks: u64,
+}
+
+thread_local! {
+    static NATIVE: RefCell<Option<NativeShared>> = const { RefCell::new(None) };
+}
+
+fn native_invalidate(addr: u64, len: u64) {
+    if !native_enabled_by_env() {
+        return;
+    }
+    NATIVE.with(|n| {
+        if let Some(sh) = n.borrow_mut().as_mut() {
+            sh.cache.invalidate_range(addr, len);
+            sh.validated.retain(|&pc, _| pc < addr || pc >= addr.saturating_add(len));
+        }
+    });
+}
+
+/// (segments, insns, mem misses, fallbacks, compiled blocks)
+pub fn native_stats() -> (u64, u64, u64, u64, usize) {
+    NATIVE.with(|n| match &*n.borrow() {
+        Some(sh) => (sh.segments, sh.insns, sh.misses, sh.fallbacks, sh.cache.cached_blocks()),
+        None => (0, 0, 0, 0, 0),
+    })
+}
+
 fn dbt_enabled_by_env() -> bool {
     // AIXODIA_NO_DBT=1 (any value except 0/false) forces the pure
     // interpreter, for differential debugging and benchmarking.
@@ -288,6 +370,11 @@ pub struct Proc {
     /// fresh cache because its deep-copied memory diverges.
     dbt: Rc<RefCell<Dbt>>,
     dbt_enabled: bool,
+    /// Native DBT region table for this address space; cleared
+    /// whenever (mem id, generation) changes.
+    native_table: MemTable,
+    native_table_key: (u64, u64),
+    native_last_miss: Option<(u64, u64, bool)>,
     pub vfs: Vfs,
     pub sigs: SigState,
     pub pending_signals: VecDeque<i32>,
@@ -355,6 +442,9 @@ pub struct Proc {
     /// had 158k blocked slices in 45s (futex/wait4/nanosleep/
     /// epoll retries) against 6.5k budget slices; retrying every
     /// blocked thread every round starved the compile workers.
+    /// Capped at 4 ms: at the old 16 ms cap a futex wakeup sat
+    /// unread for up to 16 ms, which Go's note-based scheduler
+    /// pays on every goroutine handoff.
     blocked_streak: u32,
     blocked_until: Option<std::time::Instant>,
 }
@@ -386,6 +476,9 @@ impl Proc {
             mem: GuestMemory::new(),
             dbt: Rc::new(RefCell::new(Dbt::new())),
             dbt_enabled: dbt_enabled_by_env(),
+            native_table: MemTable::new(),
+            native_table_key: (0, 0),
+            native_last_miss: None,
             vfs: Vfs::new(rootfs),
             sigs: SigState::default(),
             pending_signals: VecDeque::new(),
@@ -775,6 +868,12 @@ impl Proc {
         {
             return -1; // EPERM
         }
+        // cgroup pids.max: clone fails EAGAIN at the limit.
+        if let Some(max) = self.vfs.ns.cgroup.limits.borrow().pids_max {
+            if self.known_pids.borrow().len() as u64 >= max {
+                return -11; // EAGAIN
+            }
+        }
         let is_thread = flags & CLONE_THREAD != 0;
         let mut child_cpu = self.cpu.clone();
         child_cpu.wx(0, 0, true);
@@ -905,6 +1004,9 @@ impl Proc {
                 Rc::new(RefCell::new(Dbt::new()))
             },
             dbt_enabled: self.dbt_enabled,
+            native_table: MemTable::new(),
+            native_table_key: (0, 0),
+            native_last_miss: None,
             vfs: child_vfs,
             sigs: child_sigs,
             pending_signals: VecDeque::new(),
@@ -1522,15 +1624,10 @@ impl Proc {
             return Sched::Return(-22); // EINVAL
         }
         let req = std::time::Duration::new(sec as u64, nsec as u32);
-        let _ = clockid;
         let dur = if abstime {
-            // Guest clock_gettime reports realtime for every clock
-            // id, so an absolute deadline is compared against
-            // realtime to stay consistent with what the guest read.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            req.saturating_sub(now)
+            // Absolute deadline on the named clock; guest
+            // clock_gettime reads the same host clocks.
+            req.saturating_sub(crate::syscall::host_clock_duration(clockid))
         } else {
             req
         };
@@ -1799,6 +1896,7 @@ impl Proc {
             cap_bnd: self.sigs.cap_bnd,
             cap_amb: self.sigs.cap_amb,
             no_new_privs: self.sigs.no_new_privs,
+            seccomp: self.sigs.seccomp_mode,
             ns_ids: self.vfs.ns.ids(self.vfs.kernel.borrow().mnt_ns),
             user_ns: Rc::clone(&self.vfs.ns.user),
             ns_state: Some(self.vfs.ns.clone()),
@@ -1872,6 +1970,28 @@ impl Proc {
         total
     }
 
+    /// Aggregated fallback histogram over the process tree:
+    /// (masked encoding, count), hottest first.
+    pub fn top_fallbacks(&self, n: usize) -> Vec<(u32, u64)> {
+        fn collect(
+            proc: &Proc,
+            acc: &mut std::collections::HashMap<u32, u64>,
+        ) {
+            for (k, c) in proc.dbt.borrow().top_fallbacks(usize::MAX) {
+                *acc.entry(k).or_insert(0) += c;
+            }
+            for child in &proc.children {
+                collect(child, acc);
+            }
+        }
+        let mut acc = std::collections::HashMap::new();
+        collect(self, &mut acc);
+        let mut v: Vec<(u32, u64)> = acc.into_iter().collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        v.truncate(n);
+        v
+    }
+
     /// Invalidate DBT blocks overlapping executable pages written
     /// outside translated code (syscall copy-ins, interpreter
     /// stores, signal frames, wait4 status, ...). GuestMemory
@@ -1883,6 +2003,7 @@ impl Proc {
             let mut dbt = self.dbt.borrow_mut();
             for page in pages {
                 dbt.invalidate_range(page, crate::memory::PAGE_SIZE);
+                native_invalidate(page, crate::memory::PAGE_SIZE);
             }
         }
     }
@@ -1892,6 +2013,280 @@ impl Proc {
     /// fault exits (charging `budget` exactly the instructions
     /// executed), or None when the budget ran out mid-computation.
     /// A Fallback exit runs exactly one interpreter step here.
+    /// Native tier-2 segment loop. Returns Some(outcome) when
+    /// native handled the slice (outcome None = budget spent),
+    /// or None to fall through to tier-1 from the current exact
+    /// cpu state (cold block, fallback instruction, unresolved
+    /// memory miss). Only runs behind AIXODIA_NATIVE=1.
+    fn try_native(&mut self, budget: &mut usize) -> Option<Option<Step>> {
+        if !native_enabled_by_env() || self.cpu.pc == SIGRETURN_MAGIC {
+            return None;
+        }
+        let mut exits = 0u32;
+        loop {
+            if *budget == 0 {
+                return Some(None);
+            }
+            let pc = self.cpu.pc;
+            if pc == SIGRETURN_MAGIC {
+                return None;
+            }
+            exits += 1;
+            if exits > 100_000 {
+                return None;
+            }
+            // Ensure a compiled, validated block at pc.
+            let ready = NATIVE.with(|n| {
+                let mut slot = n.borrow_mut();
+                let sh = slot.get_or_insert_with(|| NativeShared {
+                    cache: NativeCache::new(4 << 20).expect("native code cache mmap"),
+                    hot: Default::default(),
+                    declined: Default::default(),
+                    validated: Default::default(),
+                    segments: 0,
+                    insns: 0,
+                    misses: 0,
+                    fallbacks: 0,
+                });
+                if sh.declined.contains(&pc) {
+                    return false;
+                }
+                // Validate once per address space; SMC/mapping
+                // changes invalidate precisely via hooks, so a
+                // generation change alone does not revalidate.
+                let key = self.mem.id();
+                if let Some(start) = sh.cache.entry_block(pc) {
+                    if sh.validated.get(&start) == Some(&key) {
+                        return true;
+                    }
+                    let words = sh.cache.block_words(start).unwrap().to_vec();
+                    match self.mem.words_equal(start, &words) {
+                        Ok(true) => {
+                            sh.validated.insert(start, key);
+                            return true;
+                        }
+                        _ => {
+                            let len = (words.len() as u64) * 4;
+                            sh.cache.invalidate_range(start, len);
+                            sh.validated.remove(&start);
+                        }
+                    }
+                }
+                let count = sh.hot.entry(pc).or_insert(0);
+                *count += 1;
+                if *count < native_hot_threshold() {
+                    return false;
+                }
+                // Fetch a block: up to 64 insns, page boundary,
+                // stop after control flow / svc / brk.
+                let mut words = Vec::new();
+                let mut has_back_edge = false;
+                let mut cur = pc;
+                loop {
+                    if cur != pc && cur & 0xFFF == 0 {
+                        break;
+                    }
+                    match self.mem.read_u32(cur) {
+                        Ok(w) => words.push(w),
+                        Err(_) => break,
+                    }
+                    let w = *words.last().unwrap();
+                    // Conditional branch back into the block?
+                    let cond_off = if (w & 0xFF00_0010) == 0x5400_0000
+                        || (w & 0x7E00_0000) == 0x3400_0000
+                    {
+                        Some((((w >> 5) & 0x7FFFF) as i64) << 45 >> 43)
+                    } else if (w & 0x7E00_0000) == 0x3600_0000 {
+                        Some((((w >> 5) & 0x3FFF) as i64) << 50 >> 48)
+                    } else {
+                        None
+                    };
+                    if let Some(off) = cond_off {
+                        let target = (cur as i64 + off) as u64;
+                        if target >= pc && target <= cur {
+                            has_back_edge = true;
+                        }
+                    }
+                    cur += 4;
+                    // Superblock: conditional branches do not end
+                    // the block (fallthrough continues in native
+                    // code; taken targets inside the range are
+                    // native jumps). Only unconditional control
+                    // flow / svc / brk end it. Short basic blocks
+                    // averaged ~3 insns per native segment on the
+                    // spawn path, drowning in entry/exit overhead.
+                    let ctrl = (w & 0x7C00_0000) == 0x1400_0000 // b/bl
+                        || (w & 0xFE1F_FC1F) == 0xD61F_0000 // br
+                        || (w & 0xFE1F_FC1F) == 0xD63F_0000 // blr
+                        || (w & 0xFFFF_FC1F) == 0xD65F_0000 // ret
+                        || (w & 0xFFE0_001F) == 0xD400_0001 // svc
+                        || (w & 0xFFE0_001F) == 0xD420_0000; // brk
+                    if ctrl || words.len() >= 64 {
+                        break;
+                    }
+                }
+                if words.is_empty() {
+                    return false;
+                }
+                // Selectivity: straight-line short blocks lose to
+                // tier-1 (native entry/exit + table checks per
+                // segment); loops and long blocks win. Decline
+                // the rest permanently for this pc.
+                if !has_back_edge && words.len() < 24 {
+                    sh.declined.insert(pc);
+                    return false;
+                }
+                match sh.cache.compile_table(pc, &words) {
+                    Ok(()) => {
+                        sh.validated.insert(pc, key);
+                        true
+                    }
+                    Err(crate::native::Error::CacheFull) => {
+                        sh.cache.clear();
+                        sh.validated.clear();
+                        sh.cache.compile_table(pc, &words).is_ok()
+                    }
+                    Err(_) => {
+                        sh.declined.insert(pc);
+                        false
+                    }
+                }
+            });
+            if !ready {
+                return None;
+            }
+            let key = (self.mem.id(), self.mem.generation());
+            if self.native_table_key != key {
+                self.native_table.clear();
+                self.native_table_key = key;
+                self.native_last_miss = None;
+            }
+            let mut st = NativeState::new(pc, self.cpu.sp);
+            st.x = self.cpu.x;
+            st.set_nzcv(self.cpu.pstate.n, self.cpu.pstate.z, self.cpu.pstate.c, self.cpu.pstate.v);
+            let budget_before = *budget;
+            let block_len = NATIVE.with(|n| {
+                n.borrow()
+                    .as_ref()
+                    .and_then(|sh| {
+                        sh.cache
+                            .entry_block(pc)
+                            .and_then(|start| sh.cache.block_words(start).map(|w| w.len()))
+                    })
+                    .unwrap_or(1)
+            });
+            let exit = NATIVE.with(|n| {
+                let mut slot = n.borrow_mut();
+                let sh = slot.as_mut().unwrap();
+                sh.segments += 1;
+                sh.cache.run_table(&mut st, &mut self.native_table, budget_before as i64)
+            });
+            let Some(exit) = exit else {
+                return None;
+            };
+            // Budget accounting: back-edge charges are exact in
+            // budget_left; the final partial pass is estimated
+            // from the exit PC (slice scheduling only needs the
+            // right magnitude; back-edges bound total work).
+            let charged = (budget_before as i64 - st.budget_left).max(0) as usize;
+            let partial = match exit {
+                NativeExit::MemMiss { pc: mpc, .. } | NativeExit::Fallback { pc: mpc, .. } => {
+                    if mpc >= pc && mpc < pc + (block_len as u64) * 4 {
+                        ((mpc - pc) / 4) as usize
+                    } else {
+                        block_len
+                    }
+                }
+                NativeExit::Fault(_) => {
+                    if st.pc >= pc && st.pc < pc + (block_len as u64) * 4 {
+                        ((st.pc - pc) / 4) as usize
+                    } else {
+                        block_len
+                    }
+                }
+                NativeExit::Syscall(_) | NativeExit::Brk(_) => {
+                    if st.pc > pc && st.pc <= pc + (block_len as u64) * 4 {
+                        ((st.pc - pc) / 4) as usize
+                    } else {
+                        block_len
+                    }
+                }
+                NativeExit::Branch => block_len,
+                NativeExit::Budget => 0,
+            };
+            let consumed = (charged + partial).min(budget_before);
+            *budget -= consumed;
+            NATIVE.with(|n| {
+                if let Some(sh) = n.borrow_mut().as_mut() {
+                    sh.insns += consumed as u64;
+                }
+            });
+            self.cpu.x = st.x;
+            self.cpu.sp = st.sp;
+            self.cpu.pc = st.pc;
+            self.cpu.pstate.n = st.n();
+            self.cpu.pstate.z = st.z();
+            self.cpu.pstate.c = st.c();
+            self.cpu.pstate.v = st.v();
+            match exit {
+                NativeExit::Branch => {
+                    self.native_last_miss = None;
+                    if consumed == 0 {
+                        // Branch to self with no charge: charge 1
+                        // so the slice always terminates.
+                        if *budget == 0 {
+                            return Some(None);
+                        }
+                        *budget -= 1;
+                    }
+                    continue;
+                }
+                NativeExit::Budget => return Some(None),
+                NativeExit::Syscall(imm) => return Some(Some(Step::Syscall(imm))),
+                NativeExit::Brk(imm) => return Some(Some(Step::Brk(imm))),
+                NativeExit::Fault(addr) => {
+                    self.cpu.pc = st.pc + 4;
+                    return Some(Some(Step::Fault(crate::memory::MemError::Unmapped(addr))));
+                }
+                NativeExit::Fallback { pc: fpc, .. } => {
+                    NATIVE.with(|n| {
+                        if let Some(sh) = n.borrow_mut().as_mut() {
+                            sh.fallbacks += 1;
+                            if fpc == pc {
+                                // Block starts with an uncovered
+                                // insn: never compile it again.
+                                sh.declined.insert(pc);
+                            }
+                        }
+                    });
+                    return None;
+                }
+                NativeExit::MemMiss { pc: mpc, addr, write } => {
+                    NATIVE.with(|n| {
+                        if let Some(sh) = n.borrow_mut().as_mut() {
+                            sh.misses += 1;
+                        }
+                    });
+                    if self.native_last_miss == Some((mpc, addr, write)) {
+                        // Inserted already and still missing:
+                        // crossing backed end / zero tail. Tier-1
+                        // gives exact semantics for this insn.
+                        self.native_last_miss = None;
+                        return None;
+                    }
+                    match self.mem.region_info(addr) {
+                        Some((base, end, ptr, exec)) if !(write && exec) => {
+                            self.native_table.insert(addr, base, end, ptr, exec);
+                            self.native_last_miss = Some((mpc, addr, write));
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+
     fn step_dbt(&mut self, budget: &mut usize, recent: &mut [u64; 64], idx: &mut usize) -> Option<Step> {
         // Differential-debug bisect: AIXODIA_DBT_LIMIT=<insns>
         // disables translation after that many executed guest
@@ -1910,76 +2305,106 @@ impl Proc {
                 return Some(self.cpu.step(&mut self.mem));
             }
         }
-        let mut st = DbtState {
-            x: self.cpu.x,
-            sp: self.cpu.sp,
-            pc: self.cpu.pc,
-            n: self.cpu.pstate.n,
-            z: self.cpu.pstate.z,
-            c: self.cpu.pstate.c,
-            v: self.cpu.pstate.v,
-        };
-        let (exit, consumed) = {
-            let mut dbt = self.dbt.borrow_mut();
-            dbt.stop_pc = Some(SIGRETURN_MAGIC);
-            static VALIDATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *VALIDATE.get_or_init(|| std::env::var_os("AIXODIA_DBT_VALIDATE").is_some()) {
-                dbt.validate_on_entry = true;
-            }
-            // SIMD hook (dbt.rs `vregs` docs): hand the DBT the
-            // vector register file and opt into SIMD/FP
-            // translation before run_counted, so the very first
-            // translation already embeds real SIMD ops instead of
-            // Fallback ops that would stay cached. Copy back
-            // after dispatch; the interpreter fallback below then
-            // sees the updated vregs.
-            dbt.vregs = self.cpu.v;
-            dbt.simd_enabled = true;
-            let t0 = crate::dbt::profiling_enabled().then(std::time::Instant::now);
-            let out = dbt.run_counted(&mut st, &mut DbtMem(&mut self.mem), *budget);
-            self.cpu.v = dbt.vregs;
-            if let Some(t0) = t0 {
-                let ns = t0.elapsed().as_nanos() as u64;
-                let insns = out.1 as u64;
-                profile_add(|p| {
-                    p.dbt_segment_n += 1;
-                    p.dbt_segment_ns += ns;
-                    p.dbt_insns += insns;
-                });
-            }
-            out
-        };
-        *budget -= consumed;
-        self.cpu.x = st.x;
-        self.cpu.sp = st.sp;
-        self.cpu.pc = st.pc;
-        self.cpu.pstate.n = st.n;
-        self.cpu.pstate.z = st.z;
-        self.cpu.pstate.c = st.c;
-        self.cpu.pstate.v = st.v;
-        recent[*idx & 63] = st.pc;
-        *idx += 1;
-        match exit {
-            DbtExit::Budget => None,
-            // Sigreturn magic: loop head restores the frame.
-            DbtExit::StopPc => Some(Step::Continue),
-            DbtExit::Syscall(imm) => Some(Step::Syscall(imm)),
-            DbtExit::Brk(imm) => Some(Step::Brk(imm)),
-            DbtExit::Fault(addr) => {
-                // Interpreter loads fault with pc already advanced;
-                // match that so fault reports read the same.
-                self.cpu.pc = st.pc + 4;
-                Some(Step::Fault(crate::memory::MemError::Unmapped(addr)))
-            }
-            DbtExit::FetchFault(addr) => {
-                Some(Step::Fault(crate::memory::MemError::Unmapped(addr)))
-            }
-            DbtExit::Fallback { .. } => {
-                if *budget == 0 {
-                    return None;
+        if let Some(outcome) = self.try_native(budget) {
+            recent[*idx & 63] = self.cpu.pc;
+            *idx += 1;
+            return outcome;
+        }
+        if *budget == 0 {
+            return None;
+        }
+        // Fallback exits (atomics/exclusives and other forms the
+        // translator does not cover yet -- Go's runtime hits
+        // LDAR/STLR/LDXR/STXR constantly, ~1% of its instructions)
+        // used to return to the scheduler loop, which re-drained
+        // signals/timers/code-writes and re-copied the vector
+        // register file for every single one: 1.39M DBT segments
+        // for 30k syscalls in a go-build profile. Instead the
+        // interpreter step runs here and translation resumes in
+        // the same segment; budget still bounds the total, and
+        // signal delivery latency is unchanged (a segment already
+        // runs up to a full slice without checking).
+        loop {
+            let mut st = DbtState {
+                x: self.cpu.x,
+                sp: self.cpu.sp,
+                pc: self.cpu.pc,
+                n: self.cpu.pstate.n,
+                z: self.cpu.pstate.z,
+                c: self.cpu.pstate.c,
+                v: self.cpu.pstate.v,
+            };
+            let (exit, consumed) = {
+                let mut dbt = self.dbt.borrow_mut();
+                dbt.stop_pc = Some(SIGRETURN_MAGIC);
+                static VALIDATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *VALIDATE.get_or_init(|| std::env::var_os("AIXODIA_DBT_VALIDATE").is_some()) {
+                    dbt.validate_on_entry = true;
                 }
-                *budget -= 1;
-                Some(self.cpu.step(&mut self.mem))
+                // SIMD hook (dbt.rs `vregs` docs): hand the DBT the
+                // vector register file and opt into SIMD/FP
+                // translation before run_counted, so the very first
+                // translation already embeds real SIMD ops instead of
+                // Fallback ops that would stay cached. Copy back
+                // after dispatch; the interpreter fallback below then
+                // sees the updated vregs.
+                dbt.vregs = self.cpu.v;
+                dbt.simd_enabled = true;
+                let t0 = crate::dbt::profiling_enabled().then(std::time::Instant::now);
+                let out = dbt.run_counted(&mut st, &mut DbtMem(&mut self.mem), *budget);
+                self.cpu.v = dbt.vregs;
+                if let Some(t0) = t0 {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    let insns = out.1 as u64;
+                    profile_add(|p| {
+                        p.dbt_segment_n += 1;
+                        p.dbt_segment_ns += ns;
+                        p.dbt_insns += insns;
+                    });
+                }
+                out
+            };
+            *budget -= consumed;
+            self.cpu.x = st.x;
+            self.cpu.sp = st.sp;
+            self.cpu.pc = st.pc;
+            self.cpu.pstate.n = st.n;
+            self.cpu.pstate.z = st.z;
+            self.cpu.pstate.c = st.c;
+            self.cpu.pstate.v = st.v;
+            recent[*idx & 63] = st.pc;
+            *idx += 1;
+            match exit {
+                DbtExit::Budget => return None,
+                // Sigreturn magic: loop head restores the frame.
+                DbtExit::StopPc => return Some(Step::Continue),
+                DbtExit::Syscall(imm) => return Some(Step::Syscall(imm)),
+                DbtExit::Brk(imm) => return Some(Step::Brk(imm)),
+                DbtExit::Fault(addr) => {
+                    // Interpreter loads fault with pc already advanced;
+                    // match that so fault reports read the same.
+                    self.cpu.pc = st.pc + 4;
+                    return Some(Step::Fault(crate::memory::MemError::Unmapped(addr)));
+                }
+                DbtExit::FetchFault(addr) => {
+                    return Some(Step::Fault(crate::memory::MemError::Unmapped(addr)));
+                }
+                DbtExit::Fallback { .. } => {
+                    if *budget == 0 {
+                        return None;
+                    }
+                    *budget -= 1;
+                    match self.cpu.step(&mut self.mem) {
+                        Step::Continue if *budget > 0 && self.cpu.pc != SIGRETURN_MAGIC => {
+                            // The interpreter step may have written
+                            // executable pages (SMC); invalidate
+                            // before translated code runs again.
+                            self.drain_code_writes();
+                            continue;
+                        }
+                        other => return Some(other),
+                    }
+                }
             }
         }
     }
@@ -2030,6 +2455,11 @@ impl Proc {
                 return Slice::Blocked;
             }
             self.drain_code_writes();
+            // SysV shm: another process may have written the
+            // shared file while this one was descheduled.
+            if !self.sigs.shm_attachments.is_empty() {
+                self.mem.sync_shared();
+            }
             let cur_pc = self.cpu.pc;
             recent[idx & 63] = cur_pc;
             idx += 1;
@@ -2076,6 +2506,50 @@ impl Proc {
                         }
                         self.cpu.pc = cur_pc;
                         return Slice::Blocked;
+                    }
+                    // seccomp gate for runtime-handled syscalls
+                    // (clone/execve/wait4/kill/... bypass dispatch).
+                    // Dispatch-handled numbers are checked again in
+                    // dispatch() — evaluating twice is harmless.
+                    if self.sigs.seccomp_mode != 0
+                        && !matches!(nr, 277)
+                    {
+                        let action = if self.sigs.seccomp_mode == 1 {
+                            crate::seccomp::strict_action(nr)
+                        } else {
+                            crate::seccomp::evaluate(
+                                &self.sigs.seccomp_filters,
+                                nr,
+                                cur_pc,
+                                [
+                                    self.cpu.rx(0),
+                                    self.cpu.rx(1),
+                                    self.cpu.rx(2),
+                                    self.cpu.rx(3),
+                                    self.cpu.rx(4),
+                                    self.cpu.rx(5),
+                                ],
+                            )
+                        };
+                        use crate::seccomp::SeccompAction;
+                        match action {
+                            SeccompAction::Allow => {}
+                            SeccompAction::Errno(e) => {
+                                self.cpu.wx(0, (-(e as i64)) as u64, true);
+                                continue;
+                            }
+                            SeccompAction::Trap => {
+                                self.cpu.wx(0, (-38i64) as u64, true);
+                                self.pending_signals.push_back(31);
+                                continue;
+                            }
+                            SeccompAction::KillThread
+                            | SeccompAction::KillProcess => {
+                                self.mem.flush_all_shared();
+                                self.wait_status = Some(31);
+                                return Slice::Done(RunResult::Exited(128 + 31));
+                            }
+                        }
                     }
                     match nr {
                         SYS_RT_SIGRETURN => {
@@ -2319,6 +2793,7 @@ impl Proc {
                                 215 | 226 => {
                                     // munmap / mprotect
                                     self.dbt.borrow_mut().invalidate_range(a0, a1);
+                                    native_invalidate(a0, a1);
                                 }
                                 222 => {
                                     // mmap: result address, length a1
@@ -2327,6 +2802,7 @@ impl Proc {
                                             self.dbt
                                                 .borrow_mut()
                                                 .invalidate_range(addr as u64, a1);
+                                            native_invalidate(addr as u64, a1);
                                         }
                                     }
                                 }
@@ -2337,15 +2813,18 @@ impl Proc {
                                     // code before.
                                     let mut dbt = self.dbt.borrow_mut();
                                     dbt.invalidate_range(a0, a1);
+                                    native_invalidate(a0, a1);
                                     if let SysOutcome::Continue(addr) = res {
                                         if addr > 0 {
                                             dbt.invalidate_range(addr as u64, a2);
+                                            native_invalidate(addr as u64, a2);
                                         }
                                     }
                                 }
                                 214 => {
                                     // brk: heap growth over old pages
                                     self.dbt.borrow_mut().invalidate_range(a0, 4096);
+                                    native_invalidate(a0, 4096);
                                 }
                                 _ => {}
                             }
@@ -2379,6 +2858,13 @@ impl Proc {
                                     // give up.
                                     return Slice::Budget;
                                 }
+                            } else if let SysOutcome::Kill(sig) = res {
+                                self.mem.flush_all_shared();
+                                self.wait_status = Some(sig);
+                                return Slice::Done(RunResult::Exited(128 + sig));
+                            } else if let SysOutcome::Trap = res {
+                                self.cpu.wx(0, (-38i64) as u64, true);
+                                self.pending_signals.push_back(31);
                             } else if let SysOutcome::Exit(code) = res {
                                 // Process exit unmaps everything:
                                 // MAP_SHARED file writes (apt's
@@ -2499,11 +2985,11 @@ impl Proc {
             if child.is_thread {
                 self.vfs.move_thread_state_to(&mut child.vfs);
             }
-            let mut slice = (*budget).min(SLICE_STEPS);
+            let mut slice = (*budget).min(slice_steps());
             // Small budgets (Android slices, unit tests) must
             // retry immediately: backoff would burn the whole
             // budget on host waits before input is rechecked.
-            let skipped = *budget > SLICE_STEPS
+            let skipped = *budget > slice_steps()
                 && child
                 .blocked_until
                 .is_some_and(|t| std::time::Instant::now() < t)
@@ -2514,7 +3000,7 @@ impl Proc {
             } else {
                 child.step_self(&mut slice)
             };
-            *budget -= (*budget).min(SLICE_STEPS) - slice;
+            *budget -= (*budget).min(slice_steps()) - slice;
             self.vfs.tty = child.vfs.tty.clone();
             self.vfs
                 .pending_signals
@@ -2577,6 +3063,7 @@ impl Proc {
                     progress = true;
                 }
                 Slice::Budget => {
+                    profile_add(|p| p.budget_slices += 1);
                     progress = true;
                     child.blocked_streak = 0;
                     child.blocked_until = None;
@@ -2586,9 +3073,13 @@ impl Proc {
                 // scheduler spin millions of ppoll retries a minute
                 // while apt's http method waited for the network.
                 Slice::Blocked => {
+                    profile_add(|p| {
+                        p.blocked_slices += 1;
+                        if skipped { p.skipped_slices += 1; }
+                    });
                     if !skipped {
                         child.blocked_streak =
-                            (child.blocked_streak + 1).min(16);
+                            (child.blocked_streak + 1).min(4);
                         child.blocked_until = Some(
                             std::time::Instant::now()
                                 + std::time::Duration::from_millis(
@@ -2633,8 +3124,8 @@ impl Proc {
             if budget == 0 {
                 return RunResult::StepLimit;
             }
-            let mut slice = budget.min(SLICE_STEPS);
-            let skipped = budget > SLICE_STEPS
+            let mut slice = budget.min(slice_steps());
+            let skipped = budget > slice_steps()
                 && self
                 .blocked_until
                 .is_some_and(|t| std::time::Instant::now() < t)
@@ -2662,16 +3153,21 @@ impl Proc {
                     self.cpu.rx(3)
                 );
             }
-            budget -= budget.min(SLICE_STEPS) - slice;
+            budget -= budget.min(slice_steps()) - slice;
             match outcome {
                 Slice::Done(r) => return r,
                 Slice::Budget => {
+                    profile_add(|p| p.budget_slices += 1);
                     self.blocked_streak = 0;
                     self.blocked_until = None;
                 }
                 Slice::Blocked => {
+                    profile_add(|p| {
+                        p.blocked_slices += 1;
+                        if skipped { p.skipped_slices += 1; }
+                    });
                     if !skipped {
-                        self.blocked_streak = (self.blocked_streak + 1).min(16);
+                        self.blocked_streak = (self.blocked_streak + 1).min(4);
                         self.blocked_until = Some(
                             std::time::Instant::now()
                                 + std::time::Duration::from_millis(
@@ -2695,6 +3191,7 @@ impl Proc {
                     return RunResult::StepLimit;
                 }
                 budget -= BLOCKED_WAIT_CHARGE;
+                profile_add(|p| p.host_sleep_n += 1);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }

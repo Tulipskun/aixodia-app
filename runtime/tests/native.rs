@@ -539,3 +539,202 @@ fn bench_memcpy_loop() {
     ];
     bench_program("memcpy-loop", &words, u64::from(words_count) * 4, 0x40_0000);
 }
+
+#[test]
+fn table_mode_regions_miss_insert_and_exec_store() {
+    if !supported() {
+        return;
+    }
+    use native::MemTable;
+    // Two far-apart backed regions, like a real process layout.
+    let code_base: u64 = 0x5555_5540_0000;
+    let data_base: u64 = 0x70_0000_0000;
+    let mut data = vec![0u8; 0x1000];
+    for i in 0..16u64 {
+        data[(i * 8) as usize..(i * 8 + 8) as usize]
+            .copy_from_slice(&(i + 1).to_le_bytes());
+    }
+    // x0=sum, x1=ptr, x2=count; loop: ldr x3,[x1],#8; add x0,x0,x3;
+    // subs x2,x2,#1; b.ne loop; str x0,[x1] (past the 16 words); svc
+    let words = [
+        movz(0, 0),
+        movz(1, (data_base & 0xFFFF) as u16),
+        movk(1, ((data_base >> 16) & 0xFFFF) as u16, 16),
+        movk(1, ((data_base >> 32) & 0xFFFF) as u16, 32),
+        movz(2, 16),
+        0xF840_8423, // ldr x3, [x1], #8
+        add_reg(0, 0, 3),
+        subs_imm(2, 2, 1),
+        b_ne(-12),
+        0xF900_0020, // str x0, [x1]
+        SVC0,
+    ];
+    let mut cache = NativeCache::new(1 << 20).unwrap();
+    cache.compile_table(code_base, &words).unwrap();
+    let mut table = MemTable::new();
+    let mut st = NativeState::new(code_base, data_base + 0x800);
+    // First run misses on the data region; insert and re-enter.
+    let mut misses = 0;
+    let exit = loop {
+        match cache.run_table(&mut st, &mut table, 1_000_000).unwrap() {
+            NExit::MemMiss { addr, write, .. } => {
+                misses += 1;
+                assert!(!write);
+                assert!((data_base..data_base + 0x1000).contains(&addr));
+                table.insert(addr, data_base, data_base + 0x1000, data.as_ptr() as usize, false);
+                assert!(misses <= 4, "miss loop");
+            }
+            e => break e,
+        }
+    };
+    assert_eq!(exit, NExit::Syscall(0));
+    assert_eq!(st.x[0], 136); // 1+..+16
+    assert_eq!(u64::from_le_bytes(data[128..136].try_into().unwrap()), 136);
+
+    // Store to an exec region misses with write=true, uncommitted.
+    let words2 = [movz(0, 7), 0xF900_0020, SVC0]; // str x0,[x1]
+    cache.compile_table(code_base + 0x1000, &words2).unwrap();
+    let mut st2 = NativeState::new(code_base + 0x1000, data_base + 0x800);
+    st2.x[1] = data_base;
+    table.insert(data_base, data_base, data_base + 0x1000, data.as_ptr() as usize, true);
+    match cache.run_table(&mut st2, &mut table, 1000).unwrap() {
+        NExit::MemMiss { write, addr, .. } => {
+            assert!(write);
+            assert_eq!(addr, data_base);
+        }
+        e => panic!("expected exec-store MemMiss, got {e:?}"),
+    }
+    assert_eq!(u64::from_le_bytes(data[0..8].try_into().unwrap()), 1);
+}
+
+// ------------------------------------------------------------------
+// aarch64 emitter: encoding vectors + decline rule. These run on
+// any host (the emitter is pure byte generation); executing the
+// generated code needs an aarch64 device.
+// ------------------------------------------------------------------
+
+#[test]
+fn arm64_encoding_vectors() {
+    use native::arm64_enc as e;
+    // Required known encodings.
+    assert_eq!(e::add_imm(true, 0, 0, 1, false), 0x9100_0400); // add x0, x0, #1
+    assert_eq!(e::sub_imm(true, 0, 0, 1, false), 0xD100_0400); // sub x0, x0, #1
+    assert_eq!(e::movz(true, 0, 42, 0), 0xD280_0540); // movz x0, #42
+    assert_eq!(e::ret(30), 0xD65F_03C0); // ret
+    assert_eq!(e::svc(0), 0xD400_0001); // svc #0
+    assert_eq!(e::ldr_x(0, 1, 0), 0xF940_0020); // ldr x0, [x1]
+    assert_eq!(e::str_x(0, 1, 0), 0xF900_0020); // str x0, [x1]
+    assert_eq!(e::b(0), 0x1400_0000); // b .
+    assert_eq!(e::cbz(true, 0, 0), 0xB400_0000); // cbz x0, .
+    assert_eq!(e::cmp_imm(true, 0, 0, false), 0xF100_001F); // cmp x0, #0
+    assert_eq!(e::ldp_post(29, 30, 31, 2), 0xA8C1_7BFD); // ldp x29, x30, [sp], #16
+    assert_eq!(e::stp_pre(29, 30, 31, -2), 0xA9BF_7BFD); // stp x29, x30, [sp, #-16]!
+    // Cross-checked against clang's aarch64 assembler.
+    assert_eq!(e::adds_imm(true, 0, 0, 1, false), 0xB100_0400); // adds x0, x0, #1
+    assert_eq!(e::cmp_imm(true, 16, 1, true), 0xF140_061F); // cmp x16, #0x1000
+    assert_eq!(e::mov_reg(true, 16, 5), 0xAA05_03F0); // mov x16, x5
+    assert_eq!(e::mov_reg(false, 16, 5), 0x2A05_03F0); // mov w16, w5
+    assert_eq!(e::mrs_nzcv(16), 0xD53B_4210);
+    assert_eq!(e::msr_nzcv(16), 0xD51B_4210);
+    assert_eq!(e::tbz(26, 63, 8), 0xB6F8_005A); // tbz x26, #63, .+8
+    assert_eq!(e::cbnz(true, 26, 8), 0xB500_005A); // cbnz x26, .+8
+    assert_eq!(e::b_cond(9, 8), 0x5400_0049); // b.ls .+8
+    assert_eq!(e::b_cond(1, 8), 0x5400_0041); // b.ne .+8
+    assert_eq!(e::stp_off(19, 20, 31, 4), 0xA902_53F3); // stp x19, x20, [sp, #32]
+    assert_eq!(e::ldp_off(29, 30, 31, 14), 0xA947_7BFD); // ldp x29, x30, [sp, #112]
+    assert_eq!(e::addsub_reg(true, false, false, 0, 1, 2, 0, 5), 0x8B02_1420); // add x0,x1,x2,lsl#5
+    assert_eq!(e::logic_reg(true, 0, true, 0, 1, 2, 0, 0), 0x8A22_0020); // bic x0, x1, x2
+    assert_eq!(e::logic_imm(true, 0, 0, 1, 1, 0, 7), 0x9240_1C20); // and x0, x1, #0xff
+    assert_eq!(e::movn(true, 0, 0x1234, 1), 0x92A2_4680); // movn x0, #0x1234, lsl #16
+    assert_eq!(e::movk(false, 0, 0x1234, 1), 0x72A2_4680); // movk w0, #0x1234, lsl #16
+}
+
+#[test]
+fn arm64_decline_reserved_registers() {
+    use native::compile_arm64::compile_words;
+    use native::Error;
+    // add x16, x0, #1 (rd reserved); add x0, x26, #1 (rn);
+    // add x0, x0, x28 (rm); ldr x0, [x27]; cbz x17, .;
+    // madd x0, x0, x0, x16 (ra); stp x0, x26, [sp]
+    for w in [
+        0x9100_0010u32, 0x9100_0340, 0x8B1C_0000, 0xF940_0360, 0xB400_0011,
+        0x9B00_4000, 0xA900_6BE0,
+    ] {
+        assert_eq!(
+            compile_words(BASE, &[w, SVC0], SIZE),
+            Err(Error::Declined),
+            "word {w:08x} must decline"
+        );
+    }
+    // Guest x18 (platform, memory-backed), x19-x25, x29, x30, sp
+    // are all fine: add x18, x18, #1; add x29, x30, x25;
+    // add sp, sp, #16; svc
+    let ok = [0x9100_0652u32, 0x8B19_03DD, 0x9100_43FF, SVC0];
+    assert!(compile_words(BASE, &ok, SIZE).is_ok());
+    // ccmp immediate field is not a register: ccmp x0, #16, #0, eq
+    // must not decline even though imm5 == 16.
+    assert!(compile_words(BASE, &[0xFA50_0800, SVC0], SIZE).is_ok());
+}
+
+#[test]
+fn arm64_compile_loop_structure() {
+    use native::compile_arm64::compile_words;
+    // loop: add x0, x0, x1; subs x1, x1, #1; b.ne loop; svc
+    let words = [add_reg(0, 0, 1), subs_imm(1, 1, 1), b_ne(-8), SVC0];
+    let code = compile_words(BASE, &words, SIZE).unwrap();
+    assert_eq!(code.len() % 4, 0);
+    let ws: Vec<u32> = code
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Entry: sub sp, sp, #128; ... msr nzcv present; exit stubs
+    // contain mrs nzcv and ret; guest add/subs re-encoded 1:1.
+    assert_eq!(ws[0], 0xD102_03FF);
+    assert!(ws.contains(&0xD51B_4210), "msr nzcv, x16 in entry");
+    assert!(ws.contains(&0xD53B_4210), "mrs x16, nzcv in stubs");
+    assert!(ws.contains(&0xD65F_03C0), "ret in stubs");
+    assert!(ws.contains(&add_reg(0, 0, 1)), "guest add 1:1");
+    assert!(ws.contains(&subs_imm(1, 1, 1)), "guest subs 1:1");
+    // Budget charge is flag-free sub x26, x26, #3 (body length).
+    assert!(ws.contains(&0xD100_0F5A), "sub x26, x26, #3");
+    // Memory block compiles and contains the bounds-check cmp
+    // against arena_len - 8 (SIZE - 8 = 0xFFF8, materialised).
+    let mem = [0xF940_0100u32, SVC0]; // ldr x0, [x8]
+    let code = compile_words(BASE, &mem, SIZE).unwrap();
+    let ws: Vec<u32> = code
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(ws.contains(&0xD53B_4211), "mrs x17, nzcv around bounds check");
+    assert!(ws.contains(&0xD51B_4211), "msr nzcv, x17 restore");
+}
+
+#[test]
+fn table_mode_byte_store_from_pinned_rsi() {
+    if !supported() {
+        return;
+    }
+    use native::MemTable;
+    // x1 is hottest -> pinned in host rsi; strb w1 must encode
+    // sil (REX prefix), not ah. Regression: ld.so symbol lookup
+    // corruption under AIXODIA_NATIVE=1.
+    let code_base: u64 = 0x5555_5540_0000;
+    let data_base: u64 = 0x70_0000_0000;
+    let mut data = vec![0u8; 0x1000];
+    let words = [
+        movz(1, 0x41),
+        add_imm(1, 1, 0),
+        add_imm(1, 1, 0),
+        add_imm(1, 1, 0),
+        0x3900_0041, // strb w1, [x2]
+        SVC0,
+    ];
+    let mut cache = NativeCache::new(1 << 20).unwrap();
+    cache.compile_table(code_base, &words).unwrap();
+    let mut table = MemTable::new();
+    table.insert(data_base, data_base, data_base + 0x1000, data.as_ptr() as usize, false);
+    let mut st = NativeState::new(code_base, data_base + 0x800);
+    st.x[2] = data_base;
+    assert_eq!(cache.run_table(&mut st, &mut table, 1000).unwrap(), NExit::Syscall(0));
+    assert_eq!(data[0], 0x41);
+}

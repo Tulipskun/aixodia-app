@@ -482,6 +482,9 @@ pub struct NetNs {
     pub id: u64,
     pub initial: bool,
     pub lo_up: Cell<bool>,
+    pub eth_up: Cell<bool>,
+    /// Addresses added with RTM_NEWADDR: (ifindex, addr bytes, prefixlen).
+    pub addrs: std::cell::RefCell<Vec<(u32, Vec<u8>, u8)>>,
     next_port: Cell<u16>,
     tcp: std::cell::RefCell<BTreeMap<String, Rc<TcpEndpoint>>>,
     udp: std::cell::RefCell<BTreeMap<String, Rc<UdpEndpoint>>>,
@@ -507,6 +510,8 @@ impl NetNs {
             id: 4026531992,
             initial: true,
             lo_up: Cell::new(true),
+            eth_up: Cell::new(true),
+            addrs: Default::default(),
             next_port: Cell::new(32768),
             tcp: Default::default(),
             udp: Default::default(),
@@ -517,6 +522,8 @@ impl NetNs {
             id: next_ns_id(),
             initial: false,
             lo_up: Cell::new(false),
+            eth_up: Cell::new(false),
+            addrs: Default::default(),
             next_port: Cell::new(32768),
             tcp: Default::default(),
             udp: Default::default(),
@@ -649,29 +656,87 @@ impl UtsNs {
     }
 }
 
-#[derive(Debug)]
-pub struct IpcNs {
-    pub id: u64,
+/// SysV IPC objects living in one IPC namespace. Shm segments
+/// are host temp files so MAP_SHARED write-back (memory.rs) is
+/// the sharing mechanism; sem/msg state is in-memory here.
+pub struct ShmSeg {
+    pub key: i32,
+    pub size: usize,
+    pub path: std::path::PathBuf,
+    pub mode: u32,
+    pub nattch: usize,
+    pub marked_rm: bool,
+    pub cpid: i32,
+    pub lpid: i32,
 }
-impl IpcNs {
-    pub fn initial() -> Rc<IpcNs> {
-        Rc::new(IpcNs { id: 4026531839 })
-    }
-    pub fn new_isolated() -> Rc<IpcNs> {
-        Rc::new(IpcNs { id: next_ns_id() })
+pub struct SemSet {
+    pub key: i32,
+    pub values: Vec<i32>,
+    pub mode: u32,
+}
+pub struct MsgQueue {
+    pub key: i32,
+    pub mode: u32,
+    pub messages: std::collections::VecDeque<(i64, Vec<u8>)>,
+}
+#[derive(Default)]
+pub struct IpcState {
+    pub shm: std::collections::BTreeMap<i32, ShmSeg>,
+    pub sem: std::collections::BTreeMap<i32, SemSet>,
+    pub msg: std::collections::BTreeMap<i32, MsgQueue>,
+    pub next_id: i32,
+}
+impl IpcState {
+    pub fn alloc_id(&mut self) -> i32 {
+        self.next_id += 1;
+        self.next_id
     }
 }
 
-#[derive(Debug)]
+pub struct IpcNs {
+    pub id: u64,
+    pub state: std::cell::RefCell<IpcState>,
+}
+impl std::fmt::Debug for IpcNs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IpcNs({})", self.id)
+    }
+}
+impl IpcNs {
+    pub fn initial() -> Rc<IpcNs> {
+        Rc::new(IpcNs { id: 4026531839, state: Default::default() })
+    }
+    pub fn new_isolated() -> Rc<IpcNs> {
+        Rc::new(IpcNs { id: next_ns_id(), state: Default::default() })
+    }
+}
+
+/// Root-cgroup limits for this cgroup namespace. pids.max is
+/// enforced at clone; memory.max is enforced approximately at
+/// mmap/brk against mapped guest bytes; cpu.max is recorded
+/// (no CPU-time enforcement in a cooperative scheduler).
+#[derive(Clone, Default)]
+pub struct CgroupLimits {
+    pub pids_max: Option<u64>,
+    pub memory_max: Option<u64>,
+    pub cpu_max: String,
+    pub subtree_control: String,
+}
 pub struct CgroupNs {
     pub id: u64,
+    pub limits: std::cell::RefCell<CgroupLimits>,
+}
+impl std::fmt::Debug for CgroupNs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CgroupNs({})", self.id)
+    }
 }
 impl CgroupNs {
     pub fn initial() -> Rc<CgroupNs> {
-        Rc::new(CgroupNs { id: 4026531835 })
+        Rc::new(CgroupNs { id: 4026531835, limits: Default::default() })
     }
     pub fn new_isolated() -> Rc<CgroupNs> {
-        Rc::new(CgroupNs { id: next_ns_id() })
+        Rc::new(CgroupNs { id: next_ns_id(), limits: Default::default() })
     }
 }
 

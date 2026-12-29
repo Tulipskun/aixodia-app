@@ -67,6 +67,9 @@ fn main() {
             eprintln!("[dump] mem {base:#x} hash {hash:#x}");
         }
     }
+    if std::env::var_os("AIXODIA_NATIVE_STATS").is_some() {
+        eprintln!("[native] (segments,insns,misses,fallbacks,blocks)={:?}", aixodia_runtime::runtime::native_stats());
+    }
     if std::env::var_os("AIXODIA_DBT_STATS").is_some() {
         eprintln!("[dbt] {:?}", rt.dbt_stats());
     }
@@ -80,6 +83,14 @@ fn main() {
         eprintln!(
             "[profile] top syscalls (nr,count,ns): {:?}",
             aixodia_runtime::runtime::syscall_profile_top(10)
+        );
+        eprintln!(
+            "[profile] top fallbacks (masked_encoding,count): {:?}",
+            rt.proc
+                .top_fallbacks(10)
+                .iter()
+                .map(|(k, c)| (format!("{k:#010x}"), c))
+                .collect::<Vec<_>>()
         );
     }
     if let RunResult::Exited(code) = res {
