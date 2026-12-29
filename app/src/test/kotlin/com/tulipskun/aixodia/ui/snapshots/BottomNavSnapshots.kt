@@ -16,8 +16,8 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * The bottom bar with each tab selected: the highlight is the selected
- * item's whole rectangle, not a pill around the icon.
+ * The bottom bar with each tab selected: selection is the top line indicator over the
+ * selected tab, not a filled highlight.
  */
 class BottomNavSnapshots {
     @get:Rule

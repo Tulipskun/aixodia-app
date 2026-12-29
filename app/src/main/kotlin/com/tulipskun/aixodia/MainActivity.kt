@@ -9,19 +9,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,7 +39,8 @@ import com.tulipskun.aixodia.ui.files.FilesScreen
 import com.tulipskun.aixodia.ui.nav.BottomNavBar
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
-import com.tulipskun.aixodia.ui.nav.tabSlideDirection
+import com.tulipskun.aixodia.ui.nav.tabForPosition
+import com.tulipskun.aixodia.ui.nav.tabIndex
 import com.tulipskun.aixodia.ui.screen.ScreenHost
 import com.tulipskun.aixodia.ui.settings.SettingsScreen
 import com.tulipskun.aixodia.ui.terminal.TerminalHost
@@ -96,6 +97,32 @@ class MainActivity : ComponentActivity() {
                     // keyboard — registers its own handler, and because it is
                     // composed below this one it is asked first.
                     val nav = rememberSaveable(saver = Nav.Saver) { Nav() }
+                    // The two tabs are pages: swipe the content or tap the
+                    // bar, both move the same pager, and the bar's top line
+                    // indicator follows its fractional position.
+                    val pagerState = rememberPagerState(
+                        initialPage = nav.current.tabIndex() ?: 0,
+                        pageCount = { 2 },
+                    )
+                    LaunchedEffect(nav.current) {
+                        val index = nav.current.tabIndex()
+                        if (index != null && index != pagerState.currentPage &&
+                            !pagerState.isScrollInProgress
+                        ) {
+                            pagerState.animateScrollToPage(index)
+                        }
+                    }
+                    LaunchedEffect(pagerState) {
+                        snapshotFlow { pagerState.isScrollInProgress to pagerState.currentPage }
+                            .collect { (scrolling, page) ->
+                                if (!scrolling) {
+                                    val place = tabForPosition(page.toFloat())
+                                    if (nav.current.tabIndex() != null && nav.current != place) {
+                                        nav.selectTab(place)
+                                    }
+                                }
+                            }
+                    }
                     BackHandler(enabled = nav.canGoBack) { nav.back() }
                     // Settings stays reachable from the gate: an owner whose
                     // sign-in cannot succeed still has to be able to read the
@@ -110,41 +137,41 @@ class MainActivity : ComponentActivity() {
                         )
                     } else Column(Modifier.fillMaxSize()) {
                       Box(Modifier.weight(1f)) {
-                      // Tab content slides horizontally between Engines and
-                      // Settings, in the direction of the tab tapped; a pane
-                      // opened from a card fades instead of sliding.
+                      if (signedIn && nav.current.tabIndex() != null) {
+                        // The tabs are pages: swipe horizontally to change
+                        // tab, tap the bar to jump; the indicator follows.
+                        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                          if (page == 0) {
+                            EnginesScreen(
+                                engines = c.engines,
+                                settings = c.settings,
+                                readings = c.readings,
+                                history = c.historyApi,
+                                onOpen = { _, _, place -> nav.open(place) },
+                                onRefresh = c.discovery::refreshNow,
+                                directChannels = c.room.directChannels,
+                            )
+                          } else {
+                            SettingsScreen(
+                                settings = c.settings,
+                                history = c.historyApi,
+                                socket = c.chat,
+                                onBack = { nav.back() },
+                                discovery = c.discovery,
+                                engines = c.engines,
+                                topLevel = true,
+                            )
+                          }
+                        }
+                      } else {
+                      // A pane opened from a card (or Settings from the
+                      // sign-in gate) fades in; back is its way out.
                       AnimatedContent(
                         targetState = nav.current,
-                        transitionSpec = {
-                            val direction = tabSlideDirection(initialState, targetState)
-                            if (direction == 0) {
-                                fadeIn(tween(200)) togetherWith fadeOut(tween(200))
-                            } else {
-                                slideInHorizontally(
-                                    animationSpec = tween(300, easing = FastOutSlowInEasing),
-                                    initialOffsetX = { width -> direction * width },
-                                ) togetherWith slideOutHorizontally(
-                                    animationSpec = tween(300, easing = FastOutSlowInEasing),
-                                    targetOffsetX = { width -> -direction * width },
-                                )
-                            }
-                        },
-                        label = "tabContent",
+                        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) },
+                        label = "paneContent",
                       ) { place ->
                       when (place) {
-                        Place.Engines -> EnginesScreen(
-                            engines = c.engines,
-                            settings = c.settings,
-                            readings = c.readings,
-                            history = c.historyApi,
-                            onOpen = { _, _, place -> nav.open(place) },
-                            onRefresh = c.discovery::refreshNow,
-                            directChannels = c.room.directChannels,
-                        )
-                        // Every other place is a pane of one engine, and each now
-                        // owns the resources it draws from: the terminal holds its
-                        // socket and grids, the screen closes its socket on the way
-                        // out, and files and settings need nothing retained.
                         Place.Terminal -> TerminalHost(
                             settings = c.settings,
                             history = c.historyApi,
@@ -156,7 +183,7 @@ class MainActivity : ComponentActivity() {
                             settings = c.settings,
                             room = c.room,
                             clientToken = c.clientToken,
-                    history = c.historyApi,
+                            history = c.historyApi,
                             onLeave = { nav.back() },
                         )
                         Place.Files -> FilesScreen(
@@ -165,7 +192,7 @@ class MainActivity : ComponentActivity() {
                             clientToken = c.clientToken,
                             onBack = { nav.back() },
                         )
-                    Place.Settings -> SettingsScreen(
+                        Place.Settings -> SettingsScreen(
                             settings = c.settings,
                             history = c.historyApi,
                             socket = c.chat,
@@ -174,14 +201,20 @@ class MainActivity : ComponentActivity() {
                             engines = c.engines,
                             topLevel = signedIn,
                         )
+                        Place.Engines -> Box(Modifier.fillMaxSize()) {}
+                      }
                       }
                       }
                       }
                       // The two top-level places carry the bottom bar; a pane
                       // of one engine does not — it is a place opened from a
                       // card, and back is its way out.
-                      if (signedIn && (nav.current == Place.Engines || nav.current == Place.Settings)) {
-                          BottomNavBar(current = nav.current, onSelect = { nav.selectTab(it) })
+                      if (signedIn && nav.current.tabIndex() != null) {
+                          BottomNavBar(
+                              current = nav.current,
+                              onSelect = { nav.selectTab(it) },
+                              position = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+                          )
                       }
                     }
                     if (resolved) {

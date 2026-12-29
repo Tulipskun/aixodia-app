@@ -135,11 +135,10 @@ class NavTest {
     }
 
     @Test
-    fun tab_content_slides_toward_the_tapped_tab() {
-        assertEquals(1, tabSlideDirection(Place.Engines, Place.Settings))
-        assertEquals(-1, tabSlideDirection(Place.Settings, Place.Engines))
-        assertEquals(0, tabSlideDirection(Place.Engines, Place.Terminal))
-        assertEquals(0, tabSlideDirection(Place.Terminal, Place.Settings))
-        assertEquals(0, tabSlideDirection(Place.Engines, Place.Engines))
+    fun a_swiped_page_settles_on_the_nearest_tab() {
+        assertEquals(Place.Engines, tabForPosition(0f))
+        assertEquals(Place.Engines, tabForPosition(0.4f))
+        assertEquals(Place.Settings, tabForPosition(0.6f))
+        assertEquals(Place.Settings, tabForPosition(1f))
     }
 }
