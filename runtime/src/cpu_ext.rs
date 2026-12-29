@@ -4559,6 +4559,81 @@ pub fn step_ext(cpu: &mut Cpu, mem: &mut GuestMemory, insn: u32, pc: u64) -> Opt
         return Some(Step::Continue);
     }
 
+    // Pair exclusives + CASP. These must be claimed before the
+    // broad acquire/release mask below, whose bits29-24 pattern
+    // also matches them and would decode them as single
+    // loads/stores (LDXP as LDAXR of Rt only, STXP/CASP as a
+    // single store). Encodings mirror dbt.rs exactly.
+    // LDXP/LDAXP: sf 0 001000 0 1 1 11111 o0 Rt2 Rn Rt
+    // CASP: sz 001000 0 A 1 Rs R 11111 Rn Rt (bit30: 0=W pair, 1=X pair)
+    // STXP/STLXP: sf 0 001000 0 0 1 Rs o0 Rt2 Rn Rt
+    // Single-thread semantics as below: STXP always succeeds.
+    if (insn & 0x3FFF_0000) == 0x087F_0000
+        || (insn & 0xBFA0_7C00) == 0x0820_7C00
+        || (insn & 0x3FE0_0000) == 0x0820_0000
+    {
+        let is_casp = (insn & 0xBFA0_7C00) == 0x0820_7C00;
+        let is_load = (insn & 0x3FFF_0000) == 0x087F_0000;
+        let size64 = if is_casp {
+            (insn >> 30) & 1 != 0
+        } else {
+            (insn >> 31) & 1 != 0
+        };
+        let half: u64 = if size64 { 8 } else { 4 };
+        let rs = (insn >> 16) & 31;
+        let rt2 = (insn >> 10) & 31;
+        let rn = (insn >> 5) & 31;
+        let rt = insn & 31;
+        let addr = cpu.rx_sp(rn);
+        let read_half = |mem: &GuestMemory, a: u64| -> Result<u64, crate::memory::MemError> {
+            if size64 {
+                mem.read_u64(a)
+            } else {
+                mem.read_u32(a).map(u64::from)
+            }
+        };
+        let write_half = |mem: &mut GuestMemory, a: u64, v: u64| -> Result<(), crate::memory::MemError> {
+            if size64 {
+                mem.write_u64(a, v)
+            } else {
+                mem.write_u32(a, v as u32)
+            }
+        };
+        let r = if is_load {
+            read_half(mem, addr).and_then(|lo| {
+                read_half(mem, addr.wrapping_add(half)).map(|hi| {
+                    cpu.wx(rt, lo, size64);
+                    cpu.wx(rt2, hi, size64);
+                })
+            })
+        } else if is_casp {
+            // Rs/Rt name even register pairs; compare memory with
+            // Rs pair, store Rt pair on match, Rs pair gets old.
+            read_half(mem, addr).and_then(|lo| {
+                read_half(mem, addr.wrapping_add(half)).and_then(|hi| {
+                    let mask = if size64 { u64::MAX } else { 0xFFFF_FFFF };
+                    if lo == cpu.rx(rs) & mask && hi == cpu.rx(rs + 1) & mask {
+                        let (nlo, nhi) = (cpu.rx(rt), cpu.rx(rt + 1));
+                        write_half(mem, addr, nlo)
+                            .and_then(|()| write_half(mem, addr.wrapping_add(half), nhi))?;
+                    }
+                    cpu.wx(rs, lo, size64);
+                    cpu.wx(rs + 1, hi, size64);
+                    Ok(())
+                })
+            })
+        } else {
+            let (lo, hi) = (cpu.rx(rt), cpu.rx(rt2));
+            write_half(mem, addr, lo)
+                .and_then(|()| write_half(mem, addr.wrapping_add(half), hi))
+                .map(|()| cpu.wx(rs, 0, false))
+        };
+        return Some(match r {
+            Ok(()) => Step::Continue,
+            Err(e) => Step::Fault(e),
+        });
+    }
+
     // Load/Store acquire/release (LDAR/STLR/LDAXR/STLXR - single-thread semantics)
     if (insn & 0x3F00_0000) == 0x0800_0000 {
         let size = (insn >> 30) & 3;

@@ -97,6 +97,10 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     @Volatile
     private var opened = false
 
+    /** Identity (DNS/timezone) is refreshed once per backend open. */
+    @Volatile
+    private var identityRefreshed = false
+
     private var pumpJob: Job? = null
 
     /**
@@ -296,16 +300,34 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
             return
         }
         if (!LocalRuntime.isInstalled(appContext)) {
+            // Cancellation: closing the backend cancels [scope]; the
+            // installer polls this between download chunks / tar entries
+            // and abandons the staging tree, leaving any previous rootfs
+            // untouched.
+            val isCancelled = { !scope.isActive }
             val installResult = if (RootfsInstaller.hasBundledAsset(appContext)) {
-                RootfsInstaller.extractFromAssets(appContext) { msg -> emitLine(session, msg) }
+                RootfsInstaller.extractFromAssets(appContext, isCancelled) { msg ->
+                    emitLine(session, msg)
+                }
             } else {
-                RootfsInstaller.downloadAndExtract(appContext) { msg -> emitLine(session, msg) }
+                RootfsInstaller.downloadAndExtract(appContext, isCancelled = isCancelled) { msg ->
+                    emitLine(session, msg)
+                }
             }
             val err = installResult.exceptionOrNull()
             if (err != null) {
                 failLocked(session, "Rootfs install failed: ${err.message ?: err}")
                 return
             }
+            identityRefreshed = true // fresh install already injected identity
+        } else if (!identityRefreshed) {
+            // DNS servers and timezone change after install (network or
+            // zone changes); re-inject once per open so the first shell
+            // sees current values. Failure is non-fatal: the baked
+            // fallback DNS stays in place.
+            identityRefreshed = true
+            RootfsInstaller.refreshIdentity(appContext)
+                .onFailure { emitLine(session, "Identity refresh skipped: ${it.message ?: it}") }
         }
         val h = LocalRuntime.nativeCreate(LocalRuntime.rootfsDir(appContext).absolutePath)
         if (h == 0L) {

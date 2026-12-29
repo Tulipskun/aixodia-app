@@ -462,6 +462,13 @@ fn decode(insn: u32, pc: u64) -> Op {
     let rm = ((insn >> 16) & 31) as u8;
     let is64 = (insn >> 31) != 0;
 
+    // Atomics/exclusives decline to tier-1 (no decode arm matches
+    // them), which owns the exclusive monitor. CLREX must decline
+    // too: the barrier mask below would nop it, leaving a monitor
+    // armed by a tier-1 LDXR live across the CLREX.
+    if (insn & 0xFFFF_F0FF) == 0xD503_305F {
+        return Op::Fallback(insn);
+    }
     if (insn & 0xFFFF_F000) == 0xD503_2000
         || (insn & 0xFFFF_F01F) == 0xD503_301F
         || insn == 0xD503_251F

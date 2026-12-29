@@ -2432,4 +2432,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn pair_exclusives_and_casp_not_single_access() {
+        // LDXP/STXP/CASP must not fall into the broad
+        // acquire/release mask as single loads/stores.
+        let mut mem = GuestMemory::new();
+        let base = mem.map_anon(4096, Prot::RWX);
+        let mut cpu = crate::cpu::Cpu::new(base, base + 4096);
+        let data = base + 2048;
+        mem.write_u64(data, 0x1122_3344_5566_7788).unwrap();
+        mem.write_u64(data + 8, 0x99AA_BBCC_DDEE_FF00).unwrap();
+        cpu.wx(9, data, true);
+        let mut pc = base;
+        let mut run = |cpu: &mut crate::cpu::Cpu, mem: &mut GuestMemory, insn: u32| {
+            mem.write_u32(pc, insn).unwrap();
+            cpu.pc = pc;
+            pc += 4;
+            assert_eq!(cpu.step(mem), crate::cpu::Step::Continue);
+        };
+        // ldxp x0, x1, [x9]
+        run(&mut cpu, &mut mem, 0xC87F_0000 | (1 << 10) | (9 << 5));
+        assert_eq!(cpu.rx(0), 0x1122_3344_5566_7788);
+        assert_eq!(cpu.rx(1), 0x99AA_BBCC_DDEE_FF00);
+        // stxp w2, x0, x1, [x9] after bumping both halves
+        cpu.wx(0, 0xAAAA, true);
+        cpu.wx(1, 0xBBBB, true);
+        cpu.wx(2, 7, true);
+        run(&mut cpu, &mut mem, 0xC820_0000 | (2 << 16) | (1 << 10) | (9 << 5));
+        assert_eq!(cpu.rx(2), 0);
+        assert_eq!(mem.read_u64(data).unwrap(), 0xAAAA);
+        assert_eq!(mem.read_u64(data + 8).unwrap(), 0xBBBB);
+        // casp x0, x1, x2, x3, [x9]: match stores, returns old
+        cpu.wx(0, 0xAAAA, true);
+        cpu.wx(1, 0xBBBB, true);
+        cpu.wx(2, 0x1111, true);
+        cpu.wx(3, 0x2222, true);
+        run(&mut cpu, &mut mem, 0x4820_7C00 | (9 << 5) | 2);
+        assert_eq!(mem.read_u64(data).unwrap(), 0x1111);
+        assert_eq!(mem.read_u64(data + 8).unwrap(), 0x2222);
+        assert_eq!(cpu.rx(0), 0xAAAA);
+        assert_eq!(cpu.rx(1), 0xBBBB);
+        // casp mismatch: no store, old pair returned
+        cpu.wx(0, 0xDEAD, true);
+        cpu.wx(1, 0xBEEF, true);
+        run(&mut cpu, &mut mem, 0x4820_7C00 | (9 << 5) | 2);
+        assert_eq!(mem.read_u64(data).unwrap(), 0x1111);
+        assert_eq!(cpu.rx(0), 0x1111);
+        assert_eq!(cpu.rx(1), 0x2222);
+    }
 }

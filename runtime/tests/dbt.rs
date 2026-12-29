@@ -1207,3 +1207,248 @@ fn shared_pool_declines_on_word_mismatch() {
     assert!(dbt.stats.blocks_translated >= 1);
     assert_eq!(dbt.stats.adoptions, 0);
 }
+
+// ---- Atomics/exclusives (Go fallback class) ----
+// Encodings verified against clang --target=aarch64 +lse.
+
+fn ldar(size: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x08DF_FC00 | (rn << 5) | rt
+}
+fn stlr(size: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x089F_FC00 | (rn << 5) | rt
+}
+fn ldxr(size: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x085F_7C00 | (rn << 5) | rt
+}
+fn stxr(size: u32, rs: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x0800_7C00 | (rs << 16) | (rn << 5) | rt
+}
+fn cas(size: u32, rs: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x08A0_7C00 | (rs << 16) | (rn << 5) | rt
+}
+fn ldadd(size: u32, opc: u32, rs: u32, rn: u32, rt: u32) -> u32 {
+    (size << 30) | 0x3820_0000 | (rs << 16) | (opc << 12) | (rn << 5) | rt
+}
+const CLREX: u32 = 0xD503_3F5F;
+
+fn atomic_mem(words: &[u32]) -> (FlatMem, State, Dbt) {
+    let mut mem = FlatMem::new(BASE, 0x1_0000);
+    mem.load_words(BASE, words);
+    mem.load(BASE + 0x1000, &0x1122_3344_5566_7788u64.to_le_bytes());
+    mem.load(BASE + 0x1008, &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+    let mut st = State::new(BASE, BASE + 0xF000);
+    st.x[9] = BASE + 0x1000; // data pointer
+    (mem, st, Dbt::new())
+}
+
+fn mem64(mem: &FlatMem, off: usize) -> u64 {
+    u64::from_le_bytes(mem.data[off..off + 8].try_into().unwrap())
+}
+
+#[test]
+fn atomics_ldar_stlr_ldxr_stxr_and_monitor() {
+    // LDAR/STLR round trip, LDXR/STXR success.
+    let words = [
+        ldar(3, 9, 0),       // x0 = [x9]
+        add_imm(0, 0, 1),
+        stlr(3, 9, 0),       // [x9] = x0
+        ldxr(3, 9, 1),       // x1 = [x9], arm monitor
+        add_imm(1, 1, 1),
+        stxr(3, 2, 9, 1),    // w2 = status
+        SVC0,
+    ];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 0, "stxr must succeed with monitor held");
+    assert_eq!(mem64(&mem, 0x1000), 0x1122_3344_5566_7788 + 2);
+    assert_eq!(dbt.stats.fallbacks, 0);
+
+    // Intervening store between LDXR and STXR (another guest
+    // thread ran while this one was descheduled): STXR must
+    // fail and not overwrite. The interpreter always succeeds
+    // here; this is the lost-update window the monitor closes.
+    let words = [ldxr(3, 9, 1), SVC0, add_imm(1, 1, 1), stxr(3, 2, 9, 1), SVC0];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    mem.load(BASE + 0x1000, &0xDEADu64.to_le_bytes()); // other thread
+    st.pc = BASE + 8;
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 1, "stxr must fail after intervening store");
+    assert_eq!(mem64(&mem, 0x1000), 0xDEAD, "failed stxr must not store");
+
+    // CLREX disarms; STXR with no monitor fails without storing.
+    let words = [ldxr(3, 9, 1), CLREX, stxr(3, 2, 9, 1), SVC0];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 1, "stxr after clrex must fail");
+    assert_eq!(mem64(&mem, 0x1000), 0x1122_3344_5566_7788);
+
+    // Byte/half/word sizes: value masked, monitor size-checked.
+    let words = [
+        ldxr(0, 9, 1),       // w1 = byte 0x88
+        movz(1, 0x5A),
+        stxr(0, 2, 9, 1),
+        ldar(1, 9, 3),       // w3 = half 0x775A
+        stlr(2, 9, 3),       // word store of w3
+        SVC0,
+    ];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 0);
+    assert_eq!(st.x[3], 0x775A);
+    assert_eq!(mem64(&mem, 0x1000) & 0xFFFF_FFFF, 0x0000_775A);
+    assert_eq!(dbt.stats.fallbacks, 0);
+}
+
+#[test]
+fn atomics_pair_and_casp() {
+    // LDXP/STXP x pair success; intervening change to hi fails.
+    let ldxp = 0xC87F_0000 | (1 << 10) | (9 << 5) | 0; // ldxp x0,x1,[x9]
+    let stxp = 0xC820_0000 | (2 << 16) | (1 << 10) | (9 << 5) | 0; // stxp w2,x0,x1,[x9]
+    let words = [ldxp, add_imm(0, 0, 1), add_imm(1, 1, 1), stxp, SVC0];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 0);
+    assert_eq!(mem64(&mem, 0x1000), 0x1122_3344_5566_7788 + 1);
+    assert_eq!(mem64(&mem, 0x1008), 0x99AA_BBCC_DDEE_FF00 + 1);
+    assert_eq!(dbt.stats.fallbacks, 0);
+
+    let words = [ldxp, SVC0, stxp, SVC0];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    mem.load(BASE + 0x1008, &7u64.to_le_bytes());
+    st.pc = BASE + 8;
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[2], 1, "pair stxp must fail when hi changed");
+    assert_eq!(mem64(&mem, 0x1008), 7);
+
+    // CASP x: expected pair in x0/x1, new pair x2/x3.
+    let casp = 0x4820_7C00 | (0 << 16) | (9 << 5) | 2; // casp x0,x1,x2,x3,[x9]
+    let words = [movz(2, 0x1111), movz(3, 0x2222), casp, SVC0];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    st.x[0] = 0x1122_3344_5566_7788;
+    st.x[1] = 0x99AA_BBCC_DDEE_FF00;
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(mem64(&mem, 0x1000), 0x1111);
+    assert_eq!(mem64(&mem, 0x1008), 0x2222);
+    assert_eq!(st.x[0], 0x1122_3344_5566_7788, "casp returns old pair");
+    assert_eq!(dbt.stats.fallbacks, 0);
+
+    // CASP mismatch: no store, old pair returned.
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    st.x[0] = 1;
+    st.x[1] = 2;
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(mem64(&mem, 0x1000), 0x1122_3344_5566_7788);
+    assert_eq!(st.x[0], 0x1122_3344_5566_7788);
+    assert_eq!(st.x[1], 0x99AA_BBCC_DDEE_FF00);
+}
+
+#[test]
+fn atomics_cas_and_lse_rmw() {
+    // CAS success + failure, LDADD/SWP/LDSET/LDSMAX, STADD alias.
+    let words = [
+        ldar(3, 9, 0),            // x0 = old
+        movz(1, 0x4242),
+        cas(3, 0, 9, 1),          // cas x0,x1,[x9] succeeds
+        movz(2, 0x9999),
+        cas(3, 2, 9, 1),          // expected wrong: fails, x2 = 0x4242
+        movz(3, 8),
+        ldadd(3, 0, 3, 9, 4),     // x4 = old 0x4242, [x9] += 8
+        movz(5, 0x7777),
+        ldadd(3, 8, 5, 9, 6),     // swp: x6 = 0x424A, [x9] = 0x7777
+        movz(7, 0x000F),
+        ldadd(3, 3, 7, 9, 31),    // stset alias: [x9] |= 0xF
+        SVC0,
+    ];
+    let (mut mem, mut st, mut dbt) = atomic_mem(&words);
+    // Start from a known small value for readable arithmetic.
+    mem.load(BASE + 0x1000, &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(dbt.run(&mut st, &mut mem, 1000), Exit::Syscall(0));
+    assert_eq!(st.x[0], 0x1122_3344_5566_7788, "cas returns old");
+    assert_eq!(st.x[2], 0x4242, "failed cas returns current");
+    assert_eq!(st.x[4], 0x4242);
+    assert_eq!(st.x[6], 0x424A);
+    assert_eq!(mem64(&mem, 0x1000), 0x777F);
+    assert_eq!(dbt.stats.fallbacks, 0);
+}
+
+/// Differential fuzz: random atomic sequences (single exclusives
+/// always paired LDXR->STXR, LDAR/STLR, CAS, LSE RMW) against
+/// the interpreter. Pair/CASP have their own test above.
+#[test]
+fn atomics_fuzz_differential() {
+    use aixodia_runtime::cpu::{Cpu, Step};
+    use aixodia_runtime::memory::{GuestMemory, Prot};
+
+    let mut seed = 0xA701C5u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..300 {
+        let mut words = Vec::new();
+        for _ in 0..24 {
+            let size = (rnd() % 4) as u32;
+            let rt = (rnd() % 8) as u32;
+            let rs = (rnd() % 8) as u32;
+            match rnd() % 6 {
+                0 => words.push(ldar(size, 9, rt)),
+                1 => words.push(stlr(size, 9, rt)),
+                2 => {
+                    words.push(ldxr(size, 9, rt));
+                    words.push(add_imm(rt, rt, (rnd() % 16) as u16));
+                    words.push(stxr(size, 10, 9, rt));
+                }
+                3 => words.push(cas(size, rs, 9, rt)),
+                4 => words.push(ldadd(size, (rnd() % 9) as u32, rs, 9, rt)),
+                _ => words.push(movz(rt, (rnd() & 0xFFFF) as u16)),
+            }
+        }
+        words.push(SVC0);
+
+        let init: Vec<u64> = (0..8).map(|_| rnd()).collect();
+        let data = rnd();
+
+        // Interpreter.
+        let mut mem = GuestMemory::new();
+        mem.map_fixed(BASE, 0x1_0000, Prot::RWX);
+        for (i, w) in words.iter().enumerate() {
+            mem.write_u32(BASE + (i as u64) * 4, *w).unwrap();
+        }
+        mem.write_u64(BASE + 0x1000, data).unwrap();
+        let mut cpu = Cpu::new(BASE, BASE + 0xF000);
+        cpu.x[9] = BASE + 0x1000;
+        cpu.x[..8].copy_from_slice(&init);
+        loop {
+            match cpu.step(&mut mem) {
+                Step::Continue => {}
+                Step::Syscall(_) => break,
+                other => panic!("case {case} interpreter exit: {other:?}"),
+            }
+        }
+
+        // DBT.
+        let mut mem2 = GuestMemory::new();
+        mem2.map_fixed(BASE, 0x1_0000, Prot::RWX);
+        for (i, w) in words.iter().enumerate() {
+            mem2.write_u32(BASE + (i as u64) * 4, *w).unwrap();
+        }
+        mem2.write_u64(BASE + 0x1000, data).unwrap();
+        let mut st = State::new(BASE, BASE + 0xF000);
+        st.x[9] = BASE + 0x1000;
+        st.x[..8].copy_from_slice(&init);
+        let mut dbt = Dbt::new();
+        let exit = dbt.run(&mut st, &mut RealMem(&mut mem2), 1_000_000);
+        assert_eq!(exit, Exit::Syscall(0), "case {case}");
+        assert_eq!(dbt.stats.fallbacks, 0, "case {case}: atomics must not fall back");
+        assert_eq!(st.x, cpu.x, "case {case} registers");
+        assert_eq!(
+            mem2.read_u64(BASE + 0x1000).unwrap(),
+            mem.read_u64(BASE + 0x1000).unwrap(),
+            "case {case} memory"
+        );
+    }
+}

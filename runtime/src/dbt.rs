@@ -735,6 +735,28 @@ pub enum Op {
     VecDupGen { rd: u8, rn: u8, q: bool, imm5: u8 },
     /// DUP element -> vector.
     VecDupElem { rd: u8, rn: u8, q: bool, imm5: u8 },
+    /// LDAR (excl=false) / LDXR+LDAXR (excl=true), sizes 1/2/4/8.
+    /// Exclusive loads arm the monitor in `Dbt::monitor`.
+    AtomicLoad { rt: u8, rn: u8, size: u8, excl: bool },
+    /// STLR (excl=false, rs unused) / STXR+STLXR (excl=true:
+    /// status in rs, 0 = stored, 1 = monitor lost).
+    AtomicStore { rs: u8, rt: u8, rn: u8, size: u8, excl: bool },
+    /// LDXP/LDAXP: pair of 4- or 8-byte halves, arms monitor.
+    AtomicPairLoad { rt: u8, rt2: u8, rn: u8, size: u8 },
+    /// STXP/STLXP: status in rs as in AtomicStore.
+    AtomicPairStore { rs: u8, rt: u8, rt2: u8, rn: u8, size: u8 },
+    /// LSE CAS/CASA/CASL/CASAL, sizes 1/2/4/8. rs is both the
+    /// expected-value source and the old-value destination.
+    Cas { rs: u8, rt: u8, rn: u8, size: u8 },
+    /// LSE CASP family: rs/rt name even register pairs, size is
+    /// the half size (4 or 8).
+    CasPair { rs: u8, rt: u8, rn: u8, size: u8 },
+    /// LSE atomic RMW: opc 0=LDADD 1=LDCLR 2=LDEOR 3=LDSET
+    /// 4=LDSMAX 5=LDSMIN 6=LDUMAX 7=LDUMIN 8=SWP (acquire/
+    /// release variants and ST* aliases with rt=31 included).
+    AtomicRmw { rs: u8, rt: u8, rn: u8, size: u8, opc: u8 },
+    /// CLREX: clear the exclusive monitor.
+    Clrex,
     /// Not translated: exit to the interpreter for one step.
     Fallback(u32),
 }
@@ -830,6 +852,37 @@ pub struct Stats {
     pub adopt_ns: u64,
 }
 
+/// Exclusive monitor state for LDXR/STXR (and pair forms).
+///
+/// The scheduler is cooperative on one host thread, but a guest
+/// thread can still lose the monitor between LDXR and STXR: its
+/// slice can expire, it can block in a syscall, or a signal can
+/// run a handler, and another guest thread (or process sharing
+/// the mapping) stores to the monitored address meanwhile. The
+/// interpreter ignores this and always reports STXR success,
+/// which loses updates in exactly that window.
+///
+/// Instead of hooking every store path (translated, interpreted,
+/// native tier, syscall writes into guest buffers, other
+/// processes), the monitor snapshots the value LDXR read and
+/// STXR re-reads and compares: success requires the monitored
+/// bytes to be unchanged, whoever may have written them. A
+/// store that restores the original value (ABA) still succeeds
+/// where hardware would fail the STXR; that is CAS semantics,
+/// which is what LDXR/STXR loops are written to tolerate, and
+/// it can never lose an update. Spurious failure is always
+/// architectural, so one slot shared by every CLONE_VM thread
+/// using this `Dbt` is legal: a second thread's LDXR evicting
+/// the first thread's monitor only makes its STXR retry.
+#[derive(Debug, Clone, Copy)]
+struct Monitor {
+    addr: u64,
+    /// Total monitored bytes: 1/2/4/8 single, 8/16 pair.
+    size: u8,
+    lo: u64,
+    hi: u64,
+}
+
 /// Block cache + translator + dispatch executor.
 pub struct Dbt {
     cache: FastMap<u64, Rc<Block>>,
@@ -884,6 +937,9 @@ pub struct Dbt {
     /// often). Fallbacks already exit dispatch, so counting them
     /// here costs nothing measurable.
     pub fallback_hist: FastMap<u32, u64>,
+    /// Exclusive monitor armed by the last LDXR/LDAXP executed
+    /// through this translator; see [`Monitor`].
+    monitor: Option<Monitor>,
 }
 
 impl Default for Dbt {
@@ -952,8 +1008,15 @@ fn decode(insn: u32, pc: u64) -> Op {
     let rm = ((insn >> 16) & 31) as u8;
     let is64 = (insn >> 31) != 0;
 
+    // CLREX (any CRm): clears the exclusive monitor. Must be
+    // claimed before the barrier mask below, which also matches
+    // it; the interpreter treats it as a no-op because it has no
+    // monitor, but translated STXR consults `Dbt::monitor`.
+    if (insn & 0xFFFF_F0FF) == 0xD503_305F {
+        return Op::Clrex;
+    }
     // NOP and the whole HINT space (YIELD/WFE/SEV/...), barriers
-    // (DMB/DSB/ISB) and CLREX: interpreter treats all as no-ops.
+    // (DMB/DSB/ISB): interpreter treats all as no-ops.
     // Hints were the top remaining fallback class in md5/sha256
     // (~33k per 4 MiB run, mostly in libc lock/condvar paths).
     if (insn & 0xFFFF_F000) == 0xD503_2000
@@ -1219,6 +1282,80 @@ fn decode(insn: u32, pc: u64) -> Op {
             addr: pc.wrapping_add(off as u64),
             is64: opc == 1,
         };
+    }
+    // Atomics/exclusives. These were the top remaining fallback
+    // class in Go (~1% of instructions: LDAR/STLR/LDXR/STXR in
+    // the runtime's lock/atomic paths). Masks are exact; the
+    // interpreter claims the pair forms and CASP before its
+    // broad acquire/release mask, so both engines agree.
+    // Acquire/release ordering
+    // bits are not distinguished: one cooperative host thread
+    // has no reordering to fence. Natural alignment is likewise
+    // unchecked, matching the interpreter.
+    {
+        let size = 1u8 << ((insn >> 30) & 3);
+        // LDAR/STLR: size 001000 1 L 1 11111 1 11111 Rn Rt
+        if (insn & 0x3FFF_FC00) == 0x08DF_FC00 {
+            return Op::AtomicLoad { rt: rd, rn, size, excl: false };
+        }
+        if (insn & 0x3FFF_FC00) == 0x089F_FC00 {
+            return Op::AtomicStore { rs: 31, rt: rd, rn, size, excl: false };
+        }
+        // LDXR/LDAXR: size 001000 0 1 0 11111 o0 11111 Rn Rt
+        if (insn & 0x3FFF_7C00) == 0x085F_7C00 {
+            return Op::AtomicLoad { rt: rd, rn, size, excl: true };
+        }
+        // STXR/STLXR: size 001000 0 0 0 Rs o0 11111 Rn Rt
+        if (insn & 0x3FE0_7C00) == 0x0800_7C00 {
+            return Op::AtomicStore { rs: rm, rt: rd, rn, size, excl: true };
+        }
+        // LDXP/LDAXP: sf 0 001000 0 1 1 11111 o0 Rt2 Rn Rt
+        if (insn & 0x3FFF_0000) == 0x087F_0000 {
+            return Op::AtomicPairLoad {
+                rt: rd,
+                rt2: ((insn >> 10) & 31) as u8,
+                rn,
+                size: if is64 { 8 } else { 4 },
+            };
+        }
+        // CASP must be claimed before STXP: CASP W encoding is
+        // exactly STXP with Rt2=11111, which is how the encoding
+        // space allocates it.
+        // CASP family: sz 001000 0 A 1 Rs R 11111 Rn Rt, sz in
+        // bit30 (0 = W pair, 1 = X pair), bit31 clear.
+        if (insn & 0xBFA0_7C00) == 0x0820_7C00 {
+            return Op::CasPair {
+                rs: rm,
+                rt: rd,
+                rn,
+                size: if (insn >> 30) & 1 != 0 { 8 } else { 4 },
+            };
+        }
+        // STXP/STLXP: sf 0 001000 0 0 1 Rs o0 Rt2 Rn Rt
+        if (insn & 0x3FE0_0000) == 0x0820_0000 {
+            return Op::AtomicPairStore {
+                rs: rm,
+                rt: rd,
+                rt2: ((insn >> 10) & 31) as u8,
+                rn,
+                size: if is64 { 8 } else { 4 },
+            };
+        }
+        // CAS family: size 001000 1 A 1 Rs R 11111 Rn Rt
+        if (insn & 0x3FA0_7C00) == 0x08A0_7C00 {
+            return Op::Cas { rs: rm, rt: rd, rn, size };
+        }
+        // LSE RMW: size 111000 A R 1 Rs opc 00 Rn Rt, opc <= 8
+        // (higher opc values are unallocated; the interpreter
+        // writes the old value back for them, so fall back to
+        // keep that behaviour rather than inventing one).
+        if (insn & 0x3F20_0C00) == 0x3820_0000 {
+            let opc = ((insn >> 12) & 0xF) as u8;
+            if opc <= 8 {
+                return Op::AtomicRmw { rs: rm, rt: rd, rn, size, opc };
+            }
+            return Op::Fallback(insn);
+        }
     }
     // LDR / STR single (B/H/W/X): unsigned immediate, unscaled /
     // pre / post imm9, register offset. Integer forms only
@@ -2003,6 +2140,7 @@ impl Dbt {
             vregs: [0; 32],
             simd_enabled: false,
             fallback_hist: FastMap::default(),
+            monitor: None,
         }
     }
 
@@ -2057,6 +2195,7 @@ impl Dbt {
     }
 
     pub fn clear(&mut self) {
+        self.monitor = None;
         self.stats.invalidations += self.cache.len() as u64;
         self.cache.clear();
         self.block_pages.clear();
@@ -3490,6 +3629,266 @@ impl Dbt {
                         >> (u32::from(idx) * u32::from(size_bits)))
                         & mask;
                     self.vregs[rd as usize] = dup_lane(elem, size_bits, q);
+                }
+                Op::Clrex => {
+                    self.monitor = None;
+                }
+                Op::AtomicLoad { rt, rn, size, excl } => {
+                    let addr = st.rx_sp(rn);
+                    match mem.read(addr, size) {
+                        Ok(v) => {
+                            if excl {
+                                self.monitor = Some(Monitor {
+                                    addr,
+                                    size,
+                                    lo: v,
+                                    hi: 0,
+                                });
+                            }
+                            st.wx(rt, v, size == 8);
+                        }
+                        Err(e) => {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                    }
+                }
+                Op::AtomicStore { rs, rt, rn, size, excl } => {
+                    let addr = st.rx_sp(rn);
+                    let val = st.rx(rt);
+                    if excl {
+                        // Monitor is consumed either way, as on
+                        // hardware. Success requires the monitored
+                        // bytes unchanged since LDXR (see Monitor).
+                        let mon = self.monitor.take();
+                        let held = mon.is_some_and(|m| {
+                            m.addr == addr && m.size == size && m.hi == 0
+                        });
+                        if !held {
+                            st.wx(rs, 1, false);
+                        } else {
+                            match mem.read(addr, size) {
+                                Ok(cur) if cur == mon.unwrap().lo => {
+                                    if let Err(e) = mem.write(addr, size, val) {
+                                        st.pc = pc;
+                                        exit!(e, i, i);
+                                    }
+                                    st.wx(rs, 0, false);
+                                    if let Some(flow) = self.after_store(block, pc, mem) {
+                                        st.pc = pc + 4;
+                                        exit!(flow, i, i + 1);
+                                    }
+                                }
+                                Ok(_) => st.wx(rs, 1, false),
+                                Err(e) => {
+                                    st.pc = pc;
+                                    exit!(e, i, i);
+                                }
+                            }
+                        }
+                    } else {
+                        if let Err(e) = mem.write(addr, size, val) {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                        if let Some(flow) = self.after_store(block, pc, mem) {
+                            st.pc = pc + 4;
+                            exit!(flow, i, i + 1);
+                        }
+                    }
+                }
+                Op::AtomicPairLoad { rt, rt2, rn, size } => {
+                    let addr = st.rx_sp(rn);
+                    let r = mem
+                        .read(addr, size)
+                        .and_then(|lo| {
+                            mem.read(addr.wrapping_add(u64::from(size)), size)
+                                .map(|hi| (lo, hi))
+                        });
+                    match r {
+                        Ok((lo, hi)) => {
+                            self.monitor = Some(Monitor {
+                                addr,
+                                size: size * 2,
+                                lo,
+                                hi,
+                            });
+                            st.wx(rt, lo, size == 8);
+                            st.wx(rt2, hi, size == 8);
+                        }
+                        Err(e) => {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                    }
+                }
+                Op::AtomicPairStore { rs, rt, rt2, rn, size } => {
+                    let addr = st.rx_sp(rn);
+                    let (vlo, vhi) = (st.rx(rt), st.rx(rt2));
+                    let mon = self.monitor.take();
+                    let held = mon.is_some_and(|m| m.addr == addr && m.size == size * 2);
+                    if !held {
+                        st.wx(rs, 1, false);
+                    } else {
+                        let r = mem.read(addr, size).and_then(|lo| {
+                            mem.read(addr.wrapping_add(u64::from(size)), size)
+                                .map(|hi| (lo, hi))
+                        });
+                        match r {
+                            Ok((lo, hi)) if lo == mon.unwrap().lo && hi == mon.unwrap().hi => {
+                                let w = mem.write(addr, size, vlo).and_then(|_| {
+                                    mem.write(addr.wrapping_add(u64::from(size)), size, vhi)
+                                });
+                                if let Err(e) = w {
+                                    st.pc = pc;
+                                    exit!(e, i, i);
+                                }
+                                st.wx(rs, 0, false);
+                                if let Some(flow) = self.after_store(block, pc, mem) {
+                                    st.pc = pc + 4;
+                                    exit!(flow, i, i + 1);
+                                }
+                            }
+                            Ok(_) => st.wx(rs, 1, false),
+                            Err(e) => {
+                                st.pc = pc;
+                                exit!(e, i, i);
+                            }
+                        }
+                    }
+                }
+                Op::Cas { rs, rt, rn, size } => {
+                    let addr = st.rx_sp(rn);
+                    let mask = if size == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (u32::from(size) * 8)) - 1
+                    };
+                    let expected = st.rx(rs) & mask;
+                    let newv = st.rx(rt) & mask;
+                    match mem.read(addr, size) {
+                        Ok(old) => {
+                            if old & mask == expected {
+                                if let Err(e) = mem.write(addr, size, newv) {
+                                    st.pc = pc;
+                                    exit!(e, i, i);
+                                }
+                            }
+                            // Interpreter parity: rs gets the old
+                            // value zero-extended, even on success.
+                            st.wx(rs, old & mask, true);
+                            if let Some(flow) = self.after_store(block, pc, mem) {
+                                st.pc = pc + 4;
+                                exit!(flow, i, i + 1);
+                            }
+                        }
+                        Err(e) => {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                    }
+                }
+                Op::CasPair { rs, rt, rn, size } => {
+                    let addr = st.rx_sp(rn);
+                    let mask = if size == 8 { u64::MAX } else { 0xFFFF_FFFF };
+                    let exp = (st.rx(rs) & mask, st.rx(rs.wrapping_add(1)) & mask);
+                    let newv = (st.rx(rt) & mask, st.rx(rt.wrapping_add(1)) & mask);
+                    let r = mem.read(addr, size).and_then(|lo| {
+                        mem.read(addr.wrapping_add(u64::from(size)), size)
+                            .map(|hi| (lo, hi))
+                    });
+                    match r {
+                        Ok((lo, hi)) => {
+                            if (lo & mask, hi & mask) == exp {
+                                let w = mem.write(addr, size, newv.0).and_then(|_| {
+                                    mem.write(addr.wrapping_add(u64::from(size)), size, newv.1)
+                                });
+                                if let Err(e) = w {
+                                    st.pc = pc;
+                                    exit!(e, i, i);
+                                }
+                            }
+                            st.wx(rs, lo & mask, true);
+                            st.wx(rs.wrapping_add(1), hi & mask, true);
+                            if let Some(flow) = self.after_store(block, pc, mem) {
+                                st.pc = pc + 4;
+                                exit!(flow, i, i + 1);
+                            }
+                        }
+                        Err(e) => {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                    }
+                }
+                Op::AtomicRmw { rs, rt, rn, size, opc } => {
+                    let addr = st.rx_sp(rn);
+                    let bits = u32::from(size) * 8;
+                    let mask = if bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    let operand = st.rx(rs) & mask;
+                    match mem.read(addr, size) {
+                        Ok(old) => {
+                            let sext = |v: u64| -> i64 {
+                                if bits == 64 {
+                                    v as i64
+                                } else {
+                                    ((v << (64 - bits)) as i64) >> (64 - bits)
+                                }
+                            };
+                            let newv = match opc {
+                                0 => old.wrapping_add(operand),
+                                1 => old & !operand,
+                                2 => old ^ operand,
+                                3 => old | operand,
+                                4 => {
+                                    if sext(old) >= sext(operand) {
+                                        old
+                                    } else {
+                                        operand
+                                    }
+                                }
+                                5 => {
+                                    if sext(old) <= sext(operand) {
+                                        old
+                                    } else {
+                                        operand
+                                    }
+                                }
+                                6 => {
+                                    if old >= operand {
+                                        old
+                                    } else {
+                                        operand
+                                    }
+                                }
+                                7 => {
+                                    if old <= operand {
+                                        old
+                                    } else {
+                                        operand
+                                    }
+                                }
+                                _ => operand, // SWP
+                            } & mask;
+                            if let Err(e) = mem.write(addr, size, newv) {
+                                st.pc = pc;
+                                exit!(e, i, i);
+                            }
+                            st.wx(rt, old & mask, size == 8);
+                            if let Some(flow) = self.after_store(block, pc, mem) {
+                                st.pc = pc + 4;
+                                exit!(flow, i, i + 1);
+                            }
+                        }
+                        Err(e) => {
+                            st.pc = pc;
+                            exit!(e, i, i);
+                        }
+                    }
                 }
                 Op::Fallback(insn) => {
                     self.stats.fallbacks += 1;
