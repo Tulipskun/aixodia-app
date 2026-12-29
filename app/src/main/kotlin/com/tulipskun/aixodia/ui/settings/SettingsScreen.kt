@@ -10,6 +10,7 @@ import android.util.Log
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ripple
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -82,7 +84,6 @@ import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.R
-import com.tulipskun.aixodia.ui.display.AixodiaSwitch
 import com.tulipskun.aixodia.ui.display.TokenField
 import com.tulipskun.aixodia.data.remote.ChatTransport
 import com.tulipskun.aixodia.data.runCatchingCancellable
@@ -270,18 +271,11 @@ fun SettingsScreen(
                     "Debug",
                     "Floating panel on every screen with the last announcement fetch, transport and health round-trips.",
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Floating debug menu", style = MaterialTheme.typography.bodyMedium)
-                        AixodiaSwitch(
-                            checked = debugMode,
-                            onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
-                            contentDescription = "Floating debug menu",
-                        )
-                    }
+                    SettingsSwitchRow(
+                        title = "Floating debug menu",
+                        checked = debugMode,
+                        onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
+                    )
                 }
                 SectionCard("App update", "") {
                     UpdateRow(settings)
@@ -370,18 +364,11 @@ fun SettingsScreen(
                         "the engine and uses it when it proves; the attempt costs a dial before the " +
                         "WebSocket is used. One engine can differ from this: More on its card.",
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Allow direct connections", style = MaterialTheme.typography.bodyMedium)
-                        AixodiaSwitch(
-                            checked = direct,
-                            onCheckedChange = { on -> scope.launch { settings.saveP2pDirect(on) } },
-                            contentDescription = "Allow direct connections",
-                        )
-                    }
+                    SettingsSwitchRow(
+                        title = "Allow direct connections",
+                        checked = direct,
+                        onCheckedChange = { on -> scope.launch { settings.saveP2pDirect(on) } },
+                    )
                 }
             }
 
@@ -505,7 +492,11 @@ private fun EnginePickerSheet(
                         Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
-                            .clickable(enabled = checking.isEmpty()) {
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = ripple(bounded = true),
+                                enabled = checking.isEmpty(),
+                            ) {
                                 checking = engine.id
                                 scope.launch {
                                     val probe = engines.probe(engine.url)
@@ -681,22 +672,4 @@ private fun UpdateRow(settings: SettingsStore) {
 @Composable
 private fun SettingsNavRow(title: String, subtitle: String, onClick: () -> Unit) {
     SettingsListRow(title = title, subtitle = subtitle, onClick = onClick)
-}
-
-@Composable
-private fun LegacySettingsNavRow(title: String, subtitle: String, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.medium)
-            .clickable(onClick = onClick)
-            .padding(horizontal = Space.s4, vertical = Space.s4),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
 }

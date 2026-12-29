@@ -2,7 +2,7 @@ package com.tulipskun.aixodia.ui.display
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,19 +46,23 @@ import kotlin.math.roundToInt
  * Proportions follow the reference ยูตะ picked: the thumb is most of the
  * track's height and nearly square, sitting a small inset from the edge.
  *
- * The thumb is a slider, not a lamp: it can be dragged and it follows the
- * finger, a tap slides it, and releasing past halfway commits. The position
- * lives in one [Animatable] seeded from [checked] and animated toward it, so
- * recomposition — a settings flow re-emitting, the screen being revisited —
- * never snaps it back to an edge; only a real change of [checked] or the
- * finger moves it. A tap or drag animates immediately, before the store's
- * write round-trips back through [checked], so the slide is never gated on
- * disk.
+ * Material 3 switch behaviour: a 52x32dp track in a 48dp target, and the
+ * thumb visibly slides across the track on every toggle (260ms,
+ * FastOutSlowIn) instead of snapping. It can also be dragged; releasing
+ * past halfway commits. A tap slides immediately, before the store's write
+ * round-trips back through [checked], so the slide is never gated on disk.
+ *
+ * With a null [onCheckedChange] this is the visual only — no touch target,
+ * no ripple, no semantics — for a settings row that is itself the toggle
+ * control and paints the bounded ripple over its full rectangle, the way
+ * a Material list item with a trailing switch works. Standalone, it also
+ * paints no ripple of its own: the small circular state layer is exactly
+ * what read as a stray highlight dot.
  */
 @Composable
 fun AixodiaSwitch(
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     contentDescription: String? = null,
@@ -79,14 +83,14 @@ fun AixodiaSwitch(
     LaunchedEffect(checked) {
         if (pending == checked) pending = null
         if (!dragging && pending == null) {
-            fraction.animateTo(if (checked) 1f else 0f, ThumbSpring)
+            fraction.animateTo(switchSlideTarget(checked), ThumbSlide)
         }
     }
 
     fun commit(on: Boolean) {
         pending = on
-        scope.launch { fraction.animateTo(if (on) 1f else 0f, ThumbSpring) }
-        if (on != checked) onCheckedChange(on)
+        scope.launch { fraction.animateTo(switchSlideTarget(on), ThumbSlide) }
+        if (on != checked) onCheckedChange?.invoke(on)
     }
 
     val shownOn = pending ?: checked
@@ -107,31 +111,44 @@ fun AixodiaSwitch(
             // to look at, not to hit.
             .size(width = 56.dp, height = 48.dp)
             .alpha(if (enabled) 1f else 0.38f)
-            .semantics {
-                if (contentDescription != null) this.contentDescription = contentDescription
-            }
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Switch,
-                onValueChange = { commit(it) },
-            )
-            .draggable(
-                orientation = Orientation.Horizontal,
-                enabled = enabled,
-                state = rememberDraggableState { delta ->
-                    scope.launch {
-                        fraction.snapTo(
-                            (fraction.value + delta / travelPx).coerceIn(0f, 1f),
+            .let { base ->
+                if (onCheckedChange == null) {
+                    base
+                } else {
+                    base
+                        .semantics {
+                            if (contentDescription != null) {
+                                this.contentDescription = contentDescription
+                            }
+                        }
+                        .toggleable(
+                            value = checked,
+                            enabled = enabled,
+                            role = Role.Switch,
+                            // No indication: a switch paints no small
+                            // circular ripple of its own.
+                            indication = null,
+                            interactionSource = null,
+                            onValueChange = { commit(it) },
                         )
-                    }
-                },
-                onDragStarted = { dragging = true },
-                onDragStopped = {
-                    dragging = false
-                    commit(switchCommitTarget(fraction.value))
-                },
-            ),
+                        .draggable(
+                            orientation = Orientation.Horizontal,
+                            enabled = enabled,
+                            state = rememberDraggableState { delta ->
+                                scope.launch {
+                                    fraction.snapTo(
+                                        (fraction.value + delta / travelPx).coerceIn(0f, 1f),
+                                    )
+                                }
+                            },
+                            onDragStarted = { dragging = true },
+                            onDragStopped = {
+                                dragging = false
+                                commit(switchCommitTarget(fraction.value))
+                            },
+                        )
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -158,13 +175,20 @@ fun AixodiaSwitch(
     }
 }
 
-private val ThumbSpring = spring<Float>(dampingRatio = 0.85f, stiffness = 420f)
+internal const val SwitchSlideMillis = 260
+private val ThumbSlide = tween<Float>(
+    durationMillis = SwitchSlideMillis,
+    easing = FastOutSlowInEasing,
+)
 private val TrackWidth = 52.dp
-private val TrackHeight = 34.dp
+private val TrackHeight = 32.dp
 private val TrackRadius = 10.dp
 private val ThumbSize = 26.dp
 private val ThumbRadius = 8.dp
-private val ThumbInset = 4.dp
+private val ThumbInset = 3.dp
+
+/** Where the thumb slides to: 1 is the on edge, 0 the off edge. */
+internal fun switchSlideTarget(checked: Boolean): Float = if (checked) 1f else 0f
 
 /** Where a released drag lands: past halfway is on, anything else is off. */
 internal fun switchCommitTarget(fraction: Float): Boolean = fraction > 0.5f
