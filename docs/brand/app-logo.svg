@@ -26,7 +26,7 @@
 
   <!-- Layer 3: 5 small circles centered on the OUTER ring (distance 184 from center) -->
   <g id="nodes-layer">
-    <circle id="node-1" data-position="top" cx="256.00" cy="72.00" r="26.00" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-1" data-position="top" cx="256.00" cy="72.00" r="26.00" fill="#FFFFFF" stroke="#6E87AB" stroke-width="10.5" />
     <circle id="node-2" data-position="top-right" cx="430.99" cy="199.14" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
     <circle id="node-3" data-position="bottom-right" cx="364.15" cy="404.86" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
     <circle id="node-4" data-position="bottom-left" cx="147.85" cy="404.86" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
