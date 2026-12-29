@@ -32,6 +32,12 @@ enum class Place {
 
     Settings,
     Files,
+
+    /** Blank bottom-bar tabs, placeholders to judge the bar's look; the real
+     * panes above still open from an engine card. */
+    TerminalTab,
+    ScreenTab,
+    FileTab,
     ;
 
     companion object {
@@ -91,7 +97,7 @@ class Nav(initial: List<Place> = listOf(Place.Engines)) {
     /**
      * Shows a top-level tab, replacing whatever history led here.
      *
-     * The bottom bar's two places are peers, not steps: Settings selected
+     * The bottom bar's places are peers, not steps: Settings selected
      * from the bar has only Engines behind it, so back from Settings lands
      * on Engines and back from Engines leaves the app — however deep the
      * history was before the tab was tapped.
@@ -126,9 +132,9 @@ class Nav(initial: List<Place> = listOf(Place.Engines)) {
 }
 
 /** Where a place sits in the bottom bar, or null when it is not a tab. */
-fun Place.tabIndex(): Int? = when (this) {
-    Place.Engines -> 0
-    Place.Settings -> 1
-    else -> null
-}
+val tabPlaces: List<Place> = listOf(
+    Place.Engines, Place.TerminalTab, Place.ScreenTab, Place.FileTab, Place.Settings,
+)
+
+fun Place.tabIndex(): Int? = tabPlaces.indexOf(this).takeIf { it >= 0 }
 

@@ -39,6 +39,21 @@ class BottomNavSnapshots {
     }
 
     @Test
+    fun bottomNavTerminalSelected() = paparazzi.snapshot {
+        AIxodiaTheme {
+            Column(Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .background(MaterialTheme.colorScheme.background),
+                )
+                BottomNavBar(current = Place.TerminalTab, onSelect = {})
+            }
+        }
+    }
+
+    @Test
     fun bottomNavSettingsSelected() = paparazzi.snapshot {
         AIxodiaTheme {
             Column(Modifier.fillMaxWidth()) {

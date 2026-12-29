@@ -138,7 +138,11 @@ class NavTest {
     fun a_swiped_page_settles_on_the_nearest_tab() {
         assertEquals(Place.Engines, tabForPosition(0f))
         assertEquals(Place.Engines, tabForPosition(0.4f))
-        assertEquals(Place.Settings, tabForPosition(0.6f))
-        assertEquals(Place.Settings, tabForPosition(1f))
+        assertEquals(Place.TerminalTab, tabForPosition(0.6f))
+        assertEquals(Place.TerminalTab, tabForPosition(1f))
+        assertEquals(Place.ScreenTab, tabForPosition(2f))
+        assertEquals(Place.FileTab, tabForPosition(3f))
+        assertEquals(Place.Settings, tabForPosition(4f))
+        assertEquals(Place.Settings, tabForPosition(9f))
     }
 }

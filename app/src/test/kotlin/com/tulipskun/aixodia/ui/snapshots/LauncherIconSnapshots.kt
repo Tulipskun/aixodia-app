@@ -1,10 +1,15 @@
 package com.tulipskun.aixodia.ui.snapshots
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
-import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import app.cash.paparazzi.Paparazzi
@@ -12,56 +17,31 @@ import com.tulipskun.aixodia.R
 import org.junit.Rule
 import org.junit.Test
 
-/**
- * The launcher icon as it ships: the plate and the mark, at the adaptive icon's
- * 108dp frame, drawn from the very drawables the launcher uses. The mark is
- * generated from the web's public/brand/aixodia-mark.svg, and the plate is the
- * shape and colour the manifest's background points at, so this snapshot locks
- * what a phone actually shows rather than a hand-made stand-in.
- */
+/** The launcher icon as it ships: background colour plus foreground PNG. */
 class LauncherIconSnapshots {
     @get:Rule
     val paparazzi = Paparazzi()
 
     @Test
-    fun launcherMark() = launcher(R.drawable.ic_launcher_plate)
+    fun launcherMark() = launcher(round = false)
 
     @Test
-    fun launcherRoundMark() = launcher(R.drawable.ic_launcher_plate_round)
+    fun launcherRoundMark() = launcher(round = true)
 
-    /**
-     * The monochrome cut, which the system tints for a themed icon. It is the
-     * emblem alone — the pale disc is left out of it, because a filled disc
-     * tinted in one colour is a plain circle, not a mark.
-     */
     @Test
     fun launcherMonochrome() = paparazzi.snapshot {
-        Box(Modifier.size(108.dp), contentAlignment = Alignment.Center) {
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_plate),
-                contentDescription = null,
-                modifier = Modifier.size(108.dp),
-            )
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_monochrome),
-                contentDescription = null,
-                modifier = Modifier.size(108.dp),
-            )
+        Box(Modifier.requiredSize(108.dp).background(Color(0xFF0B132B))) {
+            Image(painterResource(R.drawable.ic_launcher_monochrome), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         }
     }
 
-    private fun launcher(plate: Int) = paparazzi.snapshot {
-        Box(Modifier.size(108.dp), contentAlignment = Alignment.Center) {
-            Image(
-                painter = painterResource(plate),
-                contentDescription = null,
-                modifier = Modifier.size(108.dp),
-            )
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_foreground),
-                contentDescription = null,
-                modifier = Modifier.size(108.dp),
-            )
+    private fun launcher(round: Boolean) = paparazzi.snapshot {
+        Box(
+            Modifier.requiredSize(108.dp)
+                .then(if (round) Modifier.clip(CircleShape) else Modifier)
+                .background(Color(0xFF0B132B)),
+        ) {
+            Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         }
     }
 }

@@ -22,7 +22,10 @@ import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -39,7 +42,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
- * The two top-level places as a bottom bar: Engines and Settings.
+ * The top-level places as a bottom bar: Engines, Terminal, Screen, File, Settings.
  *
  * They used to hide in a drawer that held nothing else — two destinations
  * behind a menu button and a swipe. A bar says both names all the time and
@@ -54,7 +57,7 @@ import kotlin.math.roundToInt
 fun BottomNavBar(
     current: Place,
     onSelect: (Place) -> Unit,
-    // Fractional page position from the pager (0 = Engines, 1 = Settings);
+    // Fractional page position from the pager (index into tabPlaces);
     // the indicator follows it mid-swipe. Defaults to the selected tab.
     position: Float = (current.tabIndex() ?: 0).toFloat(),
 ) {
@@ -66,28 +69,23 @@ fun BottomNavBar(
                     .fillMaxWidth()
                     .height(72.dp),
             ) {
-                val itemWidth = maxWidth / 2
+                val itemWidth = maxWidth / tabPlaces.size
                 Row(Modifier.fillMaxSize()) {
-                    BottomNavItem(
-                        label = "Engines",
-                        icon = Icons.Default.Devices,
-                        selected = current == Place.Engines,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelect(Place.Engines) },
-                    )
-                    BottomNavItem(
-                        label = "Settings",
-                        icon = Icons.Default.Settings,
-                        selected = current == Place.Settings,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onSelect(Place.Settings) },
-                    )
+                    for (place in tabPlaces) {
+                        BottomNavItem(
+                            label = place.tabLabel(),
+                            icon = place.tabIcon(),
+                            selected = current == place,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSelect(place) },
+                        )
+                    }
                 }
                 // The top line indicator, over the selected tab, following
                 // the pager position so a swipe drags it across.
                 Box(
                     Modifier
-                        .offset(x = itemWidth * position.coerceIn(0f, 1f))
+                        .offset(x = itemWidth * position.coerceIn(0f, (tabPlaces.size - 1).toFloat()))
                         .size(width = itemWidth, height = 3.dp)
                         .background(scheme.primary),
                 )
@@ -132,4 +130,20 @@ private fun BottomNavItem(
 
 /** The tab a fractional pager position settles nearest to. */
 internal fun tabForPosition(position: Float): Place =
-    if (position.roundToInt() >= 1) Place.Settings else Place.Engines
+    tabPlaces[position.roundToInt().coerceIn(0, tabPlaces.size - 1)]
+
+private fun Place.tabLabel(): String = when (this) {
+    Place.Engines -> "Engines"
+    Place.TerminalTab -> "Terminal"
+    Place.ScreenTab -> "Screen"
+    Place.FileTab -> "File"
+    else -> "Settings"
+}
+
+private fun Place.tabIcon(): ImageVector = when (this) {
+    Place.Engines -> Icons.Default.Devices
+    Place.TerminalTab -> Icons.Default.Terminal
+    Place.ScreenTab -> Icons.Default.Monitor
+    Place.FileTab -> Icons.Default.Folder
+    else -> Icons.Default.Settings
+}

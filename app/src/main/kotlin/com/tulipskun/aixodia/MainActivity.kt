@@ -36,6 +36,7 @@ import com.tulipskun.aixodia.ui.display.debugSections
 import com.tulipskun.aixodia.ui.login.LoginScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.files.FilesScreen
+import com.tulipskun.aixodia.ui.nav.BlankTabPage
 import com.tulipskun.aixodia.ui.nav.BottomNavBar
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
@@ -97,12 +98,12 @@ class MainActivity : ComponentActivity() {
                     // keyboard — registers its own handler, and because it is
                     // composed below this one it is asked first.
                     val nav = rememberSaveable(saver = Nav.Saver) { Nav() }
-                    // The two tabs are pages: swipe the content or tap the
+                    // The tabs are pages: swipe the content or tap the
                     // bar, both move the same pager, and the bar's top line
                     // indicator follows its fractional position.
                     val pagerState = rememberPagerState(
                         initialPage = nav.current.tabIndex() ?: 0,
-                        pageCount = { 2 },
+                        pageCount = { 5 },
                     )
                     LaunchedEffect(nav.current) {
                         val index = nav.current.tabIndex()
@@ -141,7 +142,9 @@ class MainActivity : ComponentActivity() {
                         // The tabs are pages: swipe horizontally to change
                         // tab, tap the bar to jump; the indicator follows.
                         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-                          if (page == 0) {
+                          if (page in 1..3) {
+                            BlankTabPage(listOf("Terminal", "Screen", "File")[page - 1])
+                          } else if (page == 0) {
                             EnginesScreen(
                                 engines = c.engines,
                                 settings = c.settings,
@@ -202,11 +205,14 @@ class MainActivity : ComponentActivity() {
                             topLevel = signedIn,
                         )
                         Place.Engines -> Box(Modifier.fillMaxSize()) {}
+                        Place.TerminalTab -> BlankTabPage("Terminal")
+                        Place.ScreenTab -> BlankTabPage("Screen")
+                        Place.FileTab -> BlankTabPage("File")
                       }
                       }
                       }
                       }
-                      // The two top-level places carry the bottom bar; a pane
+                      // The top-level tabs carry the bottom bar; a pane
                       // of one engine does not — it is a place opened from a
                       // card, and back is its way out.
                       if (signedIn && nav.current.tabIndex() != null) {
