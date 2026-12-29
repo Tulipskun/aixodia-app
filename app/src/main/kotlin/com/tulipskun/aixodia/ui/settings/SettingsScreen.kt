@@ -51,7 +51,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -83,6 +82,7 @@ import com.tulipskun.aixodia.HapticStrength
 import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.vibrateHaptic
 import com.tulipskun.aixodia.R
+import com.tulipskun.aixodia.ui.display.AixodiaSwitch
 import com.tulipskun.aixodia.ui.display.TokenField
 import com.tulipskun.aixodia.data.remote.ChatTransport
 import com.tulipskun.aixodia.data.runCatchingCancellable
@@ -116,6 +116,10 @@ fun SettingsScreen(
     onBack: () -> Unit,
     discovery: DaemonDiscovery? = null,
     engines: EngineDirectory? = null,
+    // True when Settings is a bottom-bar tab: its main page has no back
+    // arrow, because the bar is the way out. Opened from the sign-in gate
+    // it keeps the arrow — there is no bar there.
+    topLevel: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     val curEndpoint by settings.endpointFlow.collectAsStateWithLifecycle(initialValue = "")
@@ -160,8 +164,10 @@ fun SettingsScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = { if (page == SettingsPage.Main) onBack() else page = SettingsPage.Main }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    if (!topLevel || page != SettingsPage.Main) {
+                        IconButton(onClick = { if (page == SettingsPage.Main) onBack() else page = SettingsPage.Main }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
                     }
                 },
             )
@@ -260,9 +266,10 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Floating debug menu", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
+                        AixodiaSwitch(
                             checked = debugMode,
                             onCheckedChange = { on -> scope.launch { settings.saveDebugMode(on) } },
+                            contentDescription = "Floating debug menu",
                         )
                     }
                 }
@@ -361,9 +368,10 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Allow direct connections", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
+                        AixodiaSwitch(
                             checked = direct,
                             onCheckedChange = { on -> scope.launch { settings.saveP2pDirect(on) } },
+                            contentDescription = "Allow direct connections",
                         )
                     }
                 }

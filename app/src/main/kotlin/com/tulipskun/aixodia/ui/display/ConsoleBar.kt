@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -27,8 +26,6 @@ import com.tulipskun.aixodia.ui.theme.Space
 
 @Composable
 internal fun ConsoleBar(
-    onMenu: () -> Unit,
-    menuLabel: String,
     actionIcon: ImageVector,
     actionLabel: String,
     onAction: () -> Unit,
@@ -51,11 +48,6 @@ internal fun ConsoleBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s3),
             ) {
-                BarButton(
-                    icon = Icons.Default.Menu,
-                    contentDescription = menuLabel,
-                    onClick = onMenu,
-                )
                 Text(
                     text = "Aixodia",
                     style = MaterialTheme.typography.titleMedium,

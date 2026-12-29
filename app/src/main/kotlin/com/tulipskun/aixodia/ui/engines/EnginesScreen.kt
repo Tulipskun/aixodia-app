@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.RowScope
@@ -21,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,40 +30,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Monitor
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.NavigationDrawerItem
-import androidx.compose.material3.NavigationDrawerItemDefaults
-import com.tulipskun.aixodia.BuildConfig
-import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -85,7 +71,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -173,12 +158,10 @@ fun EnginesScreen(
     readings: EngineReadingsStore,
     history: HistoryApi,
     onOpen: (EngineEntry, EngineDirectory.Probe, Place) -> Unit,
-    onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
     directChannels: StateFlow<Set<String>>,
 ) {
     val scope = rememberCoroutineScope()
-    val drawer = rememberDrawerState(DrawerValue.Closed)
     val snapshots = remember(engines) { engines.observeSnapshot() }
     val snapshot by snapshots.collectAsStateWithLifecycle(EngineDirectory.Snapshot(emptyList(), "", 0))
     val loading = remember { mutableStateOf(true) }
@@ -223,14 +206,11 @@ fun EnginesScreen(
         }
     }
     // Back closes what is drawn over the list before it leaves the app: the
-    // tiles first, then the drawer. Without this, pressing back with a menu up
+    // tiles first. Without this, pressing back with a menu up
     // closed the whole app and the menu went with it — the one screen a reader
     // is most likely to be surprised by, because nothing of the app is left
     // showing when it happens.
     BackHandler(enabled = menuOpen.targetState) { closeMenu() }
-    BackHandler(enabled = drawer.isOpen || drawer.targetValue != DrawerValue.Closed) {
-        scope.launch { drawer.close() }
-    }
 
     // What each card's strip draws. The windows belong to the app, not to this
     // screen: leaving the list for a thread and coming back must not empty them.
@@ -355,80 +335,14 @@ fun EnginesScreen(
             if (menuOpen.targetState) Modifier.blur(BLUR_DP.dp) else Modifier,
         ),
     ) {
-    ModalNavigationDrawer(
-        drawerState = drawer,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                drawerTonalElevation = 0.dp,
-                modifier = Modifier.width(300.dp),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(Space.s3),
-                    verticalArrangement = Arrangement.spacedBy(Space.s1),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = Space.s2, top = Space.s1, bottom = Space.s1),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "AIxodia",
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                "v${BuildConfig.VERSION_NAME}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = { scope.launch { drawer.close() } }) {
-                            Icon(
-                                Icons.Default.Close,
-                                contentDescription = "Close menu",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = Space.s2),
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                    )
-                    DrawerSectionLabel("Navigate")
-                    DrawerNavRow(
-                        icon = Icons.Default.Devices,
-                        label = "Engines",
-                        current = true,
-                        onClick = { scope.launch { drawer.close() } },
-                    )
-                    Spacer(Modifier.weight(1f))
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = Space.s2),
-                        thickness = 0.5.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                    )
-                    DrawerNavRow(
-                        icon = Icons.Default.Settings,
-                        label = "Settings",
-                        current = false,
-                        onClick = { scope.launch { drawer.close() }; onOpenSettings() },
-                    )
-                }
-            }
-        },
-    ) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                // The console's bar: the product, a menu, one control. The list's
+                // The console's bar: the product and one control. The list's
                 // own title sits under it, where the console puts a heading.
                 ConsoleBar(
-                    onMenu = { scope.launch { drawer.open() } },
-                    menuLabel = "Engine menu",
-                 onAction = ::refresh,
+                    onAction = ::refresh,
                     actionLabel = "Refresh engine list",
                     actionIcon = Icons.Default.Refresh,
                 )
@@ -541,7 +455,6 @@ fun EnginesScreen(
                 }
             }
         }
-    }
     }
 
     // The verbs a card has no room for, as buttons over the blurred list.
@@ -766,43 +679,6 @@ fun EnginesScreen(
     }
 
     }
-}
-
-/** A row of the console's drawer: an icon and a name, the current one marked. */
-@Composable
-internal fun DrawerNavRow(
-    icon: ImageVector,
-    label: String,
-    current: Boolean,
-    onClick: () -> Unit,
-) {
-    NavigationDrawerItem(
-        icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
-        label = { Text(label, style = MaterialTheme.typography.titleSmall) },
-        selected = current,
-        onClick = onClick,
-        shape = MaterialTheme.shapes.small,
-        colors = NavigationDrawerItemDefaults.colors(
-            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            unselectedContainerColor = Color.Transparent,
-            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            unselectedTextColor = MaterialTheme.colorScheme.onSurface,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    )
-}
-
-/** A drawer's section heading: the same label the chat list uses over its groups. */
-@Composable
-internal fun DrawerSectionLabel(label: String) {
-    Text(
-        label,
-        modifier = Modifier.padding(start = Space.s3, top = Space.s2, bottom = Space.s1),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
 
 /**

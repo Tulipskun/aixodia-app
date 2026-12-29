@@ -88,6 +88,19 @@ class Nav(initial: List<Place> = listOf(Place.Engines)) {
         return true
     }
 
+    /**
+     * Shows a top-level tab, replacing whatever history led here.
+     *
+     * The bottom bar's two places are peers, not steps: Settings selected
+     * from the bar has only Engines behind it, so back from Settings lands
+     * on Engines and back from Engines leaves the app — however deep the
+     * history was before the tab was tapped.
+     */
+    fun selectTab(place: Place) {
+        places = if (place == Place.Engines) listOf(Place.Engines)
+        else listOf(Place.Engines, place)
+    }
+
     /** Returns to the home screen in one step, however deep the history is. */
     fun home() {
         places = listOf(places.first())

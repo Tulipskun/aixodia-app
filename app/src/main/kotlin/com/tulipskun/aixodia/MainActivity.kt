@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -27,6 +28,7 @@ import com.tulipskun.aixodia.ui.display.debugSections
 import com.tulipskun.aixodia.ui.login.LoginScreen
 import com.tulipskun.aixodia.ui.engines.EnginesScreen
 import com.tulipskun.aixodia.ui.files.FilesScreen
+import com.tulipskun.aixodia.ui.nav.BottomNavBar
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
 import com.tulipskun.aixodia.ui.screen.ScreenHost
@@ -97,14 +99,15 @@ class MainActivity : ComponentActivity() {
                             onSignedIn = { c.chat.reconnect() },
                             onOpenSettings = { nav.open(Place.Settings) },
                         )
-                    } else when (nav.current) {
+                    } else Column(Modifier.fillMaxSize()) {
+                      Box(Modifier.weight(1f)) {
+                      when (nav.current) {
                         Place.Engines -> EnginesScreen(
                             engines = c.engines,
                             settings = c.settings,
                             readings = c.readings,
                             history = c.historyApi,
                             onOpen = { _, _, place -> nav.open(place) },
-                            onOpenSettings = { nav.open(Place.Settings) },
                             onRefresh = c.discovery::refreshNow,
                             directChannels = c.room.directChannels,
                         )
@@ -139,7 +142,16 @@ class MainActivity : ComponentActivity() {
                             onBack = { nav.back() },
                             discovery = c.discovery,
                             engines = c.engines,
+                            topLevel = signedIn,
                         )
+                      }
+                      }
+                      // The two top-level places carry the bottom bar; a pane
+                      // of one engine does not — it is a place opened from a
+                      // card, and back is its way out.
+                      if (signedIn && (nav.current == Place.Engines || nav.current == Place.Settings)) {
+                          BottomNavBar(current = nav.current, onSelect = { nav.selectTab(it) })
+                      }
                     }
                     if (resolved) {
                         val roomState by c.room.state.collectAsStateWithLifecycle(initialValue = c.room.state.value)

@@ -100,6 +100,20 @@ class NavTest {
     }
 
     @Test
+    fun a_bottom_tab_replaces_the_history_and_back_returns_to_engines() {
+        val nav = Nav()
+        nav.open(Place.Terminal)
+        nav.selectTab(Place.Settings)
+        assertEquals(listOf(Place.Engines, Place.Settings), nav.places)
+        assertTrue(nav.back())
+        assertEquals(Place.Engines, nav.current)
+        assertFalse(nav.canGoBack)
+        nav.selectTab(Place.Settings)
+        nav.selectTab(Place.Engines)
+        assertEquals(listOf(Place.Engines), nav.places)
+    }
+
+    @Test
     fun a_saved_history_survives_a_rotation() {
         val nav = Nav()
         nav.open(Place.Terminal)
