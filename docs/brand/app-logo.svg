@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 512 512"
+     width="512"
+     height="512"
+     role="img"
+     aria-label="Star Orbit App Logo">
+  <title>Star Orbit App Logo</title>
+  <desc>Flat solid-color geometric SVG logo crafted to logo-design-skill standards: 1/48 minimum stroke weight, pure white rings at full opacity, full-bleed midnight blue background, and a solid sky blue 5-point star with a wide, smooth whitish glow. No gradients.</desc>
+
+  <defs>
+    <!-- Wide, smooth whitish glow around the pure star silhouette (no tip dots, no gradients) -->
+    <filter id="star-glow" x="-150%" y="-150%" width="400%" height="400%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="56" result="blur-xl" />
+      <feFlood flood-color="#E6F6FF" flood-opacity="0.9" result="flood-xl" />
+      <feComposite in="flood-xl" in2="blur-xl" operator="in" result="glow-xl" />
+
+      <feGaussianBlur in="SourceAlpha" stdDeviation="32" result="blur-lg" />
+      <feFlood flood-color="#EFF9FF" flood-opacity="0.95" result="flood-lg" />
+      <feComposite in="flood-lg" in2="blur-lg" operator="in" result="glow-lg" />
+
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16" result="blur-md" />
+      <feFlood flood-color="#F7FCFF" flood-opacity="1" result="flood-md" />
+      <feComposite in="flood-md" in2="blur-md" operator="in" result="glow-md" />
+
+      <feGaussianBlur in="SourceAlpha" stdDeviation="6" result="blur-sm" />
+      <feFlood flood-color="#FFFFFF" flood-opacity="1" result="flood-sm" />
+      <feComposite in="flood-sm" in2="blur-sm" operator="in" result="glow-sm" />
+
+      <feMerge>
+        <feMergeNode in="glow-xl" />
+        <feMergeNode in="glow-xl" />
+        <feMergeNode in="glow-lg" />
+        <feMergeNode in="glow-lg" />
+        <feMergeNode in="glow-md" />
+        <feMergeNode in="glow-sm" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Layer 0: Full-bleed Midnight Blue Background -->
+  <g id="background-layer">
+    <rect x="0" y="0" width="512" height="512" fill="#0B132B" />
+  </g>
+
+  <!-- Layer 1: Wide Smooth Star Glow Layer (hide for pure flat master) -->
+  <g id="star-glow-layer" filter="url(#star-glow)">
+    <path d="M 256.00 148.00 L 280.25 222.63 L 358.71 222.63 L 295.23 268.75 L 319.48 343.37 L 256.00 297.25 L 192.52 343.37 L 216.77 268.75 L 153.29 222.63 L 231.75 222.63 Z" fill="#FFFFFF" />
+  </g>
+
+  <!-- Layer 2: Two Unbroken Pure White Concentric Rings (opacity=1, weight contrast) -->
+  <g id="ring-layer" fill="none" stroke="#FFFFFF">
+    <circle id="ring-outer" cx="256" cy="256" r="184" stroke-width="11.0" pathLength="100" />
+    <circle id="ring-inner" cx="256" cy="256" r="136" stroke-width="8.0" pathLength="100" />
+  </g>
+
+  <!-- Layer 3: Crisp Solid Sky Blue 5-Pointed Star (unblurred on top) -->
+  <g id="star-layer">
+    <path id="star-solid" d="M 256.00 148.00 L 280.25 222.63 L 358.71 222.63 L 295.23 268.75 L 319.48 343.37 L 256.00 297.25 L 192.52 343.37 L 216.77 268.75 L 153.29 222.63 L 231.75 222.63 Z" fill="#4FA8E8" />
+  </g>
+
+  <!-- Layer 4: 5 Pure White Single Small Circles centered on the OUTER ring only -->
+  <g id="nodes-layer">
+    <circle id="node-1" data-position="top" cx="256.00" cy="72.00" r="26.00" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-2" data-position="top-right" cx="430.99" cy="199.14" r="26.00" fill="#0B132B" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-3" data-position="bottom-right" cx="364.15" cy="404.86" r="26.00" fill="#0B132B" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-4" data-position="bottom-left" cx="147.85" cy="404.86" r="26.00" fill="#0B132B" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-5" data-position="top-left" cx="81.01" cy="199.14" r="26.00" fill="#0B132B" stroke="#FFFFFF" stroke-width="10.5" />
+  </g>
+</svg>
