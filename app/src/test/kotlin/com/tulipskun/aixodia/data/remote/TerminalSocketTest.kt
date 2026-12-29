@@ -110,6 +110,26 @@ class TerminalSocketTest {
     }
 
     @Test
+    fun aStaleListDoesNotCloseTheTabJustOpened() {
+        // The 5s list poll started before the new shell existed, so its
+        // answer lacks the new id. That absence must not close the tab.
+        assertEquals(
+            listOf("a", "b", "t-new"),
+            keepLocalCreations(listed = listOf("a", "b"), localCreated = listOf("t-new")),
+        )
+        // Once listed, no duplicate; a pending blank id adds nothing.
+        assertEquals(
+            listOf("a", "t-new"),
+            keepLocalCreations(listed = listOf("a", "t-new"), localCreated = listOf("t-new", "")),
+        )
+        // A shell that was not created here and is gone stays gone.
+        assertEquals(
+            listOf("a"),
+            keepLocalCreations(listed = listOf("a"), localCreated = emptyList()),
+        )
+    }
+
+    @Test
     fun aClosedTabTheEngineDroppedIsForgotten() {
         val (done, owed) = TerminalSocket.splitClosed(
             listed = setOf("a"),

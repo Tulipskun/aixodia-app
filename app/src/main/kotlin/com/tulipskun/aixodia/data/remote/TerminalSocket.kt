@@ -415,7 +415,7 @@ class TerminalSocket(
             }
             if (pending != null) dropLink(pending, kill = false)
 
-            val link = TabLink("")
+            val link = TabLink("", locallyCreated = true)
             links[""] = link
             activate(link)
             link.open()
@@ -639,6 +639,16 @@ class TerminalSocket(
                 settings.saveTerminalClosedIds(engineKey, closingIds.sorted())
             }
             ids.removeAll(closingIds)
+            // A shell created here while this list was in flight is missing
+            // from the answer through no fault of its own. Keep it (and keep
+            // it marked until a list names it) instead of letting the stale
+            // answer close the tab the user just opened.
+            lock.withLock {
+                val local = links.values.filter { it.locallyCreated && it.id.isNotBlank() }
+                local.forEach { if (it.id in ids) it.locallyCreated = false }
+                val kept = keepLocalCreations(ids, local.map { it.id })
+                ids.clear(); ids.addAll(kept)
+            }
             pids.keys.retainAll(ids.toSet())
             titles.keys.retainAll(ids.toSet())
 
@@ -699,7 +709,7 @@ class TerminalSocket(
             // The engine no longer has these shells. Hang up the links; the shells
             // are already gone, so this only prevents dialing a dead id.
             links.values.toList().forEach { link ->
-                if (link.id.isNotBlank() && link.id !in ids) {
+                if (link.id.isNotBlank() && link.id !in ids && !link.locallyCreated) {
                     link.pause()
                     links.remove(link.id)
                     if (activeLink === link) activeLink = null
@@ -720,7 +730,7 @@ class TerminalSocket(
                 val pending = links[""]
                 if (pending == null) {
                     if (!autoNew) return
-                    val link = TabLink("")
+                    val link = TabLink("", locallyCreated = true)
                     links[""] = link
                     activate(link)
                     link.open()
@@ -840,7 +850,11 @@ class TerminalSocket(
      * One shell and its room stream. Output goes to a channel that survives
      * reconnects; the panel owns the emulator that drains it.
      */
-    private inner class TabLink(var id: String) {
+    private inner class TabLink(var id: String, var locallyCreated: Boolean = false) {
+        // locallyCreated: this shell was asked for here and the engine's list
+        // has not named it yet. A list poll that started before the shell
+        // existed answers without its id; that stale answer must not close
+        // the new tab. Cleared once a list actually names the id.
         /**
          * The scope this link dialled, so a ready frame is saved under the
          * engine that issued it even if the binding has since moved.
@@ -1087,7 +1101,10 @@ class TerminalSocket(
                 val pids = settings.currentTerminalSessionPids(engineKey)
                 lock.withLock {
                     if (engineKey == engineScope) {
-                        _sessions.value = ids
+                        _sessions.value = keepLocalCreations(
+                            ids,
+                            links.values.filter { it.locallyCreated }.map { it.id },
+                        )
                         _sessionPids.value = pids
                     }
                 }
@@ -1198,3 +1215,11 @@ internal fun parseEvent(text: String): TermEvent? {
 /** `{"type":"resize","cols":100,"rows":30}` — both sizes are always sent. */
 internal fun resizeFrame(cols: Int, rows: Int): String =
     JSONObject().put("type", "resize").put("cols", cols).put("rows", rows).toString()
+
+/**
+ * The engine's list, plus shells created here that no list has named yet.
+ * A poll that started before a new shell existed answers without it; the
+ * missing id means "not yet listed", not "gone", so the tab stays.
+ */
+internal fun keepLocalCreations(listed: List<String>, localCreated: List<String>): List<String> =
+    listed + localCreated.filter { it.isNotBlank() && it !in listed }
