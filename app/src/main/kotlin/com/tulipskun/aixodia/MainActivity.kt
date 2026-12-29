@@ -105,10 +105,18 @@ class MainActivity : ComponentActivity() {
                         initialPage = nav.current.tabIndex() ?: 0,
                         pageCount = { 5 },
                     )
+                    // A tap wins over a swipe still in flight: it records
+                    // its target here and animates straight to it, and the
+                    // settle sync below stays out of the way until that
+                    // animation ends. Guarding the animation on
+                    // !isScrollInProgress used to drop such taps entirely,
+                    // then the swipe settling overwrote the tapped tab.
+                    var tapTarget by remember { mutableStateOf<Int?>(null) }
+                    val pagerScope = androidx.compose.runtime.rememberCoroutineScope()
                     LaunchedEffect(nav.current) {
                         val index = nav.current.tabIndex()
                         if (index != null && index != pagerState.currentPage &&
-                            !pagerState.isScrollInProgress
+                            tapTarget == null
                         ) {
                             pagerState.animateScrollToPage(index)
                         }
@@ -116,7 +124,10 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(pagerState) {
                         snapshotFlow { pagerState.isScrollInProgress to pagerState.currentPage }
                             .collect { (scrolling, page) ->
-                                if (!scrolling) {
+                                if (com.tulipskun.aixodia.ui.nav.shouldSyncSettledPage(
+                                        scrolling, tapTarget,
+                                    )
+                                ) {
                                     val place = tabForPosition(page.toFloat())
                                     if (nav.current.tabIndex() != null && nav.current != place) {
                                         nav.selectTab(place)
@@ -218,7 +229,19 @@ class MainActivity : ComponentActivity() {
                       if (signedIn && nav.current.tabIndex() != null) {
                           BottomNavBar(
                               current = nav.current,
-                              onSelect = { nav.selectTab(it) },
+                              onSelect = { place ->
+                                  nav.selectTab(place)
+                                  place.tabIndex()?.let { index ->
+                                      tapTarget = index
+                                      pagerScope.launch {
+                                          try {
+                                              pagerState.animateScrollToPage(index)
+                                          } finally {
+                                              if (tapTarget == index) tapTarget = null
+                                          }
+                                      }
+                                  }
+                              },
                               position = pagerState.currentPage + pagerState.currentPageOffsetFraction,
                           )
                       }

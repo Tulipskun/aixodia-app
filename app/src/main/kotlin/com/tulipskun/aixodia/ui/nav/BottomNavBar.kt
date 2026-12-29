@@ -135,6 +135,17 @@ private fun BottomNavItem(
 internal fun tabForPosition(position: Float): Place =
     tabPlaces[position.roundToInt().coerceIn(0, tabPlaces.size - 1)]
 
+/**
+ * Whether a settled pager page may write back into the selected tab.
+ *
+ * A tap that lands while a swipe is still travelling sets [tapTarget] and
+ * animates to it; the interrupted swipe settling on its own page must not
+ * overwrite that tap. Only a settle with no tap in flight — a plain swipe
+ * coming to rest — syncs the tab.
+ */
+internal fun shouldSyncSettledPage(scrolling: Boolean, tapTarget: Int?): Boolean =
+    !scrolling && tapTarget == null
+
 private fun Place.tabLabel(): String = when (this) {
     Place.Engines -> "Engines"
     Place.TerminalTab -> "Terminal"
