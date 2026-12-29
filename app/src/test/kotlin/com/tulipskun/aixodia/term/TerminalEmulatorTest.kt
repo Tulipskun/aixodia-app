@@ -525,10 +525,9 @@ class TerminalEmulatorTest {
         em.send("\u001bc")
         em.send("root@host:~# ")
 
-        // Keyboard opens: the page shortens and the prompt row moves to history.
         em.resize(40, 8)
-        // The shell got SIGWINCH and repainted its prompt on the short page.
-        em.send("root@host:~# ")
+        // The shell got SIGWINCH and repainted its prompt in place.
+        em.send("\rroot@host:~# ")
         // Keyboard closes: the page grows again.
         em.resize(40, 12)
 
@@ -582,7 +581,7 @@ class TerminalEmulatorTest {
         em.send("\u001b[32m/root >\u001b[0m ")
 
         em.resize(40, 8)
-        em.send("\u001b[32m/root >\u001b[0m ")
+        em.send("\r\u001b[32m/root >\u001b[0m ")
         em.resize(40, 12)
 
         val prompts = em.buffer.lines.filter { it.text() == "/root >" }
@@ -596,5 +595,131 @@ class TerminalEmulatorTest {
             setOf(TerminalColors.indexed(2)),
             green,
         )
+    }
+
+    @Test
+    fun partialScreenShrinkDropsBlanksBelowCursorNotOutputAbove() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        em.send("one\r\ntwo\r\nroot@host:~# ")
+        val before = em.buffer.lines.map { it.text() }
+        em.resize(40, 8)
+        assertEquals("output and prompt stay put while keyboard is up",
+            before.take(8), em.buffer.lines.map { it.text() })
+        assertEquals(2, em.buffer.cursorRow)
+        assertEquals(0, em.buffer.scrollback.size)
+        em.send("\r\u001b[Kroot@host:~# ")
+        em.resize(40, 12)
+        assertEquals(before, em.buffer.lines.map { it.text() })
+        assertEquals(0, em.buffer.scrollback.size)
+    }
+
+    @Test
+    fun promptNearBottomWithBlanksBelowSurvivesRoundTrip() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        for (i in 1..7) em.send("line $i\r\n")
+        em.send("root@host:~# ")
+        val before = em.buffer.lines.map { it.text() }
+        em.resize(40, 8)
+        assertEquals(before.take(8), em.buffer.lines.map { it.text() })
+        em.send("\rroot@host:~# ")
+        em.resize(40, 12)
+        assertEquals(before, em.buffer.lines.map { it.text() })
+        assertEquals(0, em.buffer.scrollback.size)
+        assertEquals(7, em.buffer.cursorRow)
+    }
+
+    @Test
+    fun wrappedPromptSurvivesRoundTrip() {
+        val (em, _) = emulator(cols = 20, rows = 12)
+        em.send("out\r\n")
+        em.send("root@very-long-hostname:~# echo hello")
+        val before = em.buffer.lines.map { it.text() }
+        em.resize(20, 8)
+        assertEquals(before.take(8), em.buffer.lines.map { it.text() })
+        // readline redraw: up to prompt start, clear, repaint both rows
+        em.send("\r\u001b[1A\u001b[K" + before[1])
+        em.send("\r\n\u001b[K" + before[2])
+        em.resize(20, 12)
+        assertEquals(before, em.buffer.lines.map { it.text() })
+        assertEquals(0, em.buffer.scrollback.size)
+    }
+
+    @Test
+    fun rapidResizesAndGrowThenShrinkKeepPage() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        for (i in 1..11) em.send("line $i\r\n")
+        em.send("root@host:~# ")
+        val before = em.buffer.lines.map { it.text() }
+        em.resize(40, 8); em.resize(40, 6); em.resize(40, 10)
+        em.send("\rroot@host:~# ")
+        em.resize(40, 12)
+        assertEquals(before, em.buffer.lines.map { it.text() })
+        assertEquals(0, em.buffer.scrollback.size)
+        // grow then shrink again (keyboard bounce), repaint late
+        em.resize(40, 8)
+        em.resize(40, 12)
+        em.send("\rroot@host:~# ")
+        assertEquals(before, em.buffer.lines.map { it.text() })
+        assertEquals(0, em.buffer.scrollback.size)
+    }
+
+    @Test
+    fun historyIsNotPulledDownOnGrowOfPartialScreen() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        for (i in 1..20) em.send("old $i\r\n")
+        em.send("\u001b[H\u001b[2Jroot@host:~# ")
+        val history = em.buffer.scrollback.size
+        em.resize(40, 8)
+        em.resize(40, 12)
+        assertEquals("prompt stays at top", "root@host:~#", em.buffer.lines[0].text())
+        assertEquals(history, em.buffer.scrollback.size)
+        assertEquals(0, em.buffer.cursorRow)
+    }
+
+    @Test
+    fun alternateScreenResizeKeepsTopAnchor() {
+        val (em, _) = emulator(cols = 40, rows = 12)
+        em.send("shell\r\nroot@host:~# ")
+        em.send("\u001b[?1049h")
+        for (i in 1..11) em.send("app $i\r\n")
+        em.send("app 12")
+        em.resize(40, 8)
+        // Cursor/status row survives the shrink before any repaint arrives.
+        assertEquals("app 5", em.buffer.lines[0].text())
+        assertEquals("app 12", em.buffer.lines[7].text())
+        assertEquals(7, em.buffer.cursorRow)
+        em.resize(40, 12)
+        assertEquals("app 5", em.buffer.lines[0].text())
+        em.send("\u001b[?1049l")
+        assertEquals("shell", em.buffer.lines[0].text())
+        assertEquals("root@host:~#", em.buffer.lines[1].text())
+    }
+
+    @Test
+    fun promptStaysVisibleThroughKeyboardAnimationFrames() {
+        // 12-row grid, 50px cells; keyboard takes the view 600 -> 200px
+        // frame by frame while the grid waits for the settle.
+        for (cursorRow in listOf(0, 2, 7, 11)) {
+            for (height in 600 downTo 200 step 25) {
+                val pan = terminalPanPx(0f, height, 12, 50f, cursorRow)
+                val top = pan + cursorRow * 50f
+                assertTrue("cursor row $cursorRow visible at height $height (top=$top)",
+                    top >= 0f && top + 50f <= height)
+            }
+            // ...and back down as the keyboard closes over an 8-row grid.
+            for (height in 200..600 step 25) {
+                val row = minOf(cursorRow, 7)
+                val pan = terminalPanPx(0f, height, 8, 50f, row)
+                val top = pan + row * 50f
+                assertTrue("cursor row $row visible at height $height (top=$top)",
+                    top >= 0f && top + 50f <= height)
+            }
+        }
+        // A partial page does not move at all until the keyboard reaches it.
+        assertEquals(0f, terminalPanPx(0f, 400, 12, 50f, 2))
+        assertEquals(0f, terminalPanPx(0f, 600, 8, 50f, 2))
+        // A full page rides the keyboard edge both ways.
+        assertEquals(-200f, terminalPanPx(0f, 400, 12, 50f, 11))
+        assertEquals(200f, terminalPanPx(0f, 600, 8, 50f, 7))
     }
 }

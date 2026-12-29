@@ -43,6 +43,41 @@ import androidx.core.view.WindowInsetsCompat
 private const val RESIZE_SETTLE_MS = 60L
 
 /**
+ * Where the grid's top sits while the keyboard animates and the layout has
+ * changed size but the grid deliberately has not (see the settle above).
+ *
+ * The anchor is the cursor row, not the page bottom. Bottom-anchoring a
+ * partial page — prompt near the top, blank rows under it — shoves the
+ * whole page up by the keyboard's height, so the prompt leaves the top of
+ * the view for the length of the animation and only reappears once the
+ * settled resize lands: the prompt visibly vanishes and comes back.
+ *
+ * Shrinking: shift up only once the keyboard would actually cover the
+ * cursor, and then only enough to keep it riding the keyboard's top edge.
+ * Growing: a cursor on the last row rides the falling keyboard down;
+ * a partial page stays exactly where it was.
+ */
+internal fun terminalPanPx(
+    scrollTopPx: Float,
+    viewHeight: Int,
+    gridRows: Int,
+    cellHeight: Float,
+    cursorRow: Int,
+): Float {
+    if (scrollTopPx > 0f || viewHeight <= 0 || gridRows <= 0 || cellHeight <= 0f) {
+        return scrollTopPx
+    }
+    val gridHeight = gridRows * cellHeight
+    return if (gridHeight > viewHeight) {
+        minOf(0f, viewHeight - (cursorRow + 1) * cellHeight)
+    } else if (cursorRow >= gridRows - 1) {
+        viewHeight - gridHeight
+    } else {
+        0f
+    }
+}
+
+/**
  * How long after a tap on the chrome to ask for the keyboard again. Moving
  * focus off a text editor makes the system hide the IME on its own; asking
  * once immediately can race that hide, so the request is repeated a moment
@@ -926,17 +961,11 @@ class TerminalView @JvmOverloads constructor(
         // While the keyboard animates, the layout has already changed size
         // but the grid deliberately has not (see onSizeChanged's settle):
         // the page is taller or shorter than the view for a few frames.
-        // Painting it from the top clips the prompt off the bottom as the
-        // keyboard rises — the text reads as pushed away and gone — and
-        // leaves a blank band under it as the keyboard falls. A reader at
-        // the live bottom is anchored there instead: the page's last row
-        // stays on the view's last pixel until the settled resize lands.
-        val gridHeight = buffer.lines.size * cellHeight
-        val pan = if (scrollTopPx <= 0f && height > 0 && gridHeight > 0f) {
-            scrollTopPx + (height - gridHeight)
-        } else {
-            scrollTopPx
-        }
+        // The pan anchors on the cursor row (see terminalPanPx) so the
+        // prompt stays on screen through every frame of the animation.
+        val pan = terminalPanPx(
+            scrollTopPx, height, buffer.lines.size, cellHeight, buffer.cursorRow,
+        )
         val cache = gridCache
         val cacheHit = cache != null && cacheVersion == contentVersion &&
             cacheWidth == width && cacheHeight == height && cachePan == pan

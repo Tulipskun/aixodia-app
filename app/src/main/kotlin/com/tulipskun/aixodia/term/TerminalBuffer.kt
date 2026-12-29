@@ -306,45 +306,14 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
     var cursorRow = 0
 
     /**
-     * Rows the cursor sits above the top of the page, if the page shrank under
-     * it — the keyboard is up and the shell is still writing on the line it
-     * believes is on screen. A grow hands these back, so the cursor lands where
-     * the content put it instead of that many rows further down.
+     * Rows a shrink pushed into history that a later grow has not handed
+     * back yet. A grow reveals exactly those above the content and pads
+     * the rest below it, so a partial page does not haul old history down
+     * over the prompt just because the keyboard closed.
      */
-    private var cursorAboveTop = 0
+    private var resizePushedRows = 0
+    private var resizeDroppedBlanks = 0
 
-    /**
-     * Rows the last shrink pushed into history. Only one of them can be a
-     * stale copy: the cursor's own row, and only when the shrink pushed the
-     * cursor itself off the top of the page ([cursorAboveTop] > 0) — then
-     * the shell's SIGWINCH repaint paints that line again at the clamped
-     * cursor, and keeping both would show the prompt twice after the
-     * keyboard closes. Every other pushed row is real output that happens
-     * to sit above the short page; dropping those on the first repainted
-     * glyph is what ate the top of a full screen every time the keyboard
-     * opened, so the text was simply gone when it closed again.
-     */
-    private var pushedRows = 0
-
-    /** The shell painted a cell on the short page. */
-    fun noteWritten() {
-        if (pushedRows == 0 && cursorAboveTop == 0) return
-        if (cursorAboveTop > 0 && scrollback.isNotEmpty()) {
-            // The cursor's row in history, [cursorAboveTop] from its end,
-            // is the line being repainted. The blank rows between it and
-            // the live page were below the prompt; left in history they
-            // would be pulled back *above* the repainted prompt on the
-            // next grow. Non-blank rows there are content and stay.
-            val cursorIndex = scrollback.size - cursorAboveTop
-            if (cursorIndex in scrollback.indices) {
-                var end = cursorIndex + 1
-                while (end < scrollback.size && scrollback[end].isBlank()) end++
-                scrollback.subList(cursorIndex, end).clear()
-            }
-        }
-        pushedRows = 0
-        cursorAboveTop = 0
-    }
     var scrollTop = 0
     var scrollBottom = rows - 1
 
@@ -388,8 +357,8 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
         scrollback.clear()
         cursorCol = 0
         cursorRow = 0
-        cursorAboveTop = 0
-        pushedRows = 0
+        resizePushedRows = 0
+        resizeDroppedBlanks = 0
         scrollTop = 0
         scrollBottom = rows - 1
     }
@@ -480,66 +449,76 @@ class TerminalBuffer(var columns: Int, var rows: Int, private val scrollbackLimi
     }
 
     /**
-     * Resize the screen, revealing history above its content.
+     * Resize the screen around the cursor.
      *
-     * A terminal is read from the bottom: the prompt is the last row and output
-     * leaves off the top. So a screen that gains rows takes the newest lines back
-     * out of the scrollback and puts them *above* the content, which keeps the
-     * line the shell is writing on where the reader left it.
+     * A shrink first drops blank rows below the cursor: a partial page
+     * (prompt near the top, empty rows under it) keeps every line exactly
+     * where it was while the keyboard is up, instead of pushing output
+     * into history and relying on the shell's repaint to recreate the
+     * prompt. Only when the cursor itself would fall off the bottom do
+     * rows leave the top into history, and a grow hands back exactly the
+     * rows a shrink pushed ([resizePushedRows]) before padding below.
      *
-     * Once the history is spent the new rows belong *under* the content. Padding
-     * above instead slid a screen that had never scrolled down the view, leaving
-     * the top of it — where the first messages are — blank, and a fresh session
-     * looking like a page that had been scrolled into the middle of itself.
-     *
-     * A screen that loses rows loses them off the top, into the history.
-     *
-     * The cursor travels with the rows the content gained from the history so it
-     * keeps the same distance from the bottom edge, which is the line the shell
-     * believes it is still writing on.
-     *
-     * The alternate screen is a program's own canvas. It repaints from its
-     * top-left corner the moment the size arrives, so it keeps the top anchor and
-     * nothing is moved between it and a history it does not have.
+     * The alternate screen is a program's own canvas: top anchor, truncate
+     * or pad at the bottom, it repaints on SIGWINCH.
      */
     fun resize(newColumns: Int, newRows: Int) {
         columns = newColumns
         rows = newRows
         for (row in lines) row.resize(newColumns)
-        // History rows are now painted, so they must follow a rotation too;
-        // otherwise an old-width row stops short of the right edge.
         for (row in scrollback) row.resize(newColumns)
-        var shifted = 0
         if (keepScrollback) {
-            while (lines.size < newRows && scrollback.isNotEmpty()) {
-                lines.add(0, scrollback.removeAt(scrollback.lastIndex))
-                shifted++
+            var excess = lines.size - newRows
+            while (excess > 0 && lines.lastIndex > cursorRow && lines.last().isBlank()) {
+                lines.removeAt(lines.lastIndex)
+                excess--
+                resizeDroppedBlanks++
             }
-            while (lines.size < newRows) lines.add(blankRow())
-            while (lines.size > newRows) {
+            while (excess > 0) {
                 scrollback.add(lines.removeAt(0))
                 trimScrollback()
-                shifted--
-                pushedRows++
+                excess--
+                resizePushedRows++
+                cursorRow--
             }
-            // Rows handed back on a grow have been accounted for: a later
-            // repaint must not drop them from history a second time.
-            if (shifted > 0) pushedRows = 0
+            var add = newRows - lines.size
+            // Pad back blanks a shrink dropped first; reveal history for
+            // rows a shrink pushed, or for a genuinely taller screen whose
+            // cursor sits on the bottom row with history above it.
+            val pad = minOf(add, resizeDroppedBlanks)
+            resizeDroppedBlanks -= pad
+            val revealCap = if (cursorRow >= lines.lastIndex) {
+                maxOf(resizePushedRows, add - pad)
+            } else {
+                resizePushedRows
+            }
+            val reveal = minOf(add - pad, revealCap, scrollback.size)
+            repeat(reveal) {
+                lines.add(0, scrollback.removeAt(scrollback.lastIndex))
+                cursorRow++
+            }
+            resizePushedRows = (resizePushedRows - reveal).coerceAtLeast(0)
+            add -= reveal
+            while (add > 0) {
+                lines.add(blankRow())
+                add--
+            }
         } else {
             while (lines.size < newRows) lines.add(blankRow())
-            while (lines.size > newRows) lines.removeAt(lines.lastIndex)
+            // Never truncate the cursor row away: a TUI's prompt/status
+            // line is usually on it, and the repaint that would redraw it
+            // is a network round trip away. Drop from the top instead so
+            // it stays on screen through the resize.
+            var excess = lines.size - newRows
+            val dropTop = minOf(excess, (cursorRow - (newRows - 1)).coerceAtLeast(0))
+            repeat(dropTop) { lines.removeAt(0) }
+            cursorRow -= dropTop
+            excess -= dropTop
+            while (excess > 0) {
+                lines.removeAt(lines.lastIndex)
+                excess--
+            }
         }
-        // The cursor moves with the content. It is kept as an absolute row, so a
-        // cursor pushed off the top by a short page is remembered rather than
-        // clamped away: the keyboard coming back hands those rows over again and
-        // the cursor returns to the line it was on, instead of that many rows
-        // down the page where the shell would then paint a second prompt.
-        // Absolute row of the cursor: the rows it is above the page, plus where
-        // the page shows it. The content's move applies to that, not to the
-        // clamped copy, so nothing is lost while the page is short.
-        val absolute = cursorRow - cursorAboveTop + shifted
-        cursorAboveTop = (-absolute).coerceAtLeast(0)
-        cursorRow = absolute + cursorAboveTop
         scrollTop = 0
         scrollBottom = newRows - 1
         cursorRow = cursorRow.coerceIn(0, newRows - 1)
