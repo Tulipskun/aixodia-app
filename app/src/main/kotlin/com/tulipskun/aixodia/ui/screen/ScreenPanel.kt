@@ -266,7 +266,11 @@ fun ScreenPanel(
         socket.stream.collect { event ->
             when (event) {
                 is ScreenSocket.Event.Ready -> {
-                    clearPicture()
+                    // The last picture stays up across a redial: the keyframe
+                    // requested below repaints it whole, and clearing here
+                    // only bought a black flash on every reconnect. A codec
+                    // or size change is handled by the frame events.
+                    centredArrow = false
                     val greeting = event.hello
                     connected = true
                     failure = null
@@ -338,12 +342,17 @@ fun ScreenPanel(
                     view?.invalidateFrame()
                 }
                 is ScreenSocket.Event.Failed -> {
+                    // A drop is not the end: the socket redials on its own
+                    // with backoff. Keep the last frame on screen and say
+                    // reconnecting over it, instead of clearing to a black
+                    // pane with a dead-end error — a slow network must look
+                    // like a pause, not a cancellation.
                     failure = event.reason
-                    clearPicture()
+                    connected = false
                 }
                 ScreenSocket.Event.Closed -> {
                     failure = failure ?: "the screen link closed"
-                    clearPicture()
+                    connected = false
                 }
             }
         }
@@ -468,7 +477,39 @@ fun ScreenPanel(
             )
             val problem = failure
             when {
-                problem != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(problem, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+                problem != null && hasPicture -> Box(
+                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Row(
+                        Modifier.clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Reconnecting…",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+                problem != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator()
+                        Text(problem, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Reconnecting automatically…",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
                 !hasPicture -> Box(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
                     contentAlignment = Alignment.Center,

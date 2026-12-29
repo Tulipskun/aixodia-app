@@ -153,12 +153,41 @@ private suspend fun RoomStream.writePacket(kind: RoomKind, bytes: ByteString) {
 
 internal data class RoomMessage(val kind: RoomKind, val bytes: ByteString)
 
-/** Terminal and screen keep their text/binary messages on a logical room stream. */
+/** The client closed this stream itself; not a network failure to report. */
+internal class RoomClientClosedException : IOException("Room stream closed by client")
+
+/**
+ * Terminal and screen keep their text/binary messages on a logical room stream.
+ *
+ * The outgoing queue is bounded, and a slow network fills it: the writer waits
+ * on room credits while input keeps arriving. A full queue must degrade, not
+ * kill the stream — it used to close() here, which surfaced as a terminal
+ * "Room stream cancelled" black screen from nothing but a slow link and a
+ * busy trackpad. Messages carrying a coalesce key (pointer moves: only the
+ * latest position matters) replace their queued predecessor and are the first
+ * evicted under pressure; anything else that still cannot queue is dropped
+ * and reported false to its caller rather than tearing the session down.
+ */
 internal class RoomSocket(private val stream: RoomStream, scope: CoroutineScope) {
-    private val output = Channel<RoomMessage>(64)
+    private data class Queued(val message: RoomMessage, val coalesceKey: String?)
+
+    private val queueLock = Any()
+    private val queue = ArrayDeque<Queued>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var closed = false
+
     private val writer = scope.launch {
         try {
-            for ((kind, bytes) in output) {
+            while (true) {
+                val next = synchronized(queueLock) {
+                    if (queue.isEmpty()) null else queue.removeFirst()
+                }
+                if (next == null) {
+                    if (closed) break
+                    wake.receive()
+                    continue
+                }
+                val (kind, bytes) = next.message
                 val parts = Buffer().write(bytes)
                 while (parts.size > ROOM_MAX_PAYLOAD) {
                     stream.send(RoomKind.DATA, parts.readByteString(ROOM_MAX_PAYLOAD.toLong()))
@@ -169,19 +198,27 @@ internal class RoomSocket(private val stream: RoomStream, scope: CoroutineScope)
             throw err
         } catch (err: IOException) {
             stream.close(err)
-        } finally {
-            output.cancel()
         }
     }
 
-    fun send(text: String): Boolean = send(RoomMessage(RoomKind.TEXT, text.encodeUtf8()))
-    fun send(bytes: ByteString): Boolean = send(RoomMessage(RoomKind.BINARY, bytes))
+    fun send(text: String, coalesceKey: String? = null): Boolean =
+        send(RoomMessage(RoomKind.TEXT, text.encodeUtf8()), coalesceKey)
 
-    private fun send(message: RoomMessage): Boolean {
-        if (message.bytes.size > MAX_INPUT_MESSAGE) return false
-        if (output.trySend(message).isSuccess) return true
-        close()
-        return false
+    fun send(bytes: ByteString): Boolean = send(RoomMessage(RoomKind.BINARY, bytes), null)
+
+    private fun send(message: RoomMessage, coalesceKey: String?): Boolean {
+        if (message.bytes.size > MAX_INPUT_MESSAGE || closed) return false
+        synchronized(queueLock) {
+            if (coalesceKey != null) queue.removeAll { it.coalesceKey == coalesceKey }
+            if (queue.size >= MAX_QUEUED_MESSAGES) {
+                val evict = queue.indexOfFirst { it.coalesceKey != null }
+                if (evict >= 0) queue.removeAt(evict)
+            }
+            if (queue.size >= MAX_QUEUED_MESSAGES) return false
+            queue.addLast(Queued(message, coalesceKey))
+        }
+        wake.trySend(Unit)
+        return true
     }
 
     suspend fun receive(): RoomMessage? {
@@ -203,8 +240,11 @@ internal class RoomSocket(private val stream: RoomStream, scope: CoroutineScope)
     }
 
     fun close() {
-        output.cancel()
+        closed = true
+        wake.trySend(Unit)
         writer.cancel()
-        stream.close()
+        stream.close(RoomClientClosedException())
     }
 }
+
+private const val MAX_QUEUED_MESSAGES = 64

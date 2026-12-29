@@ -298,7 +298,12 @@ class ScreenSocket(
             } catch (e: CancellationException) {
                 cancelled = e
             } catch (e: Exception) {
-                markFailed(e)
+                // A close this client asked for (leaving, backgrounding, a
+                // redial replacing the link) is not a failure to show: it
+                // used to land in the pane as "Room stream cancelled" over
+                // a black screen. Only a drop nobody asked for is reported,
+                // and the loop below redials it either way.
+                if (coroutine.isActive && e !is RoomClientClosedException) markFailed(e)
             }
             link?.let(::closeLink)
             cancelled?.let { throw it }
@@ -391,8 +396,17 @@ class ScreenSocket(
         while (events.tryReceive().isSuccess) { /* The previous view has ended. */ }
     }
 
-    /** Pointer moved. Coordinates are in the captured screen's pixels. */
-    fun move(x: Int, y: Int) = send("""{"type":"move","x":$x,"y":$y}""")
+    /**
+     * Pointer moved. Coordinates are in the captured screen's pixels.
+     *
+     * Coalesced in the outgoing queue: on a slow link a trackpad drag produces
+     * moves far faster than credits return, and only the latest position is
+     * worth sending. Queueing every one is what used to fill the queue and
+     * get the whole stream cancelled.
+     */
+    fun move(x: Int, y: Int) {
+        socket?.send("""{"type":"move","x":$x,"y":$y}""", coalesceKey = "move")
+    }
 
     /**
      * Asks for every tile again.
