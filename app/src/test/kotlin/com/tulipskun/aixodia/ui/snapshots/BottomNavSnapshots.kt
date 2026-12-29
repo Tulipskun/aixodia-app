@@ -53,6 +53,23 @@ class BottomNavSnapshots {
         }
     }
 
+    // Mid-swipe between Engines and Terminal: both tabs' icon/label colours
+    // sit halfway between selected and unselected, tracking the drag.
+    @Test
+    fun bottomNavMidSwipe() = paparazzi.snapshot {
+        AIxodiaTheme {
+            Column(Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .background(MaterialTheme.colorScheme.background),
+                )
+                BottomNavBar(current = Place.Engines, onSelect = {}, position = 0.5f)
+            }
+        }
+    }
+
     @Test
     fun bottomNavSettingsSelected() = paparazzi.snapshot {
         AIxodiaTheme {

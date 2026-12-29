@@ -1,7 +1,5 @@
 package com.tulipskun.aixodia.ui.nav
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -36,9 +34,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -71,11 +71,15 @@ fun BottomNavBar(
             ) {
                 val itemWidth = maxWidth / tabPlaces.size
                 Row(Modifier.fillMaxSize()) {
-                    for (place in tabPlaces) {
+                    for ((index, place) in tabPlaces.withIndex()) {
                         BottomNavItem(
                             label = place.tabLabel(),
                             icon = place.tabIcon(),
                             selected = current == place,
+                            // Colour tracks the swipe itself: fully selected at
+                            // this tab's position, fading to unselected one
+                            // page away, interpolated every frame of the drag.
+                            selectionFraction = (1f - abs(position - index)).coerceIn(0f, 1f),
                             modifier = Modifier.weight(1f),
                             onClick = { onSelect(place) },
                         )
@@ -100,15 +104,14 @@ private fun BottomNavItem(
     label: String,
     icon: ImageVector,
     selected: Boolean,
+    selectionFraction: Float,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val color by animateColorAsState(
-        targetValue = if (selected) scheme.primary else scheme.onSurfaceVariant,
-        animationSpec = tween(durationMillis = 200),
-        label = "bottomNavItemColor",
-    )
+    // No timed animation: the pager position drives the colour directly,
+    // so it changes in step with the finger instead of lagging behind.
+    val color = lerp(scheme.onSurfaceVariant, scheme.primary, selectionFraction)
     Column(
         modifier = modifier
             .fillMaxHeight()

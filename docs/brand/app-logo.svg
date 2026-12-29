@@ -6,7 +6,7 @@
      role="img"
      aria-label="Star Orbit App Logo">
   <title>Star Orbit App Logo</title>
-  <desc>Flat solid-color geometric SVG logo crafted to logo-design-skill standards: 1/48 minimum stroke weight, blue-grey #4A6080 rings and nodes so the solid sky blue star is the focal point, full-bleed midnight blue background, no glow, no gradients. Nodes centered on the outer ring (r=184).</desc>
+  <desc>Flat solid-color geometric SVG logo crafted to logo-design-skill standards: 1/48 minimum stroke weight, brighter blue-grey #6E87AB rings and hollow-node strokes, white solid top node so the solid sky blue star is the focal point, full-bleed midnight blue background, no glow, no gradients. Nodes centered on the outer ring (r=184).</desc>
 
   <!-- Layer 0: Full-bleed Midnight Blue Background -->
   <g id="background-layer">
@@ -14,7 +14,7 @@
   </g>
 
   <!-- Layer 1: Two blue-grey concentric rings, stroke centered on r=184/136 -->
-  <g id="ring-layer" fill="none" stroke="#4A6080">
+  <g id="ring-layer" fill="none" stroke="#6E87AB">
     <circle id="ring-outer" cx="256" cy="256" r="184" stroke-width="11.0" pathLength="100" />
     <circle id="ring-inner" cx="256" cy="256" r="136" stroke-width="8.0" pathLength="100" />
   </g>
@@ -26,10 +26,10 @@
 
   <!-- Layer 3: 5 small circles centered on the OUTER ring (distance 184 from center) -->
   <g id="nodes-layer">
-    <circle id="node-1" data-position="top" cx="256.00" cy="72.00" r="26.00" fill="#4A6080" stroke="#4A6080" stroke-width="10.5" />
-    <circle id="node-2" data-position="top-right" cx="430.99" cy="199.14" r="26.00" fill="#0B132B" stroke="#4A6080" stroke-width="10.5" />
-    <circle id="node-3" data-position="bottom-right" cx="364.15" cy="404.86" r="26.00" fill="#0B132B" stroke="#4A6080" stroke-width="10.5" />
-    <circle id="node-4" data-position="bottom-left" cx="147.85" cy="404.86" r="26.00" fill="#0B132B" stroke="#4A6080" stroke-width="10.5" />
-    <circle id="node-5" data-position="top-left" cx="81.01" cy="199.14" r="26.00" fill="#0B132B" stroke="#4A6080" stroke-width="10.5" />
+    <circle id="node-1" data-position="top" cx="256.00" cy="72.00" r="26.00" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="10.5" />
+    <circle id="node-2" data-position="top-right" cx="430.99" cy="199.14" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
+    <circle id="node-3" data-position="bottom-right" cx="364.15" cy="404.86" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
+    <circle id="node-4" data-position="bottom-left" cx="147.85" cy="404.86" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
+    <circle id="node-5" data-position="top-left" cx="81.01" cy="199.14" r="26.00" fill="#0B132B" stroke="#6E87AB" stroke-width="10.5" />
   </g>
 </svg>
