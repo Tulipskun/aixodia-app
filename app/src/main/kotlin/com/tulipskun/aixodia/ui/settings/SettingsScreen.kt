@@ -266,6 +266,26 @@ fun SettingsScreen(
                         )
                     }
                 }
+                val nativeDbt by settings.nativeDbtFlow.collectAsStateWithLifecycle(initialValue = false)
+                SectionCard(
+                    "Local terminal",
+                    "Native DBT compiles guest blocks to host machine code (W^X cache). " +
+                        "Experimental, off by default; restart the app after toggling. " +
+                        "If the device denies executable anonymous memory, the shell " +
+                        "falls back to tier-1 DBT automatically.",
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Native DBT (experimental)", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = nativeDbt,
+                            onCheckedChange = { on -> scope.launch { settings.saveNativeDbt(on) } },
+                        )
+                    }
+                }
                 SectionCard("App update", "") {
                     UpdateRow(settings)
                 }

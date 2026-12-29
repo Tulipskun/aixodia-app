@@ -1,6 +1,7 @@
 package com.tulipskun.aixodia.local
 
 import android.content.Context
+import com.tulipskun.aixodia.SettingsStore
 import com.tulipskun.aixodia.data.remote.TabEvent
 import com.tulipskun.aixodia.data.remote.TermEvent
 import com.tulipskun.aixodia.data.remote.TermState
@@ -100,6 +101,10 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
     /** Identity (DNS/timezone) is refreshed once per backend open. */
     @Volatile
     private var identityRefreshed = false
+
+    /** Native DBT gate is applied once, before the first shell slice. */
+    @Volatile
+    private var nativeGateApplied = false
 
     private var pumpJob: Job? = null
 
@@ -299,7 +304,10 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
             failLocked(session, "Failed to load local runtime: ${loadError.message ?: loadError}")
             return
         }
-        if (!LocalRuntime.isInstalled(appContext)) {
+        if (!LocalRuntime.isInstalled(appContext) || RootfsInstaller.needsMigration(appContext)) {
+            if (RootfsInstaller.needsMigration(appContext)) {
+                emitLine(session, "Upgrading rootfs to the packaged generation (keeping /root and /home)...")
+            }
             // Cancellation: closing the backend cancels [scope]; the
             // installer polls this between download chunks / tar entries
             // and abandons the staging tree, leaving any previous rootfs
@@ -328,6 +336,24 @@ class LocalTerminalBackend(context: Context) : TerminalBackend {
             identityRefreshed = true
             RootfsInstaller.refreshIdentity(appContext)
                 .onFailure { emitLine(session, "Identity refresh skipped: ${it.message ?: it}") }
+        }
+        // Native DBT gate: arm before the first guest slice (the
+        // runtime reads it once per process). Probe denial leaves
+        // tier-1 DBT running; say so in the terminal instead of
+        // failing the shell.
+        if (!nativeGateApplied) {
+            nativeGateApplied = true
+            val wantNative = runCatching { SettingsStore(appContext).nativeDbt() }
+                .getOrDefault(false)
+            if (wantNative) {
+                val armed = runCatching { LocalRuntime.nativeSetNativeEnabled(true) }
+                    .getOrDefault(false)
+                emitLine(
+                    session,
+                    if (armed) "[aixodia] native DBT armed (W^X probe ok)"
+                    else "[aixodia] native DBT unavailable (W^X probe denied); tier-1 DBT",
+                )
+            }
         }
         val h = LocalRuntime.nativeCreate(LocalRuntime.rootfsDir(appContext).absolutePath)
         if (h == 0L) {

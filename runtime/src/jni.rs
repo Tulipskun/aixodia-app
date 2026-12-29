@@ -205,3 +205,91 @@ pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeWriteStdin
     }
     0
 }
+
+/// W^X probe + native DBT gate. The runtime reads AIXODIA_NATIVE once
+/// per process (OnceLock), so this must run before the first guest
+/// slice. If anonymous mmap cannot flip RW -> RX (SELinux/Play policy
+/// on some devices), we refuse to arm the gate and tier-1 DBT keeps
+/// running — the shell must never die because an optimization is
+/// unavailable. If a device passes the 4 KiB probe but denies the
+/// 4 MiB cache, runtime.rs disables the native tier fallibly and
+/// tier-1 DBT keeps running.
+#[no_mangle]
+pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeSetNativeEnabled(
+    _env: JEnv,
+    _: JObj,
+    enabled: u8,
+) -> u8 {
+    if enabled == 0 {
+        std::env::remove_var("AIXODIA_NATIVE");
+        return 0;
+    }
+    if !probe_wx() {
+        std::env::remove_var("AIXODIA_NATIVE");
+        return 0;
+    }
+    std::env::set_var("AIXODIA_NATIVE", "1");
+    1
+}
+
+fn probe_wx() -> bool {
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_EXEC: i32 = 4;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    unsafe {
+        let p = mmap(
+            std::ptr::null_mut(),
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p.is_null() || p as isize == -1 {
+            return false;
+        }
+        // Write a return instruction pattern, then flip to RX: the exact
+        // sequence the native code cache performs per page.
+        std::ptr::write_bytes(p as *mut u8, 0xd6, 16);
+        let ok = mprotect(p, 4096, PROT_READ | PROT_EXEC) == 0;
+        munmap(p, 4096);
+        ok
+    }
+}
+
+/// Native DBT counters for the settings/status line.
+#[no_mangle]
+pub extern "C" fn Java_com_tulipskun_aixodia_local_LocalRuntime_nativeNativeStats(
+    env: JEnv,
+    _: JObj,
+) -> JStr {
+    let (segments, insns, misses, fallbacks, blocks) = crate::runtime::native_stats();
+    let enabled = matches!(
+        std::env::var("AIXODIA_NATIVE").as_deref(),
+        Ok("1") | Ok("true")
+    );
+    let text = format!(
+        "enabled={enabled} segments={segments} insns={insns} misses={misses} fallbacks={fallbacks} blocks={blocks}"
+    );
+    let c = std::ffi::CString::new(text).unwrap_or_default();
+    unsafe {
+        let t = *env;
+        let new_str: extern "C" fn(JEnv, *const c_char) -> JStr =
+            std::mem::transmute(*t.add(167));
+        new_str(env, c.as_ptr())
+    }
+}

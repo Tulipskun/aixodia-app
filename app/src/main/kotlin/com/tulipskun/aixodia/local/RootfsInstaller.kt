@@ -50,6 +50,31 @@ object RootfsInstaller {
     const val ASSET_NAME_TAR = "debian13-arm64.tar"
     const val DEFAULT_DOWNLOAD_URL = "https://github.com/Tulipskun/aixodia-app/releases/download/rootfs-debian13/debian13-arm64.tgz"
 
+    /**
+     * Rootfs generation. Version 1 was the pre-packaging tarball
+     * (debootstrap tree, no passwd/_apt, empty dpkg status) that
+     * early installs extracted with the old tar reader, which
+     * could create garbage-named files at the root. Those installs
+     * satisfy [LocalRuntime.isInstalled] forever, so without a
+     * generation check the packaged rootfs never replaces them
+     * and the garbage listing persists across app updates.
+     * The marker lives beside the rootfs, not inside it, so the
+     * guest never sees it in `ls /`.
+     */
+    const val ROOTFS_VERSION = 2
+
+    internal fun versionMarker(dest: File): File =
+        File(dest.absoluteFile.parentFile, dest.name + ".version")
+
+    internal fun installedVersion(dest: File): Int =
+        runCatching { versionMarker(dest).readText().trim().toInt() }.getOrDefault(1)
+
+    /** True when an installed rootfs predates the packaged generation. */
+    fun needsMigration(context: Context): Boolean {
+        val dest = LocalRuntime.rootfsDir(context)
+        return LocalRuntime.isInstalled(context) && installedVersion(dest) < ROOTFS_VERSION
+    }
+
     private fun openBundledAsset(context: Context): Pair<String, InputStream>? {
         for (name in listOf(ASSET_NAME_TGZ, ASSET_NAME, ASSET_NAME_TAR)) {
             val stream = runCatching { context.assets.open(name) }.getOrNull()
@@ -203,12 +228,45 @@ object RootfsInstaller {
                 if (movedOld) backup.renameTo(dest)
                 error("could not move extracted rootfs into place: $dest")
             }
+            if (movedOld) {
+                // Migration/reinstall: keep the user's own files.
+                // Only root/ and home/ carry over — everything else
+                // is the old generation being replaced, garbage
+                // names included.
+                for (name in listOf("root", "home")) {
+                    val src = File(backup, name)
+                    if (src.isDirectory && !Files.isSymbolicLink(src.toPath())) {
+                        copyTreePreserving(src, File(dest, name))
+                    }
+                }
+            }
+            versionMarker(dest).writeText(ROOTFS_VERSION.toString())
             deleteTree(backup)
             return count
         } catch (t: Throwable) {
             deleteTree(staging)
             throw t
         }
+    }
+
+    /** Copy [src] over [dst] without following symlinks. */
+    internal fun copyTreePreserving(src: File, dst: File) {
+        if (Files.isSymbolicLink(src.toPath())) {
+            dst.parentFile?.mkdirs()
+            if (dst.exists() || Files.isSymbolicLink(dst.toPath())) deleteTree(dst)
+            Files.createSymbolicLink(dst.toPath(), Files.readSymbolicLink(src.toPath()))
+            return
+        }
+        if (src.isDirectory) {
+            dst.mkdirs()
+            src.listFiles()?.forEach { copyTreePreserving(it, File(dst, it.name)) }
+            return
+        }
+        dst.parentFile?.mkdirs()
+        src.inputStream().use { input ->
+            dst.outputStream().use { output -> input.copyTo(output) }
+        }
+        runCatching { Os.chmod(dst.absolutePath, 0b110_100_100) }
     }
 
     /** Recursive delete that never follows symlinks. */

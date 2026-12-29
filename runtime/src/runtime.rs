@@ -301,6 +301,10 @@ struct NativeShared {
 
 thread_local! {
     static NATIVE: RefCell<Option<NativeShared>> = const { RefCell::new(None) };
+    /// Set when the native code cache allocation failed (e.g. W^X
+    /// denied at 4 MiB despite a passing probe): native tier stays
+    /// disabled for this thread and tier-1 DBT keeps running.
+    static NATIVE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn native_invalidate(addr: u64, len: u64) {
@@ -2036,18 +2040,32 @@ impl Proc {
                 return None;
             }
             // Ensure a compiled, validated block at pc.
+            if NATIVE_FAILED.with(|f| f.get()) {
+                return None;
+            }
             let ready = NATIVE.with(|n| {
                 let mut slot = n.borrow_mut();
-                let sh = slot.get_or_insert_with(|| NativeShared {
-                    cache: NativeCache::new(4 << 20).expect("native code cache mmap"),
-                    hot: Default::default(),
-                    declined: Default::default(),
-                    validated: Default::default(),
-                    segments: 0,
-                    insns: 0,
-                    misses: 0,
-                    fallbacks: 0,
-                });
+                if slot.is_none() {
+                    match NativeCache::new(4 << 20) {
+                        Ok(cache) => {
+                            *slot = Some(NativeShared {
+                                cache,
+                                hot: Default::default(),
+                                declined: Default::default(),
+                                validated: Default::default(),
+                                segments: 0,
+                                insns: 0,
+                                misses: 0,
+                                fallbacks: 0,
+                            });
+                        }
+                        Err(_) => {
+                            NATIVE_FAILED.with(|f| f.set(true));
+                            return false;
+                        }
+                    }
+                }
+                let sh = slot.as_mut().unwrap();
                 if sh.declined.contains(&pc) {
                     return false;
                 }

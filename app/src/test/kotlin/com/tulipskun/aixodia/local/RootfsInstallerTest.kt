@@ -482,4 +482,39 @@ class RootfsInstallerTest {
         assertFalse(File(parent, "debian13-arm64.installing").exists())
         assertFalse(File(parent, "debian13-arm64.old").exists())
     }
+
+    @Test
+    fun `legacy rootfs without version marker migrates keeping root and home only`() {
+        // Device bug: a pre-packaging rootfs (debootstrap tree plus
+        // garbage-named files from the old tar reader) satisfied
+        // isInstalled forever, so `ls /` kept showing garbage
+        // across app updates. No marker = generation 1 = migrate.
+        val parent = tmp.newFolder()
+        val dest = File(parent, "debian13-arm64").apply { mkdirs() }
+        File(dest, "debootstrap").mkdirs()
+        File(dest, "garbage\uFFFDname").writeText("junk")
+        File(dest, "root").mkdirs()
+        File(dest, "root/notes.txt").writeText("keep me")
+        File(dest, "home/user").mkdirs()
+        File(dest, "home/user/data").writeText("keep too")
+        assertEquals(1, RootfsInstaller.installedVersion(dest))
+
+        RootfsInstaller.installAtomically(dest) { staging ->
+            for (d in listOf("bin", "etc", "home", "proc", "root", "usr", "var")) {
+                File(staging, d).mkdirs()
+            }
+            7
+        }
+
+        assertEquals(
+            setOf("bin", "etc", "home", "proc", "root", "usr", "var"),
+            dest.listFiles()!!.map { it.name }.toSet(),
+        )
+        assertEquals("keep me", File(dest, "root/notes.txt").readText())
+        assertEquals("keep too", File(dest, "home/user/data").readText())
+        assertEquals(
+            RootfsInstaller.ROOTFS_VERSION,
+            RootfsInstaller.installedVersion(dest),
+        )
+    }
 }
