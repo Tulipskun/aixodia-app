@@ -8,6 +8,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +39,7 @@ import com.tulipskun.aixodia.ui.files.FilesScreen
 import com.tulipskun.aixodia.ui.nav.BottomNavBar
 import com.tulipskun.aixodia.ui.nav.Nav
 import com.tulipskun.aixodia.ui.nav.Place
+import com.tulipskun.aixodia.ui.nav.tabSlideDirection
 import com.tulipskun.aixodia.ui.screen.ScreenHost
 import com.tulipskun.aixodia.ui.settings.SettingsScreen
 import com.tulipskun.aixodia.ui.terminal.TerminalHost
@@ -101,7 +110,28 @@ class MainActivity : ComponentActivity() {
                         )
                     } else Column(Modifier.fillMaxSize()) {
                       Box(Modifier.weight(1f)) {
-                      when (nav.current) {
+                      // Tab content slides horizontally between Engines and
+                      // Settings, in the direction of the tab tapped; a pane
+                      // opened from a card fades instead of sliding.
+                      AnimatedContent(
+                        targetState = nav.current,
+                        transitionSpec = {
+                            val direction = tabSlideDirection(initialState, targetState)
+                            if (direction == 0) {
+                                fadeIn(tween(200)) togetherWith fadeOut(tween(200))
+                            } else {
+                                slideInHorizontally(
+                                    animationSpec = tween(300, easing = FastOutSlowInEasing),
+                                    initialOffsetX = { width -> direction * width },
+                                ) togetherWith slideOutHorizontally(
+                                    animationSpec = tween(300, easing = FastOutSlowInEasing),
+                                    targetOffsetX = { width -> -direction * width },
+                                )
+                            }
+                        },
+                        label = "tabContent",
+                      ) { place ->
+                      when (place) {
                         Place.Engines -> EnginesScreen(
                             engines = c.engines,
                             settings = c.settings,
@@ -144,6 +174,7 @@ class MainActivity : ComponentActivity() {
                             engines = c.engines,
                             topLevel = signedIn,
                         )
+                      }
                       }
                       }
                       // The two top-level places carry the bottom bar; a pane

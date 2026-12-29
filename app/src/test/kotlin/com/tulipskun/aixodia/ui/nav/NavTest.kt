@@ -133,4 +133,13 @@ class NavTest {
         val restored = Nav.fromNames(listOf("Engines", "SomethingGone", "Chat"))
         assertEquals(listOf(Place.Engines), restored.places)
     }
+
+    @Test
+    fun tab_content_slides_toward_the_tapped_tab() {
+        assertEquals(1, tabSlideDirection(Place.Engines, Place.Settings))
+        assertEquals(-1, tabSlideDirection(Place.Settings, Place.Engines))
+        assertEquals(0, tabSlideDirection(Place.Engines, Place.Terminal))
+        assertEquals(0, tabSlideDirection(Place.Terminal, Place.Settings))
+        assertEquals(0, tabSlideDirection(Place.Engines, Place.Engines))
+    }
 }

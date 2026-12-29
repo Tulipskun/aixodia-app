@@ -124,3 +124,22 @@ class Nav(initial: List<Place> = listOf(Place.Engines)) {
         )
     }
 }
+
+/** Where a place sits in the bottom bar, or null when it is not a tab. */
+fun Place.tabIndex(): Int? = when (this) {
+    Place.Engines -> 0
+    Place.Settings -> 1
+    else -> null
+}
+
+/**
+ * Which way tab content slides going from one place to another: +1 when
+ * the new tab is to the right (content enters from the right), -1 when
+ * it is to the left, 0 when either place is not a bottom-bar tab and no
+ * slide should happen.
+ */
+fun tabSlideDirection(from: Place, to: Place): Int {
+    val a = from.tabIndex() ?: return 0
+    val b = to.tabIndex() ?: return 0
+    return b.compareTo(a)
+}
